@@ -31,6 +31,10 @@
 #include <AppleEvents.h>
 #include <AERegistry.h>
 #include <ShutDown.h>
+#include <CodeFragments.h>
+#include <Components.h>
+#include <OSA.h>
+#include <AppleScript.h>
 
 #include <mbedtls/md5.h>
 #include <mbedtls/sha1.h>
@@ -9378,6 +9382,199 @@ static void cmd_macbin(int idx, int argc, char* argv[])
 }
 
 /* ------------------------------------------------------------------ */
+/* optional system libraries, looked up at run time                   */
+/* ------------------------------------------------------------------ */
+
+/* Linking AppleScriptLib, PCILib or NameRegistryLib directly would stop
+   SevenTTY from launching on a Mac without them (the 8200 has no PCI).
+   NULL = not available. */
+static void* lib_symbol(const char* lib, const char* sym)
+{
+	CFragConnectionID conn;
+	Ptr main_addr, addr;
+	CFragSymbolClass cls;
+	Str255 err, plib, psym;
+	int n;
+	n = strlen(lib); plib[0] = (unsigned char)n; memcpy(plib + 1, lib, n);
+	n = strlen(sym); psym[0] = (unsigned char)n; memcpy(psym + 1, sym, n);
+	if (GetSharedLibrary(plib, kPowerPCCFragArch, kReferenceCFrag, &conn, &main_addr, err) != noErr)
+		return NULL;
+	if (FindSymbol(conn, psym, &addr, &cls) != noErr) return NULL;
+	return addr;
+}
+
+/* text with CR, LF or CRLF line ends, written with CRLF */
+static void write_text_lines(int idx, const char* p, long len)
+{
+	long i, start = 0;
+	for (i = 0; i < len; i++)
+	{
+		if (p[i] == '\r' || p[i] == '\n')
+		{
+			if (i > start) vt_write_n(idx, p + start, (size_t)(i - start));
+			vt_write(idx, "\r\n");
+			if (p[i] == '\r' && i + 1 < len && p[i + 1] == '\n') i++;
+			start = i + 1;
+		}
+	}
+	if (len > start) { vt_write_n(idx, p + start, (size_t)(len - start)); vt_write(idx, "\r\n"); }
+}
+
+/* ------------------------------------------------------------------ */
+/* osa - run AppleScript                                              */
+/* ------------------------------------------------------------------ */
+
+typedef OSAError (*osa_compile_execute_fn)(ComponentInstance, const AEDesc*, OSAID, long, OSAID*);
+typedef OSAError (*osa_display_fn)(ComponentInstance, OSAID, DescType, long, AEDesc*);
+typedef OSAError (*osa_script_error_fn)(ComponentInstance, OSType, DescType, AEDesc*);
+typedef OSAError (*osa_dispose_fn)(ComponentInstance, OSAID);
+
+/* stdin of an ssh exec, up to max bytes, read here in the main thread:
+   the server thread keeps receiving while we yield. -1 = error */
+static long read_stdin_all(int idx, char* buf, long max)
+{
+	long got = 0;
+	unsigned long idle_since = TickCount();
+	for (;;)
+	{
+		int n = sshd_mac_stdin(idx, (unsigned char*)buf + got, (size_t)(max - got));
+		if (n > 0) { got += n; idle_since = TickCount(); if (got == max) return got; continue; }
+		if (n == -1) return got;
+		if (n < -1) return -1;
+		if (TickCount() - idle_since > 60 * 60) return -1;   /* nothing for a minute */
+		YieldToAnyThread();
+	}
+}
+
+/* osa <script words ...> | osa -f <file> | osa - (script on stdin over ssh) */
+static void cmd_osa(int idx, int argc, char* argv[])
+{
+	static osa_compile_execute_fn compile_execute;
+	static osa_display_fn display;
+	static osa_script_error_fn script_error;
+	static osa_dispose_fn dispose;
+	enum { MAX_SCRIPT = 32768 };
+	char* src;
+	long len = 0, i;
+	ComponentInstance as;
+	AEDesc source, text;
+	OSAID result = kOSANullScript;
+	OSAError err;
+
+	if (argc < 2)
+	{
+		vt_write(idx, "usage: osa <AppleScript ...> | osa -f <file> | osa -   (script on stdin over ssh)\r\n");
+		return;
+	}
+	if (!compile_execute)
+	{
+		compile_execute = (osa_compile_execute_fn)lib_symbol("AppleScriptLib", "OSACompileExecute");
+		display = (osa_display_fn)lib_symbol("AppleScriptLib", "OSADisplay");
+		script_error = (osa_script_error_fn)lib_symbol("AppleScriptLib", "OSAScriptError");
+		dispose = (osa_dispose_fn)lib_symbol("AppleScriptLib", "OSADispose");
+	}
+	if (!compile_execute || !display || !script_error || !dispose)
+	{
+		vt_write(idx, "osa: AppleScriptLib not found (is AppleScript installed?)\r\n");
+		compile_execute = NULL;
+		return;
+	}
+
+	src = NewPtr(MAX_SCRIPT);
+	if (!src) { vt_write(idx, "osa: out of memory\r\n"); return; }
+
+	if (strcmp(argv[1], "-") == 0)
+	{
+		if (sshd_mac_stdin(idx, (unsigned char*)src, 0) == -2)
+		{
+			vt_write(idx, "osa: '-' reads the script from stdin, only over ssh\r\n");
+			DisposePtr(src);
+			return;
+		}
+		len = read_stdin_all(idx, src, MAX_SCRIPT);
+		if (len < 0) { vt_write(idx, "osa: could not read the script from stdin\r\n"); DisposePtr(src); return; }
+	}
+	else if (strcmp(argv[1], "-f") == 0 && argc == 3)
+	{
+		FSSpec spec;
+		short ref;
+		if (resolve_path_alias(idx, argv[2], &spec) != noErr || FSpOpenDF(&spec, fsRdPerm, &ref) != noErr)
+		{
+			printf_s(idx, "osa: cannot open %s\r\n", argv[2]);
+			DisposePtr(src);
+			return;
+		}
+		len = MAX_SCRIPT;
+		FSRead(ref, &len, src);
+		FSClose(ref);
+	}
+	else
+	{
+		for (i = 1; i < argc; i++)
+		{
+			long l = strlen(argv[i]);
+			if (len + l + 1 >= MAX_SCRIPT) break;
+			if (i > 1) src[len++] = ' ';
+			memcpy(src + len, argv[i], l);
+			len += l;
+		}
+	}
+	/* classic AppleScript wants CR line ends */
+	{
+		long o = 0;
+		for (i = 0; i < len; i++)
+		{
+			if (src[i] == '\r' && i + 1 < len && src[i + 1] == '\n') continue;
+			src[o++] = src[i] == '\n' ? '\r' : src[i];
+		}
+		len = o;
+	}
+
+	as = OpenDefaultComponent(kOSAComponentType, kAppleScriptSubtype);
+	if (!as) { vt_write(idx, "osa: AppleScript is not available\r\n"); DisposePtr(src); return; }
+
+	err = AECreateDesc(typeChar, src, len, &source);
+	DisposePtr(src);
+	if (err == noErr)
+	{
+		err = compile_execute(as, &source, kOSANullScript, kOSAModeNull, &result);
+		AEDisposeDesc(&source);
+	}
+
+	if (err == noErr)
+	{
+		if (result != kOSANullScript && display(as, result, typeChar, kOSAModeNull, &text) == noErr)
+		{
+			HLock(text.dataHandle);
+			write_text_lines(idx, *text.dataHandle, GetHandleSize(text.dataHandle));
+			AEDisposeDesc(&text);
+		}
+	}
+	else
+	{
+		long num = err;
+		if (script_error(as, kOSAErrorMessage, typeChar, &text) == noErr)
+		{
+			Size n = GetHandleSize(text.dataHandle);
+			HLock(text.dataHandle);
+			vt_write(idx, "osa: ");
+			vt_write_n(idx, *text.dataHandle, (size_t)n);
+			AEDisposeDesc(&text);
+		}
+		else vt_write(idx, "osa: script failed");
+		if (script_error(as, kOSAErrorNumber, typeLongInteger, &text) == noErr)
+		{
+			HLock(text.dataHandle);
+			memcpy(&num, *text.dataHandle, sizeof(num));
+			AEDisposeDesc(&text);
+		}
+		printf_s(idx, " (%ld)\r\n", num);
+	}
+	if (result != kOSANullScript) dispose(as, result);
+	CloseComponent(as);
+}
+
+/* ------------------------------------------------------------------ */
 /* scp - SSH file copy (download and upload)                          */
 /* ------------------------------------------------------------------ */
 
@@ -10747,6 +10944,7 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    rx <file>          save stdin (over ssh) as a file",
 		"    tx [-r] <file>     a fork to stdout (over ssh)",
 		"    macbin <file>      MacBinary to stdout (over ssh)",
+		"    osa <script>|-f f|- run AppleScript",
 		"    unbin|debinhex -   unpack stdin (over ssh)",
 		"    telnet <h> [port]  open telnet tab",
 		"    wget [-n] <url>    HTTP/FTP download",
@@ -10829,7 +11027,7 @@ static const char* shell_commands[] = {
 	"fixtype", "fold", "free", "ftp", "getinfo", "grep", "head", "help", "hexdump",
 	"history", "host", "hostname", "ifconfig", "info", "label", "less",
 	"ln", "ls", "mac2unix", "macbin", "md", "md5sum", "mkdir", "more", "mv", "nc",
-	"nl", "open", "ping", "ps", "pwd", "quit", "rd", "readlink",
+	"nl", "open", "osa", "ping", "ps", "pwd", "quit", "rd", "readlink",
 	"realpath", "reboot", "ren", "rename", "restart", "rev", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
 	"setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
 	"ssh", "sshd", "strings", "tail", "telnet", "touch", "tx", "type", "unbin", "uname",
@@ -11607,6 +11805,7 @@ static void shell_execute_one(int idx, char* line)
 	else if (strcmp(cmd, "debinhex") == 0) cmd_debinhex(idx, argc, argv);
 	else if (strcmp(cmd, "rx") == 0)       cmd_rx(idx, argc, argv);
 	else if (strcmp(cmd, "tx") == 0)       cmd_tx(idx, argc, argv);
+	else if (strcmp(cmd, "osa") == 0)      cmd_osa(idx, argc, argv);
 	else if (strcmp(cmd, "macbin") == 0)   cmd_macbin(idx, argc, argv);
 	else if (strcmp(cmd, "run") == 0)      cmd_run(idx, argc, argv);
 	else if (strcmp(cmd, "quit") == 0 && argc > 1) cmd_quit_app(idx, argc, argv);

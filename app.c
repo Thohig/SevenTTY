@@ -25,6 +25,7 @@
 #include <Controls.h>
 #include <ControlDefinitions.h>
 #include <Resources.h>
+#include <AppleEvents.h>
 
 #include <stdio.h>
 
@@ -2192,6 +2193,10 @@ void event_loop(void)
 				}
 				break;
 
+			case kHighLevelEvent:
+				AEProcessAppleEvent(&event);
+				break;
+
 			case mouseDown:
 				switch(FindWindow(event.where, &eventWin))
 				{
@@ -3000,6 +3005,33 @@ void ssh_disconnect(int session_idx)
 	}
 }
 
+/* Apple events: SevenTTY is high-level-event aware (SIZE), so that
+   AppleScript ("osa") can receive replies and the Finder can quit it
+   at shutdown. Open/print documents are accepted and ignored. */
+static pascal OSErr ae_ignore(const AppleEvent* ev, AppleEvent* reply, long refcon)
+{
+	(void)ev; (void)reply; (void)refcon;
+	return noErr;
+}
+
+static pascal OSErr ae_quit(const AppleEvent* ev, AppleEvent* reply, long refcon)
+{
+	(void)ev; (void)reply; (void)refcon;
+	exit_requested = 1;
+	return noErr;
+}
+
+static void install_ae_handlers(void)
+{
+	static AEEventHandlerUPP ignore_upp, quit_upp;
+	ignore_upp = NewAEEventHandlerUPP(ae_ignore);
+	quit_upp = NewAEEventHandlerUPP(ae_quit);
+	AEInstallEventHandler(kCoreEventClass, kAEOpenApplication, ignore_upp, 0, false);
+	AEInstallEventHandler(kCoreEventClass, kAEOpenDocuments, ignore_upp, 0, false);
+	AEInstallEventHandler(kCoreEventClass, kAEPrintDocuments, ignore_upp, 0, false);
+	AEInstallEventHandler(kCoreEventClass, kAEQuitApplication, quit_upp, 0, false);
+}
+
 int main(int argc, char** argv)
 {
 	// mark all session slots as safe to reuse (no thread running)
@@ -3092,6 +3124,7 @@ int main(int argc, char** argv)
 	draw_screen(wc, &(wc->win->portRect));
 	EndUpdate(wc->win);
 
+	install_ae_handlers();
 	sshd_mac_init();
 
 	event_loop();
