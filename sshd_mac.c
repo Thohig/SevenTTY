@@ -23,6 +23,9 @@
 #include <Memory.h>
 #include <Processes.h>
 #include <DateTimeUtils.h>
+#include <Aliases.h>
+#include <Resources.h>
+#include <Script.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +34,7 @@
 #include "app.h"
 #include "shell.h"
 #include "sshd_mac.h"
+#include "runlog.h"
 #include "sshd-core/sshd.h"
 #include "sshd-core/sha256.h"
 
@@ -1099,6 +1103,69 @@ void sshd_mac_idle(void)
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* Startup Items alias, so SevenTTY (and sshd) start after a power cut  */
+/* ------------------------------------------------------------------ */
+
+#define STARTITEM_NAME "SevenTTY sshd"
+
+static OSErr startitem_spec(FSSpec* spec)
+{
+	short vref; long dir; Str255 pname; OSErr err;
+	err = FindFolder(kOnSystemDisk, kStartupFolderType, kCreateFolder, &vref, &dir);
+	if (err != noErr) return err;
+	c2pstr_n(pname, STARTITEM_NAME);
+	return FSMakeFSSpec(vref, dir, pname, spec);
+}
+
+/* a Finder alias file pointing at the running copy of SevenTTY */
+static OSErr startitem_create(void)
+{
+	ProcessSerialNumber psn;
+	ProcessInfoRec info;
+	FSSpec app, spec;
+	AliasHandle alias = NULL;
+	FInfo fi;
+	short ref;
+	OSErr err;
+
+	memset(&info, 0, sizeof(info));
+	info.processInfoLength = sizeof(info);
+	info.processAppSpec = &app;
+	err = MacGetCurrentProcess(&psn);
+	if (err == noErr) err = GetProcessInformation(&psn, &info);
+	if (err != noErr) return err;
+	err = startitem_spec(&spec);
+	if (err != noErr && err != fnfErr) return err;
+	if (err == noErr) FSpDelete(&spec);
+	err = NewAlias(NULL, &app, &alias);
+	if (err != noErr) return err;
+	FSpCreateResFile(&spec, 'SSH7', 'adrp', smSystemScript);
+	err = ResError();
+	if (err != noErr) { DisposeHandle((Handle)alias); return err; }
+	ref = FSpOpenResFile(&spec, fsRdWrPerm);
+	if (ref == -1) { DisposeHandle((Handle)alias); return ResError(); }
+	AddResource((Handle)alias, rAliasType, 0, "\p");
+	err = ResError();
+	if (err == noErr) WriteResource((Handle)alias);
+	CloseResFile(ref);          /* also releases the alias handle */
+	if (err != noErr) { DisposeHandle((Handle)alias); FSpDelete(&spec); return err; }
+	if (FSpGetFInfo(&spec, &fi) == noErr)
+	{
+		fi.fdFlags |= kIsAlias;
+		fi.fdFlags &= ~kHasBeenInited;
+		FSpSetFInfo(&spec, &fi);
+	}
+	FlushVol(NULL, spec.vRefNum);
+	return noErr;
+}
+
+static int startitem_exists(void)
+{
+	FSSpec spec;
+	return startitem_spec(&spec) == noErr;
+}
+
 void sshd_mac_init(void)
 {
 	long n;
@@ -1120,6 +1187,12 @@ void sshd_mac_init(void)
 
 	load_config();
 	log_trim();
+	/* a new version (SevenTTY-NNN) takes over the startup item */
+	if (startitem_exists())
+	{
+		OSErr e = startitem_create();
+		if (e != noErr) sshd_log("could not update the startup item (%d)", (int)e);
+	}
 	sshd_log("--- SevenTTY launched (sshd built %s %s), autostart %s",
 	         __DATE__, __TIME__, cfg.autostart ? "on" : "off");
 	if (cfg.autostart && (cfg.password[0] || cfg.nkeys > 0)) server_start();
@@ -1169,6 +1242,9 @@ static void print_status(int idx)
 	snprintf(line, sizeof(line), "  user: %s   password: %s   keys: %d   autostart: %s   hw: %s\r\n",
 	         cfg.user, cfg.password[0] ? "set" : "none", cfg.nkeys, cfg.autostart ? "on" : "off", cfg.hw ? "on" : "off");
 	out(idx, line);
+	snprintf(line, sizeof(line), "  startup item: %s   last run: %s\r\n", startitem_exists() ? "on" : "off",
+	         runlog_prev_state() == 0 ? "quit normally" : runlog_prev_state() == 3 ? "no log" : "CRASHED ('lastrun')");
+	out(idx, line);
 	if (cfg.have_hostkey)
 	{
 		sshd_fingerprint(cfg.hostkey, fp);
@@ -1197,7 +1273,8 @@ static void usage(int idx)
 	         "       sshd addkey ssh-ed25519 AAAA... [comment]\r\n"
 	         "       sshd keys | delkey <n>  list / remove authorized keys\r\n"
 	         "       sshd autostart on|off   start the server when SevenTTY launches\r\n"
-	         "       sshd hw on|off          allow peek/poke/pcicfg over ssh (LAN only; set at the Mac)\r\n"
+	         "       sshd hw on|off          allow peek/poke/poll/membuf/pcicfg over ssh (LAN only; set at the Mac)\r\n"
+	         "       sshd startitem on|off   alias in Startup Items: start SevenTTY at boot\r\n"
 	         "       sshd seed <text>        mix extra randomness into the pool\r\n"
 	         "       sshd hostkey            show the public host key\r\n"
 	         "       sshd log [on|off]       show the end of the debug log / turn it on or off\r\n");
@@ -1259,6 +1336,23 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		save_config();
 		out(idx, S.running ? "sshd: port saved; restart the server to use it\r\n" : "sshd: port saved\r\n");
 	}
+	else if (strcmp(sub, "startitem") == 0)
+	{
+		FSSpec spec;
+		if (argc > 2 && strcmp(argv[2], "on") == 0)
+		{
+			OSErr e = startitem_create();
+			if (e != noErr) { char m[80]; snprintf(m, sizeof(m), "sshd: could not create the startup item (%d)\r\n", (int)e); fail(idx, m); return; }
+			out(idx, "sshd: alias '" STARTITEM_NAME "' in Startup Items points at this copy\r\n");
+			if (!cfg.autostart) out(idx, "sshd: note: autostart is off ('sshd autostart on')\r\n");
+		}
+		else if (argc > 2 && strcmp(argv[2], "off") == 0)
+		{
+			if (startitem_spec(&spec) == noErr) FSpDelete(&spec);
+			out(idx, "sshd: startup item removed\r\n");
+		}
+		else out(idx, startitem_exists() ? "sshd: startup item on\r\n" : "sshd: startup item off\r\n");
+	}
 	else if (strcmp(sub, "autostart") == 0 && argc > 2)
 	{
 		cfg.autostart = strcmp(argv[2], "on") == 0;
@@ -1272,8 +1366,9 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		cfg.hw = strcmp(argv[2], "on") == 0;
 		save_config();
 		sshd_log("hardware access over ssh turned %s", cfg.hw ? "on" : "off");
-		out(idx, cfg.hw ? "sshd: peek/poke/pcicfg allowed over ssh from the local network\r\n"
-		               : "sshd: peek/poke/pcicfg over ssh off\r\n");
+		runlog_line("sshd hw %s (at the Mac)", cfg.hw ? "on" : "off");
+		out(idx, cfg.hw ? "sshd: peek/poke/poll/membuf/pcicfg allowed over ssh from the local network (kept after restart)\r\n"
+		               : "sshd: hardware commands over ssh off\r\n");
 	}
 	else if (strcmp(sub, "addkey") == 0 && argc > 3)
 	{

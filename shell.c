@@ -18,6 +18,7 @@
 #include "debug.h"
 #include "net.h"
 #include "telnet.h"
+#include "runlog.h"
 
 #include <Files.h>
 #include <Folders.h>
@@ -37,6 +38,7 @@
 #include <OSA.h>
 #include <AppleScript.h>
 #include <MachineExceptions.h>
+#include <Timer.h>
 #include <NameRegistry.h>
 #include <PCI.h>
 #include <stdarg.h>
@@ -4527,25 +4529,6 @@ static void cmd_dirname(int idx, int argc, char** argv)
 	vt_write(idx, "\r\n");
 }
 
-/* ------------------------------------------------------------------ */
-/* sleep - wait N seconds                                             */
-/* ------------------------------------------------------------------ */
-
-static void cmd_sleep(int idx, int argc, char** argv)
-{
-	long secs;
-	unsigned long dummy;
-
-	if (argc < 2)
-	{
-		vt_write(idx, "usage: sleep <seconds>\r\n");
-		return;
-	}
-
-	secs = atol(argv[1]);
-	if (secs > 0)
-		Delay(secs * 60, &dummy);
-}
 
 /* ------------------------------------------------------------------ */
 /* nl - number lines                                                  */
@@ -10038,13 +10021,15 @@ static void cmd_rget(int idx, int argc, char* argv[])
 }
 
 /* ------------------------------------------------------------------ */
-/* peek, poke, pcicfg - test bench access to memory and PCI           */
+/* test bench: peek, poke, poll, sleep, ticks, regs, membuf, pcicfg   */
 /* ------------------------------------------------------------------ */
 
 /* Dangerous by nature. Allowed at the Mac itself; over ssh only after
    "sshd hw on" at the Mac and from a private address (sshd_mac.c).
-   Every poke and config write goes to the sshd log first, flushed to
-   disk, so the last line before a crash shows what was written. */
+   Every write, every config space access and every read outside RAM
+   goes to the run log first, flushed to disk, so the last line before
+   a hang shows what was being done. Addresses, values, masks and
+   offsets are hex ("0x" optional); counts and times are decimal. */
 static int hw_gate(int idx, const char* cmd)
 {
 	char why[96];
@@ -10053,14 +10038,151 @@ static int hw_gate(int idx, const char* cmd)
 	return -1;
 }
 
-static void hw_log(const char* fmt, ...)
+/* hex, "0x" optional, at most 8 digits; 0 = ok */
+static int parse_hex(const char* s, unsigned long* v)
 {
-	char line[128];
-	va_list ap;
-	va_start(ap, fmt);
-	vsnprintf(line, sizeof(line), fmt, ap);
-	va_end(ap);
-	sshd_mac_logline(line);
+	const char* p;
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+	if (!*s || strlen(s) > 8) return -1;
+	for (p = s; *p; p++) if (!isxdigit((unsigned char)*p)) return -1;
+	*v = strtoul(s, NULL, 16);
+	return 0;
+}
+
+/* decimal; 0 = ok */
+static int parse_dec(const char* s, unsigned long* v)
+{
+	const char* p;
+	if (!*s || strlen(s) > 9) return -1;
+	for (p = s; *p; p++) if (!isdigit((unsigned char)*p)) return -1;
+	*v = strtoul(s, NULL, 10);
+	return 0;
+}
+
+static unsigned long ms_now(void)
+{
+	UnsignedWide us;
+	Microseconds(&us);
+	return (unsigned long)((((unsigned long long)us.hi << 32) | us.lo) / 1000);
+}
+
+/* ---- named registers ("regs gamma.txt") ---- */
+
+#define MAX_REGS 200
+struct hwreg
+{
+	char name[32];
+	unsigned long addr;
+	signed char le;        /* 1 = little-endian, 0 = big, -1 = not given */
+	signed char width;     /* 1, 2, 4 or 0 = not given */
+};
+static struct hwreg hwregs[MAX_REGS];
+static int nhwregs;
+
+static struct hwreg* reg_find(const char* name, int len)
+{
+	int i, k;
+	for (i = 0; i < nhwregs; i++)
+	{
+		const char* r = hwregs[i].name;
+		for (k = 0; k < len && r[k]; k++)
+			if (tolower((unsigned char)r[k]) != tolower((unsigned char)name[k])) break;
+		if (k == len && !r[k]) return &hwregs[i];
+	}
+	return NULL;
+}
+
+/* "90060C60", "0x90060C60", "GCommandStatus" or "GBase+C60".
+   *reg gets the register a name refers to (or NULL). 0 = ok */
+static int hw_addr_parse(const char* s, unsigned long* addr, struct hwreg** reg)
+{
+	const char* plus = strchr(s, '+');
+	unsigned long off = 0;
+	struct hwreg* r;
+	*reg = NULL;
+	if (parse_hex(s, addr) == 0) return 0;
+	if (plus && parse_hex(plus + 1, &off)) return -1;
+	r = reg_find(s, plus ? (int)(plus - s) : (int)strlen(s));
+	if (!r) return -1;
+	*addr = r->addr + off;
+	*reg = r;
+	return 0;
+}
+
+static int hw_addr(int idx, const char* cmd, const char* s, unsigned long* addr, struct hwreg** reg)
+{
+	if (hw_addr_parse(s, addr, reg) == 0) return 0;
+	printf_s(idx, "%s: bad address '%s' (hex, or a name from 'regs')\r\n", cmd, s);
+	return -1;
+}
+
+/* ---- options shared by peek, poke, poll, pcicfg ---- */
+
+struct hwopt
+{
+	int le;          /* -le / -be; -1 = not given */
+	int width;       /* -b 1, -h 2, -w (-l) 4; 0 = not given */
+	long n;          /* -n count; -1 = not given */
+	long t_ms;       /* -t ms; -1 = not given */
+	int ne;          /* -ne */
+};
+
+/* flags anywhere on the line; the rest goes to pos[]. Returns the
+   number of positional arguments, -1 on an unknown flag or too many */
+static int hw_opts(int argc, char* argv[], struct hwopt* o, char* pos[], int maxpos)
+{
+	int i, np = 0;
+	o->le = -1; o->width = 0; o->n = -1; o->t_ms = -1; o->ne = 0;
+	for (i = 1; i < argc; i++)
+	{
+		char* a = argv[i];
+		if (strcmp(a, "-le") == 0) o->le = 1;
+		else if (strcmp(a, "-be") == 0) o->le = 0;
+		else if (strcmp(a, "-b") == 0) o->width = 1;
+		else if (strcmp(a, "-h") == 0) o->width = 2;
+		else if (strcmp(a, "-w") == 0 || strcmp(a, "-l") == 0) o->width = 4;
+		else if (strcmp(a, "-ne") == 0) o->ne = 1;
+		else if (strcmp(a, "-n") == 0 || strcmp(a, "-t") == 0)
+		{
+			unsigned long v;
+			if (i + 1 >= argc || parse_dec(argv[i + 1], &v)) return -1;
+			if (a[1] == 'n') o->n = (long)v; else o->t_ms = (long)v;
+			i++;
+		}
+		else if (a[0] == '-' && a[1]) return -1;
+		else if (np < maxpos) pos[np++] = a;
+		else return -1;
+	}
+	return np;
+}
+
+/* width and byte order: flags first, then the register's, then 32-bit big-endian */
+static void hw_defaults(const struct hwopt* o, const struct hwreg* r, int* width, int* le)
+{
+	*width = o->width ? o->width : (r && r->width) ? r->width : 4;
+	*le = o->le >= 0 ? o->le : (r && r->le >= 0) ? r->le : 0;
+	if (*width == 1) *le = 0;
+}
+
+static const char* hw_wname(int width, int le)
+{
+	if (width == 1) return "b";
+	if (width == 2) return le ? "h le" : "h";
+	return le ? "w le" : "w";
+}
+
+/* reads outside RAM go to the run log (I/O space can hang the bus) */
+static int hw_outside_ram(unsigned long addr, unsigned long len)
+{
+	static unsigned long top;
+	if (!top)
+	{
+		long v;
+		top = 1;
+		if (Gestalt(gestaltPhysicalRAMSize, &v) == noErr && (unsigned long)v > top) top = (unsigned long)v;
+		if (Gestalt(gestaltLogicalRAMSize, &v) == noErr && (unsigned long)v > top) top = (unsigned long)v;
+	}
+	return addr >= top || addr + len > top || addr + len < addr;
 }
 
 /* An access exception (bad address, nothing answering on the bus) while
@@ -10100,107 +10222,609 @@ static void hw_end(void)
 	if (install_handler) install_handler(hw_prev_handler);
 }
 
-/* one access; the sync makes I/O happen in order. 0 = ok, -1 = fault */
-static int hw_read(unsigned long addr, int width, unsigned long* v)
+/* One access. le uses the byte-reversing loads and stores (lwbrx,
+   lhbrx, stwbrx, sthbrx) for little-endian registers. eieio after
+   every access keeps I/O in order; sync after a store waits until it
+   has left the CPU. 0 = ok, -1 = fault */
+static int hw_read(unsigned long addr, int width, int le, unsigned long* v)
 {
 	unsigned long r = 0;
 	hw_begin();
 	if (width == 1) r = *(volatile unsigned char*)addr;
-	else if (width == 2) r = *(volatile unsigned short*)addr;
-	else r = *(volatile unsigned long*)addr;
-	__asm__ volatile("sync" ::: "memory");
+	else if (width == 2)
+	{
+		if (le) __asm__ volatile("lhbrx %0,0,%1" : "=r"(r) : "r"(addr) : "memory");
+		else r = *(volatile unsigned short*)addr;
+	}
+	else
+	{
+		if (le) __asm__ volatile("lwbrx %0,0,%1" : "=r"(r) : "r"(addr) : "memory");
+		else r = *(volatile unsigned long*)addr;
+	}
+	__asm__ volatile("eieio" ::: "memory");
 	hw_end();
 	*v = r;
 	return hw_fault ? -1 : 0;
 }
 
-static int hw_write(unsigned long addr, int width, unsigned long v)
+static int hw_write(unsigned long addr, int width, int le, unsigned long v)
 {
 	hw_begin();
 	if (width == 1) *(volatile unsigned char*)addr = (unsigned char)v;
-	else if (width == 2) *(volatile unsigned short*)addr = (unsigned short)v;
-	else *(volatile unsigned long*)addr = v;
+	else if (width == 2)
+	{
+		if (le) __asm__ volatile("sthbrx %0,0,%1" : : "r"(v), "r"(addr) : "memory");
+		else *(volatile unsigned short*)addr = (unsigned short)v;
+	}
+	else
+	{
+		if (le) __asm__ volatile("stwbrx %0,0,%1" : : "r"(v), "r"(addr) : "memory");
+		else *(volatile unsigned long*)addr = v;
+	}
+	__asm__ volatile("eieio" ::: "memory");
 	__asm__ volatile("sync" ::: "memory");
 	hw_end();
 	return hw_fault ? -1 : 0;
 }
 
-static int hw_width(const char* opt)
-{
-	if (strcmp(opt, "-b") == 0) return 1;
-	if (strcmp(opt, "-w") == 0) return 2;
-	if (strcmp(opt, "-l") == 0) return 4;
-	return 0;
-}
-
-/* peek <addr> [count] [-b|-w|-l]: count units (default 64 bytes / 16 words / 16 longs) */
+/* peek [-le|-be] [-b|-h|-w] [-n N] <addr> [N] */
 static void cmd_peek(int idx, int argc, char* argv[])
 {
-	unsigned long addr, count = 0, i;
-	int width = 1, argi, have_count = 0;
+	struct hwopt o;
+	struct hwreg* r;
+	char* pos[2];
+	unsigned long addr, count = 1, i;
+	int np, width, le, pos_line = 0;
 	char line[96];
-	int pos = 0;
 
-	if (argc < 2) { vt_write(idx, "usage: peek <hex address> [count] [-b|-w|-l]\r\n"); return; }
-	if (hw_gate(idx, "peek")) return;
-	addr = strtoul(argv[1], NULL, 16);
-	for (argi = 2; argi < argc; argi++)
+	np = hw_opts(argc, argv, &o, pos, 2);
+	if (np < 1 || o.t_ms >= 0 || o.ne || (np == 2 && parse_dec(pos[1], &count)))
 	{
-		int w = hw_width(argv[argi]);
-		if (w) width = w;
-		else { count = strtoul(argv[argi], NULL, 0); have_count = 1; }
+		vt_write(idx, "usage: peek [-le|-be] [-b|-h|-w] [-n count] <hex address|name>\r\n");
+		return;
 	}
-	if (!have_count) count = width == 1 ? 64 : 16;
+	if (hw_gate(idx, "peek")) return;
+	if (hw_addr(idx, "peek", pos[0], &addr, &r)) return;
+	hw_defaults(&o, r, &width, &le);
+	if (o.n >= 0) count = (unsigned long)o.n;
 	if (count == 0 || count * width > 4096) { vt_write(idx, "peek: count must be 1..4096 bytes\r\n"); return; }
 	if (addr % width) { vt_write(idx, "peek: address not aligned to the width\r\n"); return; }
+	if (hw_outside_ram(addr, count * width))
+		runlog_line("peek %08lX %s n=%lu%s%s", addr, hw_wname(width, le), count, r ? " " : "", r ? r->name : "");
 
 	for (i = 0; i < count; i++)
 	{
 		unsigned long v;
 		unsigned long a = addr + i * width;
-		if (pos == 0) pos = snprintf(line, sizeof(line), "%08lX:", a);
-		if (hw_read(a, width, &v))
+		if (hw_read(a, width, le, &v))
 		{
-			if (pos > 10) { line[pos] = 0; vt_write(idx, line); vt_write(idx, "\r\n"); }
+			if (pos_line > 10) { line[pos_line] = 0; vt_write(idx, line); vt_write(idx, "\r\n"); }
 			printf_s(idx, "peek: access fault at %08lX\r\n", a);
 			return;
 		}
-		pos += snprintf(line + pos, sizeof(line) - pos, width == 1 ? " %02lX" : width == 2 ? " %04lX" : " %08lX", v);
+		if (count == 1)
+		{
+			if (r && a == r->addr) printf_s(idx, "%s %08lX: %0*lX\r\n", r->name, a, width * 2, v);
+			else printf_s(idx, "%08lX: %0*lX\r\n", a, width * 2, v);
+			return;
+		}
+		if (pos_line == 0) pos_line = snprintf(line, sizeof(line), "%08lX:", a);
+		pos_line += snprintf(line + pos_line, sizeof(line) - pos_line, " %0*lX", width * 2, v);
 		if ((i + 1) * width % 16 == 0 || i + 1 == count)
 		{
 			vt_write(idx, line);
 			vt_write(idx, "\r\n");
-			pos = 0;
+			pos_line = 0;
 		}
 	}
 }
 
-/* poke <addr> <value> [-b|-w|-l] */
+/* poke [-le|-be] [-b|-h|-w] <addr> <hex value> */
 static void cmd_poke(int idx, int argc, char* argv[])
 {
+	struct hwopt o;
+	struct hwreg* r;
+	char* pos[2];
 	unsigned long addr, value;
-	int width = 1;
-	if (argc < 3 || argc > 4 || (argc == 4 && !(width = hw_width(argv[3]))))
+	int np, width, le;
+
+	np = hw_opts(argc, argv, &o, pos, 2);
+	if (np != 2 || o.n >= 0 || o.t_ms >= 0 || o.ne)
 	{
-		vt_write(idx, "usage: poke <hex address> <value> [-b|-w|-l]\r\n");
+		vt_write(idx, "usage: poke [-le|-be] [-b|-h|-w] <hex address|name> <hex value>\r\n");
 		return;
 	}
 	if (hw_gate(idx, "poke")) return;
-	addr = strtoul(argv[1], NULL, 16);
-	value = strtoul(argv[2], NULL, 0);
+	if (hw_addr(idx, "poke", pos[0], &addr, &r)) return;
+	if (parse_hex(pos[1], &value)) { printf_s(idx, "poke: bad value '%s' (hex)\r\n", pos[1]); return; }
+	hw_defaults(&o, r, &width, &le);
 	if (addr % width) { vt_write(idx, "poke: address not aligned to the width\r\n"); return; }
 	if (width < 4 && value >> (8 * width)) { vt_write(idx, "poke: value too large for the width\r\n"); return; }
-	hw_log("poke %08lX = %lX (%d bytes)", addr, value, width);
-	if (hw_write(addr, width, value)) { printf_s(idx, "poke: access fault at %08lX\r\n", addr); return; }
+	runlog_line("poke %08lX = %0*lX %s%s%s", addr, width * 2, value, hw_wname(width, le), r ? " " : "", r ? r->name : "");
+	if (hw_write(addr, width, le, value)) { printf_s(idx, "poke: access fault at %08lX\r\n", addr); return; }
 	printf_s(idx, "%08lX <- %0*lX\r\n", addr, width * 2, value);
 }
 
-/* PCI configuration space through the Name Registry and Expansion Bus
-   Manager, both looked up at run time (no PCI on NuBus Macs). */
+/* ---- poll and sleep: a worker thread, so sshd and the other tabs keep running ---- */
+
+enum { WAIT_SLEEP, WAIT_POLL };
+static struct
+{
+	int kind;
+	unsigned long ms;          /* sleep time or poll timeout */
+	unsigned long addr, mask, value;
+	int width, le, ne;
+} hwwait[MAX_SESSIONS];
+
+static void* hw_wait_thread(void* arg)
+{
+	int idx = (int)(long)arg;
+	struct session* s = &sessions[idx];
+	unsigned long t0 = ms_now(), el = 0, v = 0, reads = 0;
+	int status, w2;
+
+	for (;;)
+	{
+		el = ms_now() - t0;
+		if (s->thread_command == EXIT || !s->in_use) { status = 130; break; }
+		if (hwwait[idx].kind == WAIT_POLL)
+		{
+			if (hw_read(hwwait[idx].addr, hwwait[idx].width, hwwait[idx].le, &v)) { status = 1; break; }
+			reads++;
+			if (((v & hwwait[idx].mask) == hwwait[idx].value) != hwwait[idx].ne) { status = 0; break; }
+		}
+		if (el >= hwwait[idx].ms) { status = hwwait[idx].kind == WAIT_POLL ? 124 : 0; break; }
+		YieldToAnyThread();
+	}
+
+	w2 = hwwait[idx].width * 2;
+	if (hwwait[idx].kind == WAIT_POLL)
+	{
+		runlog_line("poll %08lX: %s after %lu ms, %lu reads, last %0*lX",
+		            hwwait[idx].addr, status == 0 ? "match" : status == 124 ? "timeout" : status == 1 ? "fault" : "stopped",
+		            el, reads, w2, v);
+		if (s->in_use)
+		{
+			if (status == 0) printf_s(idx, "%08lX: %0*lX (after %lu ms, %lu reads)\r\n", hwwait[idx].addr, w2, v, el, reads);
+			else if (status == 1) printf_s(idx, "poll: access fault at %08lX\r\n", hwwait[idx].addr);
+			else printf_s(idx, "poll: %s after %lu ms, %08lX: %0*lX\r\n", status == 124 ? "timeout" : "stopped",
+			              el, hwwait[idx].addr, w2, v);
+		}
+	}
+	if (s->in_use) shell_set_status(idx, status);
+
+	s->worker_mode = WORKER_NONE;
+	s->thread_state = DONE;
+	s->thread_command = WAIT;
+	if (s->in_use && s->type == SESSION_LOCAL)
+		shell_prompt(idx);
+	return 0;
+}
+
+static void start_hw_wait(int idx, const char* cmd)
+{
+	struct session* s = &sessions[idx];
+	ThreadID tid = kNoThreadID;
+	OSErr e;
+	s->thread_command = READ;
+	s->thread_state = OPEN;
+	s->endpoint = kOTInvalidEndpointRef;
+	e = NewThread(kCooperativeThread, hw_wait_thread, (void*)(long)idx, THREAD_STACK_WORKER,
+	              kCreateIfNeeded, NULL, &tid);
+	if (e != noErr)
+	{
+		s->thread_command = WAIT;
+		s->thread_state = DONE;
+		s->thread_id = kNoThreadID;
+		printf_s(idx, "%s: cannot start a thread (err=%d)\r\n", cmd, (int)e);
+		return;
+	}
+	s->thread_id = tid;
+	s->worker_mode = WORKER_WAIT;
+}
+
+/* poll [-le|-be] [-b|-h|-w] [-t ms] [-ne] <addr> <mask> <value>
+   reads until (read & mask) == value (-ne: != value) or the time is up.
+   Status 0 = condition met, 124 = timeout, 1 = access fault, 130 = Ctrl-C */
+static void cmd_poll(int idx, int argc, char* argv[])
+{
+	struct hwopt o;
+	struct hwreg* r;
+	char* pos[3];
+	unsigned long addr, mask, value;
+	int np, width, le;
+
+	np = hw_opts(argc, argv, &o, pos, 3);
+	if (np != 3 || o.n >= 0)
+	{
+		vt_write(idx, "usage: poll [-le|-be] [-b|-h|-w] [-t ms] [-ne] <hex address|name> <hex mask> <hex value>\r\n");
+		return;
+	}
+	if (hw_gate(idx, "poll")) return;
+	if (hw_addr(idx, "poll", pos[0], &addr, &r)) return;
+	if (parse_hex(pos[1], &mask) || parse_hex(pos[2], &value)) { vt_write(idx, "poll: mask and value are hex\r\n"); return; }
+	hw_defaults(&o, r, &width, &le);
+	if (addr % width) { vt_write(idx, "poll: address not aligned to the width\r\n"); return; }
+	if (worker_free(idx, "poll")) return;
+	hwwait[idx].kind = WAIT_POLL;
+	hwwait[idx].ms = o.t_ms >= 0 ? (unsigned long)o.t_ms : 1000;
+	hwwait[idx].addr = addr;
+	hwwait[idx].mask = mask;
+	hwwait[idx].value = value;
+	hwwait[idx].width = width;
+	hwwait[idx].le = le;
+	hwwait[idx].ne = o.ne;
+	runlog_line("poll %08lX %s until (v & %lX) %s %lX, timeout %lu ms%s%s", addr, hw_wname(width, le), mask,
+	            o.ne ? "!=" : "==", value, hwwait[idx].ms, r ? " " : "", r ? r->name : "");
+	start_hw_wait(idx, "poll");
+}
+
+/* sleep <n>: seconds (decimals allowed: 0.25); "500ms" or "2s" with a unit */
+static void cmd_sleep(int idx, int argc, char** argv)
+{
+	char* end;
+	double v;
+	unsigned long ms;
+	if (argc != 2) { vt_write(idx, "usage: sleep <seconds> | sleep <n>ms\r\n"); return; }
+	v = strtod(argv[1], &end);
+	if (end == argv[1] || v < 0 || v > 86400000.0) { vt_write(idx, "usage: sleep <seconds> | sleep <n>ms\r\n"); return; }
+	if (strcmp(end, "ms") == 0) ms = (unsigned long)v;
+	else if (*end == 0 || strcmp(end, "s") == 0) ms = (unsigned long)(v * 1000.0 + 0.5);
+	else { vt_write(idx, "usage: sleep <seconds> | sleep <n>ms\r\n"); return; }
+	if (ms == 0) return;
+	if (worker_free(idx, "sleep")) return;
+	hwwait[idx].kind = WAIT_SLEEP;
+	hwwait[idx].ms = ms;
+	start_hw_wait(idx, "sleep");
+}
+
+/* ticks: TickCount (60 per second since boot) and uptime */
+static void cmd_ticks(int idx, int argc, char* argv[])
+{
+	unsigned long t = TickCount(), s = t / 60;
+	(void)argc; (void)argv;
+	printf_s(idx, "ticks %lu  up %lu:%02lu:%02lu.%02lu  ms %lu\r\n", t,
+	         s / 3600, (s / 60) % 60, s % 60, (t % 60) * 100 / 60, ms_now());
+}
+
+/* ---- text files for regs and src ---- */
+
+/* the data fork as a NUL-terminated block (DisposePtr it); NULL on error */
+static Ptr read_text_file(int idx, const char* cmd, const char* path, long max, long* len)
+{
+	FSSpec spec;
+	short ref;
+	long eof = 0, n;
+	Ptr p;
+	if (resolve_path_alias(idx, path, &spec) != noErr) { printf_s(idx, "%s: %s: file not found\r\n", cmd, path); return NULL; }
+	if (FSpOpenDF(&spec, fsRdPerm, &ref) != noErr) { printf_s(idx, "%s: %s: cannot open\r\n", cmd, path); return NULL; }
+	GetEOF(ref, &eof);
+	if (eof > max) { FSClose(ref); printf_s(idx, "%s: %s: larger than %ld bytes\r\n", cmd, path, max); return NULL; }
+	p = NewPtr(eof + 1);
+	if (!p) { FSClose(ref); printf_s(idx, "%s: out of memory\r\n", cmd); return NULL; }
+	n = eof;
+	if (n > 0 && FSRead(ref, &n, p) != noErr) n = 0;
+	FSClose(ref);
+	p[n] = 0;
+	*len = n;
+	return p;
+}
+
+/* regs                list the named registers
+   regs [-a] <file>    load from a file (-a adds to the list)
+   regs -c             clear
+   File lines: <name> <hex address | name+hexoffset> [le|be] [b|h|w]  (# comments) */
+static void cmd_regs(int idx, int argc, char* argv[])
+{
+	int i, add = 0, lineno = 0, errors = 0, loaded = 0;
+	const char* path;
+	Ptr text;
+	long len;
+	char* p;
+
+	if (argc == 1)
+	{
+		if (!nhwregs) vt_write(idx, "no registers ('regs <file>' loads them)\r\n");
+		for (i = 0; i < nhwregs; i++)
+			printf_s(idx, "%-24s %08lX%s%s\r\n", hwregs[i].name, hwregs[i].addr,
+			         hwregs[i].le == 1 ? " le" : hwregs[i].le == 0 ? " be" : "",
+			         hwregs[i].width == 1 ? " b" : hwregs[i].width == 2 ? " h" : hwregs[i].width == 4 ? " w" : "");
+		return;
+	}
+	if (argc == 2 && strcmp(argv[1], "-c") == 0) { nhwregs = 0; vt_write(idx, "registers cleared\r\n"); return; }
+	if (argc == 3 && strcmp(argv[1], "-a") == 0) add = 1;
+	else if (argc != 2 || argv[1][0] == '-') { vt_write(idx, "usage: regs [-a] <file> | regs -c | regs\r\n"); return; }
+	path = argv[argc - 1];
+
+	text = read_text_file(idx, "regs", path, 32768, &len);
+	if (!text) return;
+	if (!add) nhwregs = 0;
+
+	for (p = text; *p; )
+	{
+		char* tok[5];
+		int nt = 0;
+		char* eol = p;
+		while (*eol && *eol != '\r' && *eol != '\n') eol++;
+		if (*eol) *eol++ = 0;
+		lineno++;
+		{
+			char* c = strchr(p, '#');
+			if (c) *c = 0;
+		}
+		while (nt < 5)
+		{
+			while (*p == ' ' || *p == '\t') p++;
+			if (!*p) break;
+			tok[nt++] = p;
+			while (*p && *p != ' ' && *p != '\t') p++;
+			if (*p) *p++ = 0;
+		}
+		p = eol;
+		if (nt == 0) continue;
+		{
+			unsigned long addr = 0;
+			struct hwreg* base = NULL;
+			struct hwreg* r;
+			int k, le = -1, width = 0, bad = 0;
+			if (nt < 2 || strlen(tok[0]) >= sizeof(hwregs[0].name) || hw_addr_parse(tok[1], &addr, &base)) bad = 1;
+			for (k = 0; k < (int)strlen(tok[0]) && !bad; k++)
+				if (!isalnum((unsigned char)tok[0][k]) && tok[0][k] != '_' && tok[0][k] != '.') bad = 1;
+			if (!bad && isxdigit((unsigned char)tok[0][0]) && parse_hex(tok[0], &addr) == 0) bad = 1;  /* a name that looks like a number */
+			for (k = 2; k < nt && !bad; k++)
+			{
+				if (strcmp(tok[k], "le") == 0) le = 1;
+				else if (strcmp(tok[k], "be") == 0) le = 0;
+				else if (strcmp(tok[k], "b") == 0 || strcmp(tok[k], "8") == 0) width = 1;
+				else if (strcmp(tok[k], "h") == 0 || strcmp(tok[k], "16") == 0) width = 2;
+				else if (strcmp(tok[k], "w") == 0 || strcmp(tok[k], "32") == 0) width = 4;
+				else bad = 1;
+			}
+			if (bad) { printf_s(idx, "regs: %s line %d: expected '<name> <hex address> [le|be] [b|h|w]'\r\n", path, lineno); errors++; continue; }
+			if (base && le < 0) le = base->le;
+			r = reg_find(tok[0], (int)strlen(tok[0]));
+			if (!r)
+			{
+				if (nhwregs >= MAX_REGS) { printf_s(idx, "regs: more than %d registers\r\n", MAX_REGS); errors++; break; }
+				r = &hwregs[nhwregs++];
+				copy_cstr_trunc(r->name, sizeof(r->name), tok[0]);
+			}
+			r->addr = addr;
+			r->le = (signed char)le;
+			r->width = (signed char)width;
+			loaded++;
+		}
+	}
+	DisposePtr(text);
+	printf_s(idx, "%d registers from %s (%d in all)\r\n", loaded, path, nhwregs);
+	if (errors) shell_set_status(idx, 1);
+}
+
+/* ---- membuf: locked, physically contiguous buffers for DMA ---- */
+
+#define MAX_MEMBUF 8
+static struct
+{
+	char name[16];
+	Handle h;            /* temporary memory, or ... */
+	Ptr p;               /* ... the application heap */
+	unsigned long log, phys, size;
+} membufs[MAX_MEMBUF];
+
+static int membuf_find(const char* name)
+{
+	int i;
+	for (i = 0; i < MAX_MEMBUF; i++)
+		if ((membufs[i].h || membufs[i].p) && strcmp(membufs[i].name, name) == 0) return i;
+	return -1;
+}
+
+static void membuf_release(int i)
+{
+	UnlockMemory((void*)membufs[i].log, membufs[i].size);
+	if (membufs[i].h) DisposeHandle(membufs[i].h);
+	if (membufs[i].p) DisposePtr(membufs[i].p);
+	membufs[i].h = NULL;
+	membufs[i].p = NULL;
+}
+
+/* at quit: a device must not keep writing into freed memory, so the
+   test should stop DMA first; the memory goes back to the system here */
+void shell_hw_shutdown(void)
+{
+	int i;
+	for (i = 0; i < MAX_MEMBUF; i++)
+		if (membufs[i].h || membufs[i].p)
+		{
+			runlog_line("membuf %s freed at quit (phys %08lX)", membufs[i].name, membufs[i].phys);
+			membuf_release(i);
+		}
+}
+
+/* "$membuf.<name>.phys", ".log", ".size" (name alone = .log) */
+static int membuf_var(const char* var, char* out, int max)
+{
+	char name[16];
+	const char* dot;
+	int i, n;
+	if (strncmp(var, "membuf.", 7) != 0) return -1;
+	var += 7;
+	dot = strchr(var, '.');
+	n = dot ? (int)(dot - var) : (int)strlen(var);
+	if (n <= 0 || n >= (int)sizeof(name)) return -1;
+	memcpy(name, var, n);
+	name[n] = 0;
+	i = membuf_find(name);
+	if (i < 0) return -1;
+	if (!dot || strcmp(dot, ".log") == 0) snprintf(out, max, "%08lX", membufs[i].log);
+	else if (strcmp(dot, ".phys") == 0) snprintf(out, max, "%08lX", membufs[i].phys);
+	else if (strcmp(dot, ".size") == 0) snprintf(out, max, "%08lX", membufs[i].size);
+	else return -1;
+	return 0;
+}
+
+/* size: decimal, with k or M, or 0x hex */
+static int parse_size(const char* s, unsigned long* v)
+{
+	char* end;
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) return parse_hex(s, v);
+	if (!isdigit((unsigned char)*s)) return -1;
+	*v = strtoul(s, &end, 10);
+	if (*end == 'k' || *end == 'K') { *v *= 1024; end++; }
+	else if (*end == 'M' || *end == 'm') { *v *= 1024 * 1024; end++; }
+	return *end ? -1 : 0;
+}
+
+static void membuf_print(int idx, int i)
+{
+	printf_s(idx, "%-8s %8lu bytes  logical %08lX  physical %08lX  (%s)\r\n", membufs[i].name, membufs[i].size,
+	         membufs[i].log, membufs[i].phys, membufs[i].h ? "temp memory" : "app heap");
+}
+
+/* membuf alloc [-n name] <size>
+   membuf info | free <name> | fill <name> <hex offset> [-le] <hex word> ... */
+static void cmd_membuf(int idx, int argc, char* argv[])
+{
+	const char* sub = argc > 1 ? argv[1] : "";
+	int i;
+
+	if (strcmp(sub, "info") == 0 || argc == 1)
+	{
+		int any = 0;
+		for (i = 0; i < MAX_MEMBUF; i++)
+			if (membufs[i].h || membufs[i].p) { membuf_print(idx, i); any = 1; }
+		if (!any) vt_write(idx, "no buffers ('membuf alloc <size>')\r\n");
+		return;
+	}
+	if (hw_gate(idx, "membuf")) return;
+
+	if (strcmp(sub, "alloc") == 0)
+	{
+		char name[16];
+		unsigned long size, base;
+		const char* size_arg;
+		Handle h = NULL;
+		Ptr p = NULL;
+		OSErr e;
+		LogicalToPhysicalTable tbl;
+		unsigned long nphys = 8;
+
+		if (argc == 5 && strcmp(argv[2], "-n") == 0 && strlen(argv[3]) >= sizeof(name))
+		{
+			vt_write(idx, "membuf: name too long (15 characters)\r\n");
+			return;
+		}
+		if (argc == 5 && strcmp(argv[2], "-n") == 0) { copy_cstr_trunc(name, sizeof(name), argv[3]); size_arg = argv[4]; }
+		else if (argc == 3) { name[0] = 0; size_arg = argv[2]; }
+		else { vt_write(idx, "usage: membuf alloc [-n name] <size>   (64k, 1M, 4096 or 0x1000)\r\n"); return; }
+		if (parse_size(size_arg, &size) || size == 0 || size > 16UL * 1024 * 1024)
+		{
+			vt_write(idx, "membuf: size must be 1 byte .. 16M\r\n");
+			return;
+		}
+		for (i = 0; i < MAX_MEMBUF && (membufs[i].h || membufs[i].p); i++) ;
+		if (i == MAX_MEMBUF) { printf_s(idx, "membuf: at most %d buffers\r\n", MAX_MEMBUF); return; }
+		if (!name[0]) snprintf(name, sizeof(name), "buf%d", i);
+		{
+			const char* c;
+			for (c = name; *c; c++)
+				if (!isalnum((unsigned char)*c) && *c != '_') { vt_write(idx, "membuf: name may only have letters, digits and _\r\n"); return; }
+		}
+		if (membuf_find(name) >= 0) { printf_s(idx, "membuf: '%s' already exists\r\n", name); return; }
+
+		/* temporary memory first (outside the 2 MB partition), else the heap;
+		   4 KB extra so the buffer can start on a page boundary */
+		h = TempNewHandle((Size)(size + 4096), &e);
+		if (h) { HLock(h); base = (unsigned long)*h; }
+		else
+		{
+			p = NewPtr((Size)(size + 4096));
+			if (!p) { printf_s(idx, "membuf: out of memory for %lu bytes\r\n", size); return; }
+			base = (unsigned long)p;
+		}
+		membufs[i].h = h;
+		membufs[i].p = p;
+		membufs[i].size = size;
+		membufs[i].log = (base + 4095) & ~4095UL;
+		copy_cstr_trunc(membufs[i].name, sizeof(membufs[i].name), name);
+		memset((void*)membufs[i].log, 0, size);
+
+		e = LockMemoryContiguous((void*)membufs[i].log, size);
+		if (e != noErr)
+		{
+			if (h) DisposeHandle(h);
+			if (p) DisposePtr(p);
+			membufs[i].h = NULL;
+			membufs[i].p = NULL;
+			printf_s(idx, "membuf: cannot lock %lu bytes physically contiguous (error %d)\r\n", size, (int)e);
+			return;
+		}
+		memset(&tbl, 0, sizeof(tbl));
+		tbl.logical.address = (void*)membufs[i].log;
+		tbl.logical.count = size;
+		e = GetPhysical(&tbl, &nphys);
+		if (e != noErr || nphys != 1 || tbl.physical[0].count < size)
+		{
+			printf_s(idx, "membuf: GetPhysical failed (error %d, %lu ranges)\r\n", (int)e, nphys);
+			membuf_release(i);
+			return;
+		}
+		membufs[i].phys = (unsigned long)tbl.physical[0].address;
+		runlog_line("membuf alloc %s: %lu bytes, logical %08lX, physical %08lX", name, size, membufs[i].log, membufs[i].phys);
+		membuf_print(idx, i);
+		return;
+	}
+
+	if (strcmp(sub, "free") == 0 && argc == 3)
+	{
+		i = membuf_find(argv[2]);
+		if (i < 0) { printf_s(idx, "membuf: no buffer '%s'\r\n", argv[2]); return; }
+		runlog_line("membuf free %s (phys %08lX)", membufs[i].name, membufs[i].phys);
+		membuf_release(i);
+		printf_s(idx, "freed %s\r\n", argv[2]);
+		return;
+	}
+
+	if (strcmp(sub, "fill") == 0 && argc >= 5)
+	{
+		unsigned long off, w, n = 0;
+		int a, le = 0;
+		i = membuf_find(argv[2]);
+		if (i < 0) { printf_s(idx, "membuf: no buffer '%s'\r\n", argv[2]); return; }
+		if (parse_hex(argv[3], &off) || off % 4) { vt_write(idx, "membuf: offset must be hex and a multiple of 4\r\n"); return; }
+		for (a = 4; a < argc; a++)
+		{
+			if (strcmp(argv[a], "-le") == 0) { le = 1; continue; }
+			if (parse_hex(argv[a], &w)) { printf_s(idx, "membuf: bad word '%s' (hex)\r\n", argv[a]); return; }
+			n++;
+		}
+		if (n == 0 || off + n * 4 > membufs[i].size) { vt_write(idx, "membuf: no words, or past the end of the buffer\r\n"); return; }
+		runlog_line("membuf fill %s +%lX: %lu words%s", membufs[i].name, off, n, le ? " le" : "");
+		for (a = 4; a < argc; a++)
+		{
+			if (strcmp(argv[a], "-le") == 0) continue;
+			parse_hex(argv[a], &w);
+			hw_write(membufs[i].log + off, 4, le, w);
+			off += 4;
+		}
+		printf_s(idx, "%lu words written to %s\r\n", n, membufs[i].name);
+		return;
+	}
+
+	vt_write(idx, "usage: membuf alloc [-n name] <size> | info | free <name>\r\n"
+	              "       membuf fill <name> <hex offset> [-le] <hex word> ...\r\n"
+	              "       $membuf.<name>.phys / .log / .size in any command\r\n");
+	shell_set_status(idx, 2);
+}
+
+/* ---- pcicfg: PCI configuration space through the Name Registry and
+   Expansion Bus Manager, both looked up at run time (no PCI on NuBus) ---- */
+
 typedef OSStatus (*reg_iter_create_fn)(RegEntryIter*);
 typedef OSStatus (*reg_iter_fn)(RegEntryIter*, RegEntryIterationOp, RegEntryID*, Boolean*);
 typedef OSStatus (*reg_iter_dispose_fn)(RegEntryIter*);
 typedef OSStatus (*reg_prop_get_fn)(const RegEntryID*, const RegPropertyName*, void*, RegPropertyValueSize*);
+typedef OSStatus (*reg_prop_size_fn)(const RegEntryID*, const RegPropertyName*, RegPropertyValueSize*);
 typedef OSStatus (*reg_id_dispose_fn)(RegEntryID*);
 typedef OSStatus (*cfg_read_fn)(RegEntryIDPtr, LogicalAddress, void*);
 typedef OSStatus (*cfg_write_fn)(RegEntryIDPtr, LogicalAddress, unsigned long);
@@ -10212,6 +10836,7 @@ static struct
 	reg_iter_fn iter;
 	reg_iter_dispose_fn iter_dispose;
 	reg_prop_get_fn prop_get;
+	reg_prop_size_fn prop_size;
 	reg_id_dispose_fn id_dispose;
 	cfg_read_fn read[3];     /* byte, word, long */
 	cfg_write_fn write[3];
@@ -10225,6 +10850,7 @@ static int pci_load(int idx)
 		pci.iter = (reg_iter_fn)lib_symbol("NameRegistryLib", "RegistryEntryIterate");
 		pci.iter_dispose = (reg_iter_dispose_fn)lib_symbol("NameRegistryLib", "RegistryEntryIterateDispose");
 		pci.prop_get = (reg_prop_get_fn)lib_symbol("NameRegistryLib", "RegistryPropertyGet");
+		pci.prop_size = (reg_prop_size_fn)lib_symbol("NameRegistryLib", "RegistryPropertyGetSize");
 		pci.id_dispose = (reg_id_dispose_fn)lib_symbol("NameRegistryLib", "RegistryEntryIDDispose");
 		pci.read[0] = (cfg_read_fn)lib_symbol("PCILib", "ExpMgrConfigReadByte");
 		pci.read[1] = (cfg_read_fn)lib_symbol("PCILib", "ExpMgrConfigReadWord");
@@ -10234,7 +10860,7 @@ static int pci_load(int idx)
 		pci.write[2] = (cfg_write_fn)lib_symbol("PCILib", "ExpMgrConfigWriteLong");
 		pci.loaded = 1;
 	}
-	if (!pci.iter_create || !pci.iter || !pci.iter_dispose || !pci.prop_get || !pci.id_dispose ||
+	if (!pci.iter_create || !pci.iter || !pci.iter_dispose || !pci.prop_get || !pci.prop_size || !pci.id_dispose ||
 	    !pci.read[0] || !pci.read[1] || !pci.read[2] || !pci.write[0] || !pci.write[1] || !pci.write[2])
 	{
 		vt_write(idx, "pcicfg: no PCI support here (NameRegistryLib/PCILib missing)\r\n");
@@ -10243,117 +10869,325 @@ static int pci_load(int idx)
 	return 0;
 }
 
+static unsigned long be32(const unsigned char* b)
+{
+	return ((unsigned long)b[0] << 24) | ((unsigned long)b[1] << 16) | ((unsigned long)b[2] << 8) | b[3];
+}
+
 static unsigned long prop_u32(const RegEntryID* e, const char* name, int* ok)
 {
 	unsigned char b[4];
 	RegPropertyValueSize n = 4;
 	*ok = pci.prop_get(e, (const RegPropertyName*)name, b, &n) == noErr && n == 4;
-	return *ok ? ((unsigned long)b[0] << 24) | ((unsigned long)b[1] << 16) | ((unsigned long)b[2] << 8) | b[3] : 0;
+	return *ok ? be32(b) : 0;
 }
 
-/* walk the PCI devices (entries with vendor-id); for `want` (1-based)
-   stops there and leaves its entry in *found. Prints the list if want == 0. */
-static int pci_walk(int idx, int want, RegEntryID* found)
+/* a PCI device node in the Name Registry (only properties are read) */
+struct pcidev
+{
+	RegEntryID e;
+	int n;                     /* 1-based number in the list */
+	unsigned long vendor, device, cls;
+	int bus, dev, fn;          /* -1 if no "reg" property */
+	int has_aa;                /* has "assigned-addresses" */
+	char name[48];
+};
+
+/* next node with vendor-id and device-id; 1 = got one (caller disposes d->e) */
+static int pci_next(RegEntryIter* it, struct pcidev* d)
+{
+	Boolean done = false;
+	while (pci.iter(it, kRegIterDescendants, &d->e, &done) == noErr && !done)
+	{
+		int ok_v, ok_d, ok_c;
+		unsigned char rb[64];
+		RegPropertyValueSize rn = sizeof(rb), sz = 0, len = sizeof(d->name) - 1;
+		d->vendor = prop_u32(&d->e, "vendor-id", &ok_v);
+		d->device = prop_u32(&d->e, "device-id", &ok_d);
+		if (!ok_v || !ok_d) { pci.id_dispose(&d->e); continue; }
+		d->cls = prop_u32(&d->e, "class-code", &ok_c);
+		if (!ok_c) d->cls = 0;
+		/* "reg": 5 words per range; phys.hi of the first = bus/device/function */
+		d->bus = d->dev = d->fn = -1;
+		if (pci.prop_get(&d->e, (const RegPropertyName*)"reg", rb, &rn) == noErr && rn >= 4)
+		{
+			unsigned long hi = be32(rb);
+			d->bus = (int)((hi >> 16) & 0xFF);
+			d->dev = (int)((hi >> 11) & 0x1F);
+			d->fn = (int)((hi >> 8) & 7);
+		}
+		d->has_aa = pci.prop_size(&d->e, (const RegPropertyName*)"assigned-addresses", &sz) == noErr && sz >= 20;
+		if (pci.prop_get(&d->e, (const RegPropertyName*)"name", d->name, &len) != noErr) len = 0;
+		d->name[len] = 0;
+		d->n++;
+		return 1;
+	}
+	return 0;
+}
+
+static void pci_label(const struct pcidev* d, char* out, int max)
+{
+	if (d->bus >= 0) snprintf(out, max, "%02X:%02X.%X %04lX:%04lX", d->bus, d->dev, d->fn, d->vendor & 0xFFFF, d->device & 0xFFFF);
+	else snprintf(out, max, "??:??.? %04lX:%04lX", d->vendor & 0xFFFF, d->device & 0xFFFF);
+}
+
+static void pci_print(int idx, const struct pcidev* d)
+{
+	char label[40];
+	pci_label(d, label, sizeof(label));
+	printf_s(idx, "%2d  %s  class %06lX  %-14s%s\r\n", d->n, label, d->cls & 0xFFFFFF, d->name,
+	         d->has_aa ? "" : "  (no assigned-addresses: skipped)");
+}
+
+/* the address ranges: assigned-addresses (PCI side) and AAPL,address (CPU side) */
+static void pci_print_ranges(int idx, const struct pcidev* d)
+{
+	unsigned char aa[16 * 20], al[16 * 4];
+	RegPropertyValueSize naa = sizeof(aa), nal = sizeof(al);
+	int i, count;
+	static const char* space[4] = { "cfg", "io", "mem32", "mem64" };
+	if (pci.prop_get(&d->e, (const RegPropertyName*)"assigned-addresses", aa, &naa) != noErr) naa = 0;
+	if (pci.prop_get(&d->e, (const RegPropertyName*)"AAPL,address", al, &nal) != noErr) nal = 0;
+	count = (int)(naa / 20);
+	for (i = 0; i < count; i++)
+	{
+		unsigned long hi = be32(aa + i * 20), lo = be32(aa + i * 20 + 8), size = be32(aa + i * 20 + 16);
+		if ((int)(nal / 4) > i)
+			printf_s(idx, "      BAR %02lX %-5s%s pci %08lX size %08lX  cpu %08lX\r\n", hi & 0xFF, space[(hi >> 24) & 3],
+			         (hi & 0x40000000UL) ? " pf" : "   ", lo, size, be32(al + i * 4));
+		else
+			printf_s(idx, "      BAR %02lX %-5s%s pci %08lX size %08lX\r\n", hi & 0xFF, space[(hi >> 24) & 3],
+			         (hi & 0x40000000UL) ? " pf" : "   ", lo, size);
+	}
+	if (count == 0) vt_write(idx, "      (no address ranges)\r\n");
+}
+
+/* <n>, <vendor:device> (the first match) or <bus:dev.fn>; 0 = found in *d */
+static int pci_open(int idx, const char* spec, struct pcidev* d)
 {
 	RegEntryIter it;
-	RegEntryID e;
-	Boolean done = false;
-	int n = 0;
-	if (pci.iter_create(&it) != noErr) return 0;
-	while (pci.iter(&it, kRegIterDescendants, &e, &done) == noErr && !done)
+	unsigned long a = 0, b = 0, c = 0, num = 0;
+	int kind;
+	const char* colon = strchr(spec, ':');
+	const char* dot = colon ? strchr(colon, '.') : NULL;
+	char tmp[16];
+
+	if (parse_dec(spec, &num) == 0) kind = 0;
+	else if (colon && strlen(spec) < sizeof(tmp))
 	{
-		int ok_v, ok_d, ok_c, ok_r;
-		unsigned long vendor = prop_u32(&e, "vendor-id", &ok_v);
-		unsigned long device = prop_u32(&e, "device-id", &ok_d);
-		unsigned long cls = prop_u32(&e, "class-code", &ok_c);
-		unsigned long reg = 0;
+		strcpy(tmp, spec);
+		tmp[colon - spec] = 0;
+		if (dot) tmp[dot - spec] = 0;
+		if (parse_hex(tmp, &a) || parse_hex(tmp + (colon - spec) + 1, &b) || (dot && parse_hex(tmp + (dot - spec) + 1, &c)))
+			kind = -1;
+		else kind = dot ? 2 : 1;
+	}
+	else kind = -1;
+	if (kind < 0) { printf_s(idx, "pcicfg: bad device '%s' (number, vendor:device or bus:dev.fn)\r\n", spec); return -1; }
+
+	d->n = 0;
+	if (pci.iter_create(&it) != noErr) { vt_write(idx, "pcicfg: cannot read the Name Registry\r\n"); return -1; }
+	while (pci_next(&it, d))
+	{
+		int hit = kind == 0 ? (unsigned long)d->n == num
+		        : kind == 1 ? (d->vendor & 0xFFFF) == a && (d->device & 0xFFFF) == b
+		        : d->bus == (int)a && d->dev == (int)b && d->fn == (int)c;
+		if (hit)
 		{
-			/* "reg" holds 5 words per address range; the first word of the
-			   first range is phys.hi = bus/device/function */
-			unsigned char rb[64];
-			RegPropertyValueSize rn = sizeof(rb);
-			ok_r = pci.prop_get(&e, (const RegPropertyName*)"reg", rb, &rn) == noErr && rn >= 4;
-			if (ok_r) reg = ((unsigned long)rb[0] << 24) | ((unsigned long)rb[1] << 16) | ((unsigned long)rb[2] << 8) | rb[3];
+			pci.iter_dispose(&it);
+			if (!d->has_aa)
+			{
+				printf_s(idx, "pcicfg: device %d (%s) has no assigned-addresses; skipped "
+				              "(reading such nodes has hung the machine)\r\n", d->n, d->name);
+				pci.id_dispose(&d->e);
+				return -1;
+			}
+			return 0;
 		}
-		if (!ok_v || !ok_d) { pci.id_dispose(&e); continue; }
-		n++;
-		if (want == n) { *found = e; break; }
-		if (want == 0)
-		{
-			char name[48];
-			RegPropertyValueSize len = sizeof(name) - 1;
-			if (pci.prop_get(&e, (const RegPropertyName*)"name", name, &len) != noErr) len = 0;
-			name[len] = 0;
-			if (ok_r)
-				printf_s(idx, "%2d  %02lX:%02lX.%lX  %04lX:%04lX  class %06lX  %s\r\n", n,
-				         (reg >> 16) & 0xFF, (reg >> 11) & 0x1F, (reg >> 8) & 7, vendor & 0xFFFF, device & 0xFFFF,
-				         ok_c ? cls & 0xFFFFFF : 0, name);
-			else
-				printf_s(idx, "%2d  ??:??.?  %04lX:%04lX  class %06lX  %s\r\n", n,
-				         vendor & 0xFFFF, device & 0xFFFF, ok_c ? cls & 0xFFFFFF : 0, name);
-		}
-		pci.id_dispose(&e);
+		pci.id_dispose(&d->e);
 	}
 	pci.iter_dispose(&it);
-	return want ? (want <= n ? 1 : 0) : n;
+	printf_s(idx, "pcicfg: no device %s ('pcicfg' lists them)\r\n", spec);
+	return -1;
 }
 
-/* pcicfg                         list devices
-   pcicfg <n> [offset [count]]    read config space (longs; default all 256 bytes)
-   pcicfg <n> <offset> -w <value> [-b|-w|-l]   write */
+/* pcicfg [list]                                  devices
+   pcicfg find <vendor:device>                    devices with their address ranges
+   pcicfg info <dev>                              one device with its address ranges
+   pcicfg read [-b|-h|-w] [-n N] <dev> <offset>   config space
+   pcicfg write [-b|-h|-w] <dev> <offset> <value>
+   pcicfg dump <dev>                              all 256 bytes
+   <dev> = number from the list, vendor:device or bus:dev.fn; numbers are hex */
 static void cmd_pcicfg(int idx, int argc, char* argv[])
 {
-	RegEntryID dev;
-	unsigned long off = 0, count = 64, i;
-	int n;
+	const char* sub = argc > 1 ? argv[1] : "list";
+	struct pcidev d;
+	RegEntryIter it;
+	char label[40];
 
 	if (hw_gate(idx, "pcicfg")) return;
 	if (pci_load(idx)) return;
-	if (argc == 1)
+
+	if (strcmp(sub, "list") == 0 || strcmp(sub, "find") == 0)
 	{
-		vt_write(idx, " #  bus:dev.f  vend:dev   class         name\r\n");
-		if (pci_walk(idx, 0, &dev) == 0) vt_write(idx, "pcicfg: no PCI devices found\r\n");
+		unsigned long v = 0, dv = 0;
+		int found = 0, find = sub[0] == 'f';
+		if (find)
+		{
+			const char* colon = argc == 3 ? strchr(argv[2], ':') : NULL;
+			char tmp[16];
+			if (!colon || strlen(argv[2]) >= sizeof(tmp)) { vt_write(idx, "usage: pcicfg find <vendor:device>   (hex, e.g. 3d3d:0008)\r\n"); return; }
+			strcpy(tmp, argv[2]);
+			tmp[colon - argv[2]] = 0;
+			if (parse_hex(tmp, &v) || parse_hex(colon + 1, &dv)) { vt_write(idx, "pcicfg: vendor and device are hex\r\n"); return; }
+		}
+		else vt_write(idx, " #  bus:dv.f vend:dev   class         name\r\n");
+		d.n = 0;
+		if (pci.iter_create(&it) != noErr) { vt_write(idx, "pcicfg: cannot read the Name Registry\r\n"); return; }
+		while (pci_next(&it, &d))
+		{
+			if (!find || ((d.vendor & 0xFFFF) == v && (d.device & 0xFFFF) == dv))
+			{
+				pci_print(idx, &d);
+				if (find && d.has_aa) pci_print_ranges(idx, &d);
+				found++;
+			}
+			pci.id_dispose(&d.e);
+		}
+		pci.iter_dispose(&it);
+		if (!found) printf_s(idx, "pcicfg: no %s\r\n", find ? "such device" : "PCI devices found");
 		return;
 	}
-	n = atoi(argv[1]);
-	if (n <= 0 || !pci_walk(idx, n, &dev)) { printf_s(idx, "pcicfg: no device %s ('pcicfg' lists them)\r\n", argv[1]); return; }
-	if (argc >= 3) off = strtoul(argv[2], NULL, 0);
 
-	if (argc >= 5 && strcmp(argv[3], "-w") == 0)
+	if (strcmp(sub, "info") == 0 && argc == 3)
 	{
-		unsigned long value = strtoul(argv[4], NULL, 0);
-		int width = argc == 6 ? hw_width(argv[5]) : 4;
-		int k = width == 1 ? 0 : width == 2 ? 1 : 2;
-		OSStatus e;
-		if (!width || off % width || off + width > 256 || (width < 4 && value >> (8 * width)))
+		if (pci_open(idx, argv[2], &d)) return;
+		pci_print(idx, &d);
+		pci_print_ranges(idx, &d);
+		pci.id_dispose(&d.e);
+		return;
+	}
+
+	if (strcmp(sub, "dump") == 0 && argc == 3)
+	{
+		unsigned long off;
+		if (pci_open(idx, argv[2], &d)) return;
+		pci_label(&d, label, sizeof(label));
+		runlog_line("pcicfg dump %s %s", label, d.name);
+		for (off = 0; off < 256; off += 4)
 		{
-			vt_write(idx, "pcicfg: bad offset, width or value\r\n");
-			pci.id_dispose(&dev);
+			UInt32 v = 0;
+			OSStatus e = pci.read[2](&d.e, (LogicalAddress)off, &v);
+			if (off % 16 == 0) printf_s(idx, "%02lX:", off);
+			if (e != noErr) printf_s(idx, " (err %ld)", (long)e);
+			else printf_s(idx, " %08lX", (unsigned long)v);
+			if (off % 16 == 12) vt_write(idx, "\r\n");
+		}
+		pci.id_dispose(&d.e);
+		return;
+	}
+
+	if ((strcmp(sub, "read") == 0 || strcmp(sub, "write") == 0) && argc >= 4)
+	{
+		struct hwopt o;
+		char* pos[3];
+		unsigned long off, value = 0, count, i;
+		int write = sub[0] == 'w', np, width, k;
+		/* skip the subcommand: hw_opts starts at argv[1] */
+		np = hw_opts(argc - 1, argv + 1, &o, pos, 3);
+		if (np != (write ? 3 : 2) || o.le >= 0 || o.t_ms >= 0 || o.ne || (write && o.n >= 0) ||
+		    parse_hex(pos[1], &off) || (write && parse_hex(pos[2], &value)))
+		{
+			vt_write(idx, write ? "usage: pcicfg write [-b|-h|-w] <dev> <hex offset> <hex value>\r\n"
+			                    : "usage: pcicfg read [-b|-h|-w] [-n count] <dev> <hex offset>\r\n");
 			return;
 		}
-		hw_log("pcicfg %d write %02lX = %lX (%d bytes)", n, off, value, width);
-		e = pci.write[k](&dev, (LogicalAddress)off, value);
-		if (e != noErr) printf_s(idx, "pcicfg: write failed (%ld)\r\n", (long)e);
-		else printf_s(idx, "dev %d  %02lX <- %0*lX\r\n", n, off, width * 2, value);
-		pci.id_dispose(&dev);
+		width = o.width ? o.width : 4;
+		k = width == 1 ? 0 : width == 2 ? 1 : 2;
+		count = o.n > 0 ? (unsigned long)o.n : 1;
+		if (off % width || off + count * width > 256 || (width < 4 && value >> (8 * width)))
+		{
+			vt_write(idx, "pcicfg: offset must be aligned and below 0x100, value must fit the width\r\n");
+			return;
+		}
+		if (pci_open(idx, pos[0], &d)) return;
+		pci_label(&d, label, sizeof(label));
+		if (write)
+		{
+			OSStatus e;
+			runlog_line("pcicfg write %s %02lX = %0*lX w%d", label, off, width * 2, value, width * 8);
+			e = pci.write[k](&d.e, (LogicalAddress)off, value);
+			if (e != noErr) printf_s(idx, "pcicfg: write failed (%ld)\r\n", (long)e);
+			else printf_s(idx, "%s  %02lX <- %0*lX\r\n", label, off, width * 2, value);
+		}
+		else
+		{
+			runlog_line("pcicfg read %s %02lX w%d n=%lu", label, off, width * 8, count);
+			for (i = 0; i < count; i++)
+			{
+				unsigned long o2 = off + i * width;
+				OSStatus e;
+				if (width == 1) { UInt8 v = 0; e = pci.read[0](&d.e, (LogicalAddress)o2, &v); value = v; }
+				else if (width == 2) { UInt16 v = 0; e = pci.read[1](&d.e, (LogicalAddress)o2, &v); value = v; }
+				else { UInt32 v = 0; e = pci.read[2](&d.e, (LogicalAddress)o2, &v); value = v; }
+				if (e != noErr) { printf_s(idx, "pcicfg: read at %02lX failed (%ld)\r\n", o2, (long)e); break; }
+				printf_s(idx, "%02lX: %0*lX\r\n", o2, width * 2, value);
+			}
+		}
+		pci.id_dispose(&d.e);
 		return;
 	}
 
-	if (argc >= 4) count = strtoul(argv[3], NULL, 0);
-	else if (argc == 3) count = 1;
-	off &= ~3UL;
-	if (off >= 256) { vt_write(idx, "pcicfg: offset must be below 0x100\r\n"); pci.id_dispose(&dev); return; }
-	if (count == 0 || off + count * 4 > 256) count = (256 - off) / 4;
-	for (i = 0; i < count; i++)
+	vt_write(idx, "usage: pcicfg [list] | find <vendor:device> | info <dev> | dump <dev>\r\n"
+	              "       pcicfg read [-b|-h|-w] [-n count] <dev> <hex offset>\r\n"
+	              "       pcicfg write [-b|-h|-w] <dev> <hex offset> <hex value>\r\n"
+	              "       <dev> = number from the list, vendor:device or bus:dev.fn\r\n");
+	shell_set_status(idx, 2);
+}
+
+/* ---- lastrun: how the previous run of SevenTTY ended ---- */
+
+/* lastrun [-n lines] */
+static void cmd_lastrun(int idx, int argc, char* argv[])
+{
+	unsigned long want = 20;
+	const char* tail = runlog_prev_tail();
+	const char* p;
+	unsigned long lines = 0;
+	int state = runlog_prev_state();
+
+	if (argc == 3 && strcmp(argv[1], "-n") == 0 && parse_dec(argv[2], &want) == 0) ;
+	else if (argc != 1) { vt_write(idx, "usage: lastrun [-n lines]\r\n"); return; }
+
+	vt_write(idx, runlog_prev_summary());
+	vt_write(idx, "\r\n");
+	/* the last `want` lines of the previous run: count, then skip the rest */
+	for (p = tail; *p; p++)
+		if ((p == tail || p[-1] == '\r' || p[-1] == '\n') && *p != '\r' && *p != '\n') lines++;
+	p = tail;
+	while (lines > want && *p)
 	{
-		UInt32 v = 0;
-		OSStatus e = pci.read[2](&dev, (LogicalAddress)(off + 4 * i), &v);
-		if (i % 4 == 0) printf_s(idx, "%02lX:", off + 4 * i);
-		if (e != noErr) printf_s(idx, " (err %ld)", (long)e);
-		else printf_s(idx, " %08lX", (unsigned long)v);
-		if (i % 4 == 3 || i + 1 == count) vt_write(idx, "\r\n");
+		while (*p && *p != '\r' && *p != '\n') p++;
+		while (*p == '\r' || *p == '\n') p++;
+		lines--;
 	}
-	pci.id_dispose(&dev);
+	while (*p == '\r' || *p == '\n') p++;
+	if (want > 0 && *p) vt_write(idx, "--- end of the previous run's log:\r\n");
+	while (*p && want > 0)
+	{
+		const char* e = p;
+		char line[330];
+		int n;
+		while (*e && *e != '\r' && *e != '\n') e++;
+		n = (int)(e - p) < (int)sizeof(line) - 1 ? (int)(e - p) : (int)sizeof(line) - 1;
+		memcpy(line, p, n);
+		line[n] = 0;
+		if (n) { vt_write(idx, line); vt_write(idx, "\r\n"); }
+		p = e;
+		while (*p == '\r' || *p == '\n') p++;
+	}
+	/* 1 when the previous run crashed, for scripts ("lastrun || ...") */
+	shell_set_status(idx, state == 1 || state == 2);
 }
 
 /* ------------------------------------------------------------------ */
@@ -11700,7 +12534,7 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    basename <path>    filename part of path",
 		"    dirname <path>     directory part of path",
 		"    seq [first] last   print number sequence",
-		"    sleep <seconds>    wait N seconds",
+		"    sleep <s> / <n>ms  wait (0.5 = half a second)",
 		"    echo [text...]     print text",
 		"    clear              clear screen",
 		"    df [-m|-h]         show disk usage",
@@ -11731,9 +12565,16 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    gestalt [SEL ...]  Gestalt values",
 		"    rlist <f> [TYPE]   list resources",
 		"    rget <f> TYPE id   resource bytes (stdout or -o file)",
-		"    peek <addr> [n] [-b|-w|-l]  read memory (see sshd hw)",
-		"    poke <addr> <v> [-b|-w|-l]  write memory",
-		"    pcicfg [n [off [cnt]]]      PCI devices / config space",
+		"  test bench (over ssh: 'sshd hw on' at the Mac; numbers are hex):",
+		"    peek [-le] [-b|-h|-w] [-n N] <addr|name>   read",
+		"    poke [-le] [-b|-h|-w] <addr|name> <value>  write",
+		"    poll [-le] [-t ms] [-ne] <addr> <mask> <value>  wait for bits",
+		"    membuf alloc [-n name] <size> | info | free | fill",
+		"    pcicfg [list] | find v:d | info | read | write | dump",
+		"    regs [-a] <file>   named registers (peek GCommandStatus)",
+		"    src [-e] <file>    run a file of commands, logged per line",
+		"    lastrun [-n N]     how the previous run ended (crash?)",
+		"    ticks              TickCount, uptime and milliseconds",
 		"    tail -f <file>     follow a growing file",
 		"    date -s \"Y-M-D h:m\" set the clock (or @unixtime)",
 		"    unbin|debinhex -   unpack stdin (over ssh)",
@@ -11816,12 +12657,12 @@ static const char* shell_commands[] = {
 	"cls", "cmp", "colors", "copy", "cp", "crc32", "cut", "date", "debinhex", "del",
 	"delete", "df", "dir", "dirname", "dos2unix", "echo", "exit", "ext", "file",
 	"fixtype", "fold", "free", "ftp", "gestalt", "getinfo", "grep", "head", "help", "hexdump",
-	"history", "host", "hostname", "ifconfig", "info", "label", "less",
-	"ln", "ls", "mac2unix", "macbin", "md", "md5sum", "mkdir", "more", "mv", "nc",
-	"nl", "open", "osa", "pcicfg", "peek", "ping", "poke", "ps", "pwd", "quit", "rd", "readlink",
-	"realpath", "reboot", "ren", "rename", "restart", "rev", "rget", "rlist", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
+	"history", "host", "hostname", "ifconfig", "info", "label", "lastrun", "less",
+	"ln", "ls", "mac2unix", "macbin", "md", "md5sum", "membuf", "mkdir", "more", "mv", "nc",
+	"nl", "open", "osa", "pcicfg", "peek", "ping", "poke", "poll", "ps", "pwd", "quit", "rd", "readlink",
+	"realpath", "reboot", "regs", "ren", "rename", "restart", "rev", "rget", "rlist", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
 	"screenshot", "setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
-	"ssh", "sshd", "strings", "tail", "telnet", "touch", "tx", "type", "unbin", "uname",
+	"source", "src", "ssh", "sshd", "strings", "tail", "telnet", "ticks", "touch", "tx", "type", "unbin", "uname",
 	"unix2dos", "unix2mac", "uptime", "wc", "wget", "which", "xxd"
 };
 #define NUM_SHELL_COMMANDS (sizeof(shell_commands) / sizeof(shell_commands[0]))
@@ -12403,6 +13244,140 @@ static char chain_next(int idx, char* out, int max)
 	return op;
 }
 
+/* ---- run log: BEGIN/END around every input line (see runlog.h) ---- */
+
+static int rl_open[MAX_SESSIONS];
+static unsigned long rl_t0[MAX_SESSIONS];
+
+/* lines with a password are not written to disk */
+static const char* rl_text(const char* line)
+{
+	return strstr(line, "password") ? "(line with 'password', not logged)" : line;
+}
+
+static void rl_begin(int idx, const char* line)
+{
+	rl_open[idx] = 1;
+	rl_t0[idx] = TickCount();
+	runlog_line("BEGIN #%d %s: %s", idx, sessions[idx].remote ? "ssh" : "local", rl_text(line));
+}
+
+static void rl_end(int idx)
+{
+	if (!rl_open[idx]) return;
+	rl_open[idx] = 0;
+	runlog_line("END #%d status %d (%lu ms)", idx, shell_get_status(idx), (TickCount() - rl_t0[idx]) * 50 / 3);
+}
+
+/* ---- src: run a text file of commands, one line at a time ---- */
+
+/* The script feeds the list machinery: when the current line is done,
+   shell_chain_step asks script_next for the next one. What followed
+   "src" on its own line ("src a && echo ok") runs after the script. */
+static struct
+{
+	int active;
+	Ptr text;
+	long len, pos;
+	int line_no, last_run, stop_on_error;
+	char name[64];
+	char rest[512];          /* the rest of the list "src" was in */
+	char rest_op;
+} script[MAX_SESSIONS];
+
+static void script_free(int idx)
+{
+	if (script[idx].text) DisposePtr(script[idx].text);
+	script[idx].text = NULL;
+	script[idx].active = 0;
+}
+
+/* the script is done: continue with the rest of the list; 1 = there is more */
+static int script_end(int idx)
+{
+	script_free(idx);
+	copy_cstr_trunc(chain[idx].buf, sizeof(chain[idx].buf), script[idx].rest);
+	chain[idx].pos = 0;
+	chain[idx].op = script[idx].rest_op;
+	return chain[idx].buf[0] != 0;
+}
+
+/* Ctrl-C or a new input line while a script was running */
+static void script_abort(int idx)
+{
+	runlog_line("src %s: stopped at line %d", script[idx].name, script[idx].last_run);
+	script_free(idx);
+}
+
+/* load the next line into the list buffer; 1 = there is something to run */
+static int script_next(int idx)
+{
+	char* t = script[idx].text;
+	if (script[idx].stop_on_error && script[idx].last_run > 0 && shell_get_status(idx) != 0)
+	{
+		int st_now = shell_get_status(idx);
+		printf_s(idx, "src: %s line %d failed (status %d), stopping\r\n", script[idx].name, script[idx].last_run, st_now);
+		runlog_line("src %s: stopped at line %d, status %d", script[idx].name, script[idx].last_run, st_now);
+		shell_set_status(idx, st_now);
+		return script_end(idx);
+	}
+	while (script[idx].pos < script[idx].len)
+	{
+		long a = script[idx].pos, e = a;
+		int n;
+		while (e < script[idx].len && t[e] != '\r' && t[e] != '\n') e++;
+		script[idx].pos = e;
+		if (e < script[idx].len && t[e] == '\r') script[idx].pos++;
+		if (script[idx].pos < script[idx].len && t[script[idx].pos] == '\n') script[idx].pos++;
+		script[idx].line_no++;
+		while (a < e && (t[a] == ' ' || t[a] == '\t')) a++;
+		while (e > a && (t[e - 1] == ' ' || t[e - 1] == '\t')) e--;
+		if (a == e || t[a] == '#') continue;
+		n = (int)(e - a);
+		if (n >= (int)sizeof(chain[idx].buf))
+		{
+			printf_s(idx, "src: %s line %d is too long\r\n", script[idx].name, script[idx].line_no);
+			return script_end(idx);
+		}
+		memcpy(chain[idx].buf, t + a, n);
+		chain[idx].buf[n] = 0;
+		chain[idx].pos = 0;
+		chain[idx].op = ';';
+		script[idx].last_run = script[idx].line_no;
+		runlog_line("src %s:%d> %s", script[idx].name, script[idx].line_no, rl_text(chain[idx].buf));
+		return 1;
+	}
+	runlog_line("src %s: done, status %d", script[idx].name, shell_get_status(idx));
+	return script_end(idx);
+}
+
+/* src [-e] <file>: -e stops at the first command with a non-zero status */
+static void cmd_src(int idx, int argc, char* argv[])
+{
+	int stop = argc == 3 && strcmp(argv[1], "-e") == 0;
+	long len;
+	Ptr text;
+	if (argc != 2 + stop) { vt_write(idx, "usage: src [-e] <file>\r\n"); return; }
+	if (script[idx].active) { vt_write(idx, "src: a script is already running in this tab\r\n"); return; }
+	if (!chain[idx].active) { vt_write(idx, "src: only as a shell command\r\n"); return; }
+	text = read_text_file(idx, "src", argv[argc - 1], 65536, &len);
+	if (!text) return;
+	script[idx].active = 1;
+	script[idx].text = text;
+	script[idx].len = len;
+	script[idx].pos = 0;
+	script[idx].line_no = 0;
+	script[idx].last_run = 0;
+	script[idx].stop_on_error = stop;
+	copy_cstr_trunc(script[idx].name, sizeof(script[idx].name), argv[argc - 1]);
+	/* the rest of the current list waits until the script is done */
+	copy_cstr_trunc(script[idx].rest, sizeof(script[idx].rest), chain[idx].buf + chain[idx].pos);
+	script[idx].rest_op = chain[idx].op;
+	chain[idx].buf[0] = 0;
+	chain[idx].pos = 0;
+	shell_set_status(idx, 0);
+}
+
 static void shell_chain_step(int idx)
 {
 	struct session* s = &sessions[idx];
@@ -12420,8 +13395,16 @@ static void shell_chain_step(int idx)
 			if (s->thread_id != kNoThreadID) return;
 		}
 
+		if (!chain[idx].buf[chain[idx].pos])
+		{
+			/* one script line per pass of the main loop, so sshd output,
+			   other tabs and Ctrl-C get a turn between lines */
+			if (script[idx].active && script_next(idx)) { if (script[idx].active) return; continue; }
+			chain[idx].active = 0;
+			rl_end(idx);
+			break;
+		}
 		before = chain[idx].op;
-		if (!chain[idx].buf[chain[idx].pos]) { chain[idx].active = 0; break; }
 		after = chain_next(idx, seg, sizeof(seg));
 		chain[idx].op = after ? after : ';';
 
@@ -12436,7 +13419,12 @@ static void shell_chain_step(int idx)
 /* a whole input line: a single command or a list */
 static void shell_execute(int idx, char* line)
 {
+	const char* p;
 	if (idx < 0 || idx >= MAX_SESSIONS) return;
+	if (script[idx].active) script_abort(idx);
+	rl_end(idx);
+	for (p = line; *p == ' ' || *p == '\t'; p++) ;
+	if (*p) rl_begin(idx, line);
 	copy_cstr_trunc(chain[idx].buf, sizeof(chain[idx].buf), line);
 	chain[idx].pos = 0;
 	chain[idx].op = ';';
@@ -12451,7 +13439,13 @@ static void shell_chain_idle(void)
 	for (i = 0; i < MAX_SESSIONS; i++)
 	{
 		struct session* s = &sessions[i];
-		if (!chain[i].active) continue;
+		if (!chain[i].active)
+		{
+			/* stopped by Ctrl-C or a closed tab */
+			if (script[i].active) script_abort(i);
+			rl_end(i);
+			continue;
+		}
 		if (!s->in_use) { chain[i].active = 0; continue; }
 		shell_chain_step(i);
 		/* the list is done: the prompt the worker skipped (local tabs only;
@@ -12461,6 +13455,44 @@ static void shell_chain_idle(void)
 	}
 }
 
+/* $membuf.<name>.phys/.log/.size and $? (status of the last command).
+   Other $ signs, and anything in single quotes, stay as they are.
+   -1 (after a message) for an unknown buffer */
+static int expand_vars(int idx, const char* in, char* out, int max)
+{
+	int o = 0;
+	char q = 0;
+	while (*in)
+	{
+		char c = *in;
+		if (c == '\'' ) q = !q;
+		if (c == '$' && !q && (in[1] == '?' || strncmp(in + 1, "membuf.", 7) == 0))
+		{
+			char name[48], val[16];
+			int n = 0, k;
+			in++;
+			if (*in == '?') { snprintf(val, sizeof(val), "%d", shell_get_status(idx)); in++; }
+			else
+			{
+				while ((isalnum((unsigned char)*in) || *in == '_' || *in == '.') && n < (int)sizeof(name) - 1) name[n++] = *in++;
+				if (n > 0 && name[n - 1] == '.') { n--; in--; }   /* a trailing dot is punctuation */
+				name[n] = 0;
+				if (membuf_var(name, val, sizeof(val)))
+				{
+					printf_s(idx, "%s: no such buffer ($%s; 'membuf info' lists them)\r\n", "membuf", name);
+					return -1;
+				}
+			}
+			for (k = 0; val[k] && o < max - 1; k++) out[o++] = val[k];
+			continue;
+		}
+		if (o < max - 1) out[o++] = c;
+		in++;
+	}
+	out[o] = 0;
+	return 0;
+}
+
 static void shell_execute_one(int idx, char* line)
 {
 	char line_copy[256];
@@ -12468,8 +13500,11 @@ static void shell_execute_one(int idx, char* line)
 	int redir_append = 0;
 	int i;
 
-	strncpy(line_copy, line, sizeof(line_copy) - 1);
-	line_copy[255] = '\0';
+	if (expand_vars(idx, line, line_copy, sizeof(line_copy)))
+	{
+		shell_set_status(idx, 1);
+		return;
+	}
 
 	char* argv[MAX_ARGS];
 	int argc = parse_args(line_copy, argv, MAX_ARGS);
@@ -12604,6 +13639,13 @@ static void shell_execute_one(int idx, char* line)
 	else if (strcmp(cmd, "peek") == 0)     cmd_peek(idx, argc, argv);
 	else if (strcmp(cmd, "poke") == 0)     cmd_poke(idx, argc, argv);
 	else if (strcmp(cmd, "pcicfg") == 0)   cmd_pcicfg(idx, argc, argv);
+	else if (strcmp(cmd, "poll") == 0)     cmd_poll(idx, argc, argv);
+	else if (strcmp(cmd, "membuf") == 0)   cmd_membuf(idx, argc, argv);
+	else if (strcmp(cmd, "regs") == 0)     cmd_regs(idx, argc, argv);
+	else if (strcmp(cmd, "src") == 0)      cmd_src(idx, argc, argv);
+	else if (strcmp(cmd, "source") == 0)   cmd_src(idx, argc, argv);
+	else if (strcmp(cmd, "lastrun") == 0)  cmd_lastrun(idx, argc, argv);
+	else if (strcmp(cmd, "ticks") == 0)    cmd_ticks(idx, argc, argv);
 	else if (strcmp(cmd, "macbin") == 0)   cmd_macbin(idx, argc, argv);
 	else if (strcmp(cmd, "run") == 0)      cmd_run(idx, argc, argv);
 	else if (strcmp(cmd, "quit") == 0 && argc > 1) cmd_quit_app(idx, argc, argv);
@@ -12904,6 +13946,12 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 		s->shell_line_len = 0;
 		s->shell_cursor_pos = 0;
 		s->shell_line[0] = '\0';
+		if (chain[session_idx].active)
+		{
+			/* a script between two lines: stop it (shell_chain_idle logs it) */
+			chain[session_idx].active = 0;
+			shell_set_status(session_idx, 130);
+		}
 		shell_prompt(session_idx);
 		return;
 	}

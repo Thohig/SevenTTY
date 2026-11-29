@@ -11,6 +11,7 @@
 #include "telnet.h"
 #include "shell.h"
 #include "sshd_mac.h"
+#include "runlog.h"
 #include "debug.h"
 
 #include <Threads.h>
@@ -3094,6 +3095,9 @@ int main(int argc, char** argv)
 	// initialize font metrics (shared across all windows)
 	init_font_metrics();
 
+	// run log: how did the previous run end? (before anything is logged)
+	runlog_init();
+
 	// create the first window (which creates initial local shell session)
 	new_window();
 
@@ -3115,6 +3119,13 @@ int main(int argc, char** argv)
 #endif
 			"\033[0mtype 'help' for commands\r\n\r\n";
 		vterm_input_write(sessions[sid].vterm, logo, strlen(logo));
+		if (runlog_prev_state() == 1 || runlog_prev_state() == 2)
+		{
+			char warn[400];
+			snprintf(warn, sizeof(warn), "\033[1;31m*** %s\r\n*** 'lastrun' shows the last lines of its log\033[0m\r\n\r\n",
+			         runlog_prev_summary());
+			vterm_input_write(sessions[sid].vterm, warn, strlen(warn));
+		}
 		shell_prompt(sid);
 	}
 
@@ -3130,6 +3141,8 @@ int main(int argc, char** argv)
 	event_loop();
 
 	sshd_mac_shutdown();
+	shell_hw_shutdown();
+	runlog_quit();
 
 	/* cleanup all windows and sessions */
 	{

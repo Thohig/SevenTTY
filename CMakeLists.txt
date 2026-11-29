@@ -7,7 +7,7 @@ cmake_minimum_required(VERSION 3.9)
 
 project(SevenTTY)
 add_application(SevenTTY CREATOR "SSH7" app.c console.c resources.r symbolfont.r net.c telnet.c debug.c shell.c
-    macbinary.c binhex.c rsrcfork.c sshd_mac.c sshd-core/sshd.c sshd-core/sha256.c sshd-core/monocypher.c sshd-core/monocypher-ed25519.c)
+    macbinary.c binhex.c rsrcfork.c runlog.c sshd_mac.c sshd-core/sshd.c sshd-core/sha256.c sshd-core/monocypher.c sshd-core/monocypher-ed25519.c)
 
 # set up and build mbedtls
 set(ENABLE_PROGRAMS OFF CACHE BOOL "disable mbedtls programs" FORCE)

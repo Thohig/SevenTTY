@@ -25,3 +25,6 @@ void shell_power_finish(void);
 void shell_set_status(int session_idx, int status);
 int  shell_get_status(int session_idx);
 int  shell_chain_pending(int session_idx);
+
+/* at quit: free the membuf DMA buffers */
+void shell_hw_shutdown(void);
