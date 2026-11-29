@@ -284,6 +284,25 @@ static void vt_write_n(int idx, const char* s, size_t n)
 		vt_write_mr(idx, s, n);
 }
 
+/* printf_s() from console.c writes only to the local vterm: its output
+   never reached an ssh client, a redirect file or the exit-status rule
+   (so "peek: access fault" came back empty with status 0).  In the shell
+   every formatted line goes the vt_write() way instead. */
+static void shell_printf(int idx, const char* fmt, ...)
+{
+	char buf[512];
+	va_list ap;
+	int len;
+
+	va_start(ap, fmt);
+	len = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (len <= 0) return;
+	if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
+	vt_write_n(idx, buf, (size_t)len);
+}
+#define printf_s shell_printf
+
 static void vt_char(int idx, char c)
 {
 	unsigned char uc = (unsigned char)c;
