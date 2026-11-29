@@ -276,6 +276,8 @@ int session_reap_thread(int session_idx, int force_stop);
 // window management
 int new_window(void);
 void close_window(int wid);
+/* while sshd runs: hide the last window instead of quitting (1 = hidden) */
+int hide_window_of_session(int session_idx);
 
 // connection (operates on a session)
 int ssh_connect(int session_idx);

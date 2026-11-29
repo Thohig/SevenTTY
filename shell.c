@@ -500,6 +500,18 @@ static OSErr resolve_path(int idx, const char* path, FSSpec* spec)
 	if (strcmp(hfs_path, "..") == 0)
 		strcpy(hfs_path, "::");
 
+	/* "Disk:" (one colon, at the end) is the root of that disk */
+	{
+		int plen = strlen(hfs_path);
+		if (plen > 1 && hfs_path[0] != ':' && strchr(hfs_path, ':') == hfs_path + plen - 1)
+		{
+			if (plen > 255) plen = 255;
+			pname[0] = plen;
+			memcpy(pname + 1, hfs_path, plen);
+			if (FSMakeFSSpec(0, 0, pname, spec) == noErr) return noErr;
+		}
+	}
+
 	/* strip a trailing : unless the path is only colons (":", "::", ...) */
 	{
 		int plen = strlen(hfs_path);
@@ -1401,22 +1413,57 @@ static void cmd_cat(int idx, int argc, char* argv[])
 	vt_write(idx, "\r\n");
 }
 
+/* mkdir [-p] <name or path> */
 static void cmd_mkdir(int idx, int argc, char* argv[])
 {
 	FSSpec spec;
 	long newDirID;
 	OSErr e;
+	int parents = 0, ai = 1;
 
-	if (argc < 2)
+	if (argc > 1 && strcmp(argv[1], "-p") == 0) { parents = 1; ai = 2; }
+	if (ai >= argc)
 	{
-		vt_write(idx, "usage: mkdir <name or path>\r\n");
+		vt_write(idx, "usage: mkdir [-p] <name or path>\r\n");
+		return;
+	}
+
+	if (parents)
+	{
+		/* create every missing folder along the path; a "Disk:..." path
+		   starts after the disk name, which must exist */
+		char prefix[512];
+		const char* p = argv[ai];
+		size_t i, n = strlen(p), first = 0;
+		if (n >= sizeof(prefix)) { vt_write(idx, "mkdir: path too long\r\n"); return; }
+		if (p[0] != ':' && p[0] != '/' && strchr(p, ':') != NULL)
+			first = (size_t)(strchr(p, ':') - p) + 1;
+		for (i = first; i <= n; i++)
+		{
+			if (i < n && p[i] != '/' && p[i] != ':') continue;
+			if (i == 0 || p[i - 1] == ':' || p[i - 1] == '/') continue;   /* empty or ".." colons */
+			memcpy(prefix, p, i);
+			prefix[i] = 0;
+			if (strcmp(prefix + (i >= 2 ? i - 2 : 0), "..") == 0) continue;
+			e = resolve_path(idx, prefix, &spec);
+			if (e == noErr)
+			{
+				if (!is_directory(&spec)) { printf_s(idx, "mkdir: %s is a file\r\n", prefix); return; }
+				continue;
+			}
+			if (e != fnfErr || FSpDirCreate(&spec, smSystemScript, &newDirID) != noErr)
+			{
+				printf_s(idx, "mkdir: cannot create %s\r\n", prefix);
+				return;
+			}
+		}
 		return;
 	}
 
 	/* same path rules as the other commands ("a/b", "../x", "HD:x") */
-	e = resolve_path(idx, argv[1], &spec);
+	e = resolve_path(idx, argv[ai], &spec);
 	if (e == noErr) { vt_write(idx, "mkdir: already exists\r\n"); return; }
-	if (e != fnfErr) { vt_write(idx, "mkdir: parent folder not found\r\n"); return; }
+	if (e != fnfErr) { vt_write(idx, "mkdir: parent folder not found (mkdir -p creates it)\r\n"); return; }
 	e = FSpDirCreate(&spec, smSystemScript, &newDirID);
 	if (e != noErr)
 		vt_write(idx, "mkdir: failed to create directory\r\n");
@@ -1763,36 +1810,128 @@ static void cmd_touch(int idx, int argc, char* argv[])
 	}
 }
 
+/* say why a File Manager move or rename failed */
+static void move_error(int idx, const char* cmd, OSErr e)
+{
+	if (e == dupFNErr) printf_s(idx, "%s: a file or folder with that name is already there\r\n", cmd);
+	else if (e == badMovErr) printf_s(idx, "%s: cannot move a folder into itself\r\n", cmd);
+	else if (e == fBsyErr) printf_s(idx, "%s: it is in use (open or running)\r\n", cmd);
+	else if (e == fLckdErr || e == vLckdErr || e == wPrErr) printf_s(idx, "%s: locked\r\n", cmd);
+	else printf_s(idx, "%s: failed (error %d)\r\n", cmd, (int)e);
+}
+
+/* mv <source> <new name | folder | path>: rename, move into a folder, or
+   both.  Moves stay on one disk (the File Manager cannot move between
+   disks: use cp and rm there). */
 static void cmd_mv(int idx, int argc, char* argv[])
 {
-	if (argc < 3)
+	FSSpec src, dst, dir;
+	OSErr e;
+
+	if (argc != 3)
 	{
-		vt_write(idx, "usage: mv <source> <dest>\r\n");
+		vt_write(idx, "usage: mv <source> <new name | folder | path>\r\n");
 		return;
 	}
-
-	FSSpec src_spec;
-	OSErr e = resolve_path(idx, argv[1], &src_spec);
-	if (e != noErr)
+	if (resolve_path(idx, argv[1], &src) != noErr)
 	{
 		vt_write(idx, "mv: source not found\r\n");
 		return;
 	}
-
-	/* try rename (same directory) */
-	Str255 new_name;
+	e = resolve_path(idx, argv[2], &dst);
+	if (e == noErr && is_directory(&dst))
 	{
-		int len = strlen(argv[2]);
-		if (len > 255) len = 255;
-		new_name[0] = len;
-		memcpy(new_name + 1, argv[2], len);
+		/* into an existing folder, keeping the name */
+		if (dst.vRefNum != src.vRefNum) { vt_write(idx, "mv: that is another disk (use cp and rm)\r\n"); return; }
+		e = FSpCatMove(&src, &dst);
+		if (e != noErr) move_error(idx, "mv", e);
+		return;
 	}
+	if (e == noErr) { vt_write(idx, "mv: destination already exists\r\n"); return; }
+	if (e != fnfErr) { vt_write(idx, "mv: destination folder not found\r\n"); return; }
+	if (dst.vRefNum != src.vRefNum) { vt_write(idx, "mv: that is another disk (use cp and rm)\r\n"); return; }
 
-	e = FSpRename(&src_spec, new_name);
-	if (e == dupFNErr)
-		vt_write(idx, "mv: destination already exists\r\n");
-	else if (e != noErr)
-		vt_write(idx, "mv: rename failed\r\n");
+	if (dst.parID == src.parID)
+	{
+		e = FSpRename(&src, dst.name);           /* same folder: rename */
+		if (e != noErr) move_error(idx, "mv", e);
+		return;
+	}
+	/* another folder: move, then rename if the name changes */
+	e = FSMakeFSSpec(dst.vRefNum, dst.parID, "\p", &dir);
+	if (e == noErr) e = FSpCatMove(&src, &dir);
+	if (e != noErr) { move_error(idx, "mv", e); return; }
+	if (!EqualString(src.name, dst.name, true, true))
+	{
+		FSSpec moved;
+		if (FSMakeFSSpec(dst.vRefNum, dst.parID, src.name, &moved) != noErr ||
+		    (e = FSpRename(&moved, dst.name)) != noErr)
+			printf_s(idx, "mv: moved, but could not rename it to %s\r\n", argv[2]);
+	}
+}
+
+/* trash <file or folder> ...: move into the Trash of its disk.  Works for
+   folders with contents and can be undone from the Finder. */
+static void cmd_trash(int idx, int argc, char* argv[])
+{
+	int i;
+	short sys_vref;
+	long sys_dir;
+
+	if (argc < 2)
+	{
+		vt_write(idx, "usage: trash <file or folder> ...\r\n");
+		return;
+	}
+	FindFolder(kOnSystemDisk, kSystemFolderType, kDontCreateFolder, &sys_vref, &sys_dir);
+	for (i = 1; i < argc; i++)
+	{
+		FSSpec src, tdir;
+		short tv;
+		long tid;
+		OSErr e;
+
+		if (resolve_path(idx, argv[i], &src) != noErr)
+		{
+			printf_s(idx, "trash: not found: %s\r\n", argv[i]);
+			continue;
+		}
+		if (is_directory(&src) && src.vRefNum == sys_vref && get_dir_id(&src) == sys_dir)
+		{
+			vt_write(idx, "trash: not the System Folder\r\n");
+			continue;
+		}
+		e = FindFolder(src.vRefNum, kTrashFolderType, kCreateFolder, &tv, &tid);
+		if (e == noErr) e = FSMakeFSSpec(tv, tid, "\p", &tdir);
+		if (e == noErr && src.parID == tid) { printf_s(idx, "trash: already in the Trash: %s\r\n", argv[i]); continue; }
+		if (e == noErr) e = FSpCatMove(&src, &tdir);
+		if (e == dupFNErr)
+		{
+			/* the Trash has one with that name: rename this one "name 2", "name 3", ... */
+			Str255 cand;
+			FSSpec probe;
+			int n, base = src.name[0] > 27 ? 27 : src.name[0];
+			for (n = 2; n < 100; n++)
+			{
+				int len;
+				char num[8];
+				len = snprintf(num, sizeof(num), " %d", n);
+				memcpy(cand + 1, src.name + 1, base);
+				memcpy(cand + 1 + base, num, len);
+				cand[0] = (unsigned char)(base + len);
+				if (FSMakeFSSpec(tv, tid, cand, &probe) == fnfErr &&
+				    FSMakeFSSpec(src.vRefNum, src.parID, cand, &probe) == fnfErr)
+					break;
+			}
+			e = n < 100 ? FSpRename(&src, cand) : dupFNErr;
+			if (e == noErr)
+			{
+				FSMakeFSSpec(src.vRefNum, src.parID, cand, &src);
+				e = FSpCatMove(&src, &tdir);
+			}
+		}
+		if (e != noErr) move_error(idx, "trash", e);
+	}
 }
 
 static void cmd_cp(int idx, int argc, char* argv[])
@@ -12559,9 +12698,10 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    rev <file>         reverse each line",
 		"    cmp <f1> <f2>      compare two files",
 		"    cp <src> <dst>     copy file (both forks)",
-		"    mv <old> <new>     rename file",
+		"    mv <src> <dst>     rename, or move into a folder (same disk)",
+		"    trash <path> ...   move files or folders to the Trash",
 		"    rm [-i] <file>     delete file (-i=confirm)",
-		"    mkdir <name>       create directory",
+		"    mkdir [-p] <path>  create directory (-p: and missing parents)",
 		"    rmdir <dir>        remove empty directory",
 		"    touch <file>       create or update timestamp",
 		"    ln -s <tgt> <lnk>  create Mac alias",
@@ -12723,7 +12863,7 @@ static const char* shell_commands[] = {
 	"nl", "open", "osa", "pcicfg", "peek", "ping", "poke", "poll", "ps", "pwd", "quit", "rd", "readlink",
 	"realpath", "reboot", "regs", "ren", "rename", "restart", "rev", "rget", "rlist", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
 	"screenshot", "setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
-	"source", "src", "ssh", "sshd", "strings", "tail", "telnet", "ticks", "touch", "tx", "type", "unbin", "uname",
+	"source", "src", "ssh", "sshd", "strings", "tail", "telnet", "ticks", "touch", "trash", "tx", "type", "unbin", "uname",
 	"unix2dos", "unix2mac", "uptime", "wc", "wget", "which", "xxd"
 };
 #define NUM_SHELL_COMMANDS (sizeof(shell_commands) / sizeof(shell_commands[0]))
@@ -13616,6 +13756,7 @@ static void shell_execute_one(int idx, char* line)
 	else if (strcmp(cmd, "ren") == 0)        cmd_mv(idx, argc, argv);
 	else if (strcmp(cmd, "rename") == 0)     cmd_mv(idx, argc, argv);
 	else if (strcmp(cmd, "rm") == 0)         cmd_rm(idx, argc, argv);
+	else if (strcmp(cmd, "trash") == 0)      cmd_trash(idx, argc, argv);
 	else if (strcmp(cmd, "del") == 0)        cmd_rm(idx, argc, argv);
 	else if (strcmp(cmd, "delete") == 0)     cmd_rm(idx, argc, argv);
 	else if (strcmp(cmd, "mkdir") == 0)       cmd_mkdir(idx, argc, argv);
@@ -13724,6 +13865,8 @@ static void shell_execute_one(int idx, char* line)
 				close_session(idx);
 			else if (wc && num_windows > 1)
 				close_window(wc - windows);
+			else if (hide_window_of_session(idx))
+				vt_write(idx, "sshd is running: window hidden instead of quitting (Cmd-Q quits)\r\n");
 			else
 				exit_requested = 1;
 		}

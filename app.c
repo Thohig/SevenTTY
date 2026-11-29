@@ -1522,6 +1522,11 @@ static int hide_last_window(struct window_context* wc)
 	return 1;
 }
 
+int hide_window_of_session(int session_idx)
+{
+	return hide_last_window(window_for_session(session_idx));
+}
+
 static void show_hidden_window(void)
 {
 	WindowPtr w = hidden_win;
@@ -2105,8 +2110,11 @@ void event_loop(void)
 
 	do
 	{
-		// wait to get a GUI event
-		while (!WaitNextEvent(everyEvent, &event,
+		// wait to get a GUI event.  exit_requested is checked here too: a
+		// quit asked for while no events arrive (e.g. "sshd quit" with the
+		// window hidden, or in the background) must not wait for one.
+		while (!exit_requested &&
+		       !WaitNextEvent(everyEvent, &event,
 		                      (has_active_local_worker() || sshd_mac_active()) ? 1 : sleep_time, NULL))
 		{
 			YieldToAnyThread();
@@ -2136,6 +2144,7 @@ void event_loop(void)
 				}
 			}
 		}
+		if (exit_requested) break;   /* no new event to handle */
 
 		// might need to toggle our cursor even if we got an event
 		{
