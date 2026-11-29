@@ -984,6 +984,7 @@ int sshd_mac_hw_allowed(int session_idx, char* why, size_t why_len)
 void sshd_mac_logline(const char* msg) { sshd_log("%s", msg); }
 
 int sshd_mac_active(void) { return S.conn != NULL || S.closed_pending; }
+int sshd_mac_running(void) { return S.running; }
 
 int sshd_mac_is_remote(int session_idx)
 {

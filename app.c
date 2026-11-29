@@ -1508,6 +1508,31 @@ int new_window(void)
 	return wid;
 }
 
+/* Closing the last window quits SevenTTY, and with it the ssh server.
+   While the server runs, the close box, Cmd-W and Cmd-D on the last
+   window hide it instead; choosing SevenTTY again (resume event) shows
+   it.  Cmd-Q still quits. */
+static WindowPtr hidden_win;
+
+static int hide_last_window(struct window_context* wc)
+{
+	if (num_windows != 1 || !sshd_mac_running() || wc == NULL) return 0;
+	HideWindow(wc->win);
+	hidden_win = wc->win;
+	return 1;
+}
+
+static void show_hidden_window(void)
+{
+	WindowPtr w = hidden_win;
+	hidden_win = NULL;
+	if (w != NULL && find_window_context(w) != NULL)
+	{
+		ShowWindow(w);
+		SelectWindow(w);
+	}
+}
+
 void close_window(int wid)
 {
 	if (wid < 0 || wid >= MAX_WINDOWS) return;
@@ -1772,7 +1797,7 @@ int handle_keypress(EventRecord* event)
 					close_session(sid);
 				else if (num_windows > 1)
 					close_window(active_window);
-				else
+				else if (!hide_last_window(wc))
 					return 1; // last window, last tab -> quit
 				break;
 			case 'q':
@@ -1798,7 +1823,7 @@ int handle_keypress(EventRecord* event)
 					close_session(sid);
 				else if (num_windows > 1)
 					close_window(active_window);
-				else
+				else if (!hide_last_window(wc))
 					return 1; // last window, last tab -> quit
 				break;
 			case '1': case '2': case '3': case '4':
@@ -2221,7 +2246,7 @@ void event_loop(void)
 							if (TrackGoAway(eventWin, event.where))
 							{
 								struct window_context* wc = find_window_context(eventWin);
-								if (wc != NULL)
+								if (wc != NULL && !hide_last_window(wc))
 								{
 									int wid = (int)(wc - windows);
 									close_window(wid);
@@ -2284,6 +2309,14 @@ void event_loop(void)
 						mouse_click(wc, local_mouse_position, false);
 					}
 				}
+				break;
+
+			case osEvt:
+				/* back in front (SevenTTY chosen in the application menu):
+				   show a window that was hidden instead of closed */
+				if (((event.message >> 24) & 0xFF) == suspendResumeMessage &&
+				    (event.message & resumeFlag))
+					show_hidden_window();
 				break;
 
 			case activateEvt:

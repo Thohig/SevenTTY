@@ -11,6 +11,7 @@ void sshd_mac_init(void);                       /* at launch: load prefs, autost
 void sshd_mac_shutdown(void);                   /* at quit */
 void sshd_mac_idle(void);                       /* call often from the main thread */
 int  sshd_mac_active(void);                     /* a client is connected: poll fast */
+int  sshd_mac_running(void);                    /* the server is listening */
 void sshd_mac_entropy(const void* data, size_t len); /* mix in events, timings */
 
 /* shell output tap: called with UTF-8 bytes written to a session's terminal */
