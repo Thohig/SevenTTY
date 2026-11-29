@@ -461,39 +461,68 @@ static OSErr resolve_path(int idx, const char* path, FSSpec* spec)
 	if (path[0] == '.' && path[1] == '\0')
 		return FSMakeFSSpec(s->shell_vRefNum, s->shell_dirID, "\p", spec);
 
-	/* convert / to : for HFS, handle leading / as volume root */
-	j = 0;
-	for (i = 0; path[i] != '\0' && j < 510; i++)
+	/* a path with / is split into components: "a/b" -> ":a:b", and each
+	   ".." adds a colon (HFS "::" is the parent), so "../x" -> "::x" and
+	   "../../x" -> ":::x".  "." components are dropped.  A leading / keeps
+	   its old meaning (the current folder), it is not the volume root. */
+	if (strchr(path, '/') != NULL)
 	{
-		if (path[i] == '/')
-			hfs_path[j++] = ':';
-		else
-			hfs_path[j++] = path[i];
+		const char* p = path;
+		j = 0;
+		hfs_path[j++] = ':';
+		while (*p && j < 500)
+		{
+			const char* e = p;
+			int n;
+			while (*e && *e != '/') e++;
+			n = (int)(e - p);
+			if (n == 2 && p[0] == '.' && p[1] == '.')
+				hfs_path[j++] = ':';
+			else if (n > 0 && !(n == 1 && p[0] == '.'))
+			{
+				if (j + n + 1 >= 510) break;
+				if (hfs_path[j - 1] != ':') hfs_path[j++] = ':';
+				memcpy(hfs_path + j, p, n);
+				j += n;
+			}
+			p = *e ? e + 1 : e;
+		}
+		hfs_path[j] = '\0';
 	}
-	hfs_path[j] = '\0';
+	else
+	{
+		for (i = 0, j = 0; path[i] != '\0' && j < 510; i++)
+			hfs_path[j++] = path[i];
+		hfs_path[j] = '\0';
+	}
 
 	/* handle ".." -> parent */
 	if (strcmp(hfs_path, "..") == 0)
 		strcpy(hfs_path, "::");
 
-	/* strip trailing : unless the path IS just ":" or "::" */
+	/* strip a trailing : unless the path is only colons (":", "::", ...) */
 	{
 		int plen = strlen(hfs_path);
-		if (plen > 1 && hfs_path[plen - 1] == ':' && strcmp(hfs_path, "::") != 0)
+		if (plen > 1 && hfs_path[plen - 1] == ':' && strspn(hfs_path, ":") != (size_t)plen)
 			hfs_path[--plen] = '\0';
 	}
 
-	/* if the path contains a colon but doesn't start with one, it would be
-	   treated by FSMakeFSSpec as a FULL path (volume:folder:file) instead of
-	   relative.  prepend ':' to make it a relative partial path. */
+	/* "volume:folder:file" (a colon, but not first) is tried relative to
+	   the current folder first, as before ("folder:file"), and as a full
+	   path when no such folder is here (e.g. "untitled:System Folder") */
 	if (hfs_path[0] != ':' && strchr(hfs_path, ':') != NULL)
 	{
-		int plen = strlen(hfs_path);
-		if (plen < 510)
-		{
-			memmove(hfs_path + 1, hfs_path, plen + 1);
-			hfs_path[0] = ':';
-		}
+		OSErr err;
+		int len = strlen(hfs_path);
+		if (len > 254) len = 254;
+		pname[0] = len + 1;
+		pname[1] = ':';
+		memcpy(pname + 2, hfs_path, len);
+		err = FSMakeFSSpec(s->shell_vRefNum, s->shell_dirID, pname, spec);
+		if (err == noErr || err == fnfErr) return err;
+		pname[0] = len;
+		memcpy(pname + 1, hfs_path, len);
+		return FSMakeFSSpec(0, 0, pname, spec);
 	}
 
 	/* convert to pascal string */
@@ -1801,6 +1830,24 @@ static void cmd_cp(int idx, int argc, char* argv[])
 	if (e != noErr && e != fnfErr)
 	{
 		vt_write(idx, "cp: invalid destination\r\n");
+		return;
+	}
+
+	/* "cp file folder": copy into the folder under the source's name */
+	if (e == noErr && is_directory(&dst_spec))
+	{
+		long dir = get_dir_id(&dst_spec);
+		e = FSMakeFSSpec(dst_spec.vRefNum, dir, src_spec.name, &dst_spec);
+		if (e != noErr && e != fnfErr)
+		{
+			vt_write(idx, "cp: invalid destination\r\n");
+			return;
+		}
+	}
+	if (dst_spec.vRefNum == src_spec.vRefNum && dst_spec.parID == src_spec.parID &&
+	    EqualString(dst_spec.name, src_spec.name, false, true))
+	{
+		vt_write(idx, "cp: source and destination are the same file\r\n");
 		return;
 	}
 
