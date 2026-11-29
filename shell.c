@@ -74,6 +74,7 @@ void shell_prompt(int idx);
 static void shell_execute(int idx, char* line);
 static void shell_execute_one(int idx, char* line);
 static void copy_cstr_trunc(char* dst, size_t dst_size, const char* src);
+static OSType parse_ostype(const char* s);
 static void shell_complete(int idx);
 static void ls_show_file(int idx, FSSpec* tspec, int long_fmt);
 static void ls_show_dir(int idx, short vRef, long dID, int long_fmt, int show_all);
@@ -2689,41 +2690,7 @@ static void cmd_ps(int idx, int argc, char* argv[])
 	}
 }
 
-static void cmd_open(int idx, int argc, char* argv[])
-{
-	FSSpec spec;
-	OSErr e;
-	FInfo finfo;
-	LaunchParamBlockRec lpb;
-
-	if (argc < 2) { vt_write(idx, "usage: open <path>\r\n"); return; }
-
-	e = resolve_path_alias(idx, argv[1], &spec);
-	if (e != noErr) { vt_write(idx, "open: file not found\r\n"); return; }
-
-	e = FSpGetFInfo(&spec, &finfo);
-	if (e != noErr) { vt_write(idx, "open: cannot get file info\r\n"); return; }
-
-	if (finfo.fdType != 'APPL')
-	{
-		vt_write(idx, "open: not an application\r\n");
-		return;
-	}
-
-	memset(&lpb, 0, sizeof(lpb));
-	lpb.launchBlockID = extendedBlock;
-	lpb.launchEPBLength = extendedBlockLen;
-	lpb.launchAppSpec = &spec;
-	lpb.launchControlFlags = launchContinue | launchNoFileFlags;
-
-	e = LaunchApplication(&lpb);
-	if (e != noErr)
-	{
-		char buf[64];
-		snprintf(buf, sizeof(buf), "open: launch failed (error %d)\r\n", (int)e);
-		vt_write(idx, buf);
-	}
-}
+static void cmd_open(int idx, int argc, char* argv[]);   /* with the application helpers */
 
 static void cmd_ssh(int idx, int argc, char* argv[])
 {
@@ -8286,6 +8253,288 @@ static void cmd_wget(int idx, int argc, char** argv)
 }
 
 /* ------------------------------------------------------------------ */
+/* applications: find, launch with documents, quit                    */
+/* ------------------------------------------------------------------ */
+
+/* running process by name (case-insensitive) or 4-char creator;
+   1 = found (psn, name filled) */
+static int find_process(const char* want, ProcessSerialNumber* psn, char* name_out, int name_max)
+{
+	ProcessInfoRec info;
+	Str255 name, pwant;
+	int pass, n = strlen(want);
+	if (n > 255) n = 255;
+	pwant[0] = (unsigned char)n;
+	memcpy(pwant + 1, want, n);
+	/* pass 0: by name, pass 1: by creator */
+	for (pass = 0; pass < 2; pass++)
+	{
+		psn->highLongOfPSN = 0;
+		psn->lowLongOfPSN = kNoProcess;
+		while (GetNextProcess(psn) == noErr)
+		{
+			memset(&info, 0, sizeof(info));
+			info.processInfoLength = sizeof(info);
+			info.processName = name;
+			if (GetProcessInformation(psn, &info) != noErr) continue;
+			if ((pass == 0 && EqualString(name, pwant, false, true)) ||
+			    (pass == 1 && n == 4 && info.processSignature == parse_ostype(want)))
+			{
+				int l = name[0] < name_max - 1 ? name[0] : name_max - 1;
+				memcpy(name_out, name + 1, l);
+				name_out[l] = 0;
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+/* is `app` already running? */
+static int find_running_app(const FSSpec* app, ProcessSerialNumber* psn)
+{
+	ProcessInfoRec info;
+	FSSpec spec;
+	psn->highLongOfPSN = 0;
+	psn->lowLongOfPSN = kNoProcess;
+	while (GetNextProcess(psn) == noErr)
+	{
+		memset(&info, 0, sizeof(info));
+		info.processInfoLength = sizeof(info);
+		info.processAppSpec = &spec;
+		if (GetProcessInformation(psn, &info) != noErr) continue;
+		if (spec.vRefNum == app->vRefNum && spec.parID == app->parID &&
+		    EqualString(spec.name, app->name, false, true))
+			return 1;
+	}
+	return 0;
+}
+
+/* the application for documents of `creator`, from the desktop database
+   of any mounted volume */
+static OSErr find_app_for_creator(OSType creator, FSSpec* app)
+{
+	HParamBlockRec vpb;
+	short i;
+	for (i = 1; ; i++)
+	{
+		DTPBRec dt;
+		Str255 name;
+		memset(&vpb, 0, sizeof(vpb));
+		vpb.volumeParam.ioVolIndex = i;
+		if (PBHGetVInfoSync(&vpb) != noErr) return fnfErr;
+		memset(&dt, 0, sizeof(dt));
+		dt.ioVRefNum = vpb.volumeParam.ioVRefNum;
+		if (PBDTGetPath(&dt) != noErr) continue;
+		name[0] = 0;
+		dt.ioNamePtr = name;
+		dt.ioFileCreator = creator;
+		dt.ioIndex = 0;
+		if (PBDTGetAPPLSync(&dt) != noErr) continue;
+		if (FSMakeFSSpec(vpb.volumeParam.ioVRefNum, dt.ioAPPLParID, name, app) == noErr)
+			return noErr;
+	}
+}
+
+/* an 'odoc' event for docs, addressed to the process psn (or, before a
+   launch, to the application's signature) */
+static OSErr make_odoc(const FSSpec* docs, int ndocs, const ProcessSerialNumber* psn, OSType sig, AppleEvent* ev)
+{
+	AEAddressDesc target;
+	AEDescList list;
+	OSErr e;
+	int i;
+	if (psn) e = AECreateDesc(typeProcessSerialNumber, psn, sizeof(*psn), &target);
+	else e = AECreateDesc(typeApplSignature, &sig, sizeof(sig), &target);
+	if (e != noErr) return e;
+	e = AECreateAppleEvent(kCoreEventClass, kAEOpenDocuments, &target,
+	                       kAutoGenerateReturnID, kAnyTransactionID, ev);
+	AEDisposeDesc(&target);
+	if (e != noErr) return e;
+	e = AECreateList(NULL, 0, false, &list);
+	for (i = 0; e == noErr && i < ndocs; i++)
+	{
+		AliasHandle alias;
+		e = NewAlias(NULL, &docs[i], &alias);
+		if (e == noErr)
+		{
+			HLock((Handle)alias);
+			e = AEPutPtr(&list, i + 1, typeAlias, *alias, GetHandleSize((Handle)alias));
+			DisposeHandle((Handle)alias);
+		}
+	}
+	if (e == noErr) e = AEPutParamDesc(ev, keyDirectObject, &list);
+	AEDisposeDesc(&list);
+	if (e != noErr) AEDisposeDesc(ev);
+	return e;
+}
+
+/* Launch `app` (or, if it runs already, bring it forward) and give it the
+   documents. psn_out gets the process. Errors are printed with cmd. */
+static OSErr launch_app(int idx, const char* cmd, FSSpec* app, const FSSpec* docs, int ndocs,
+                        ProcessSerialNumber* psn_out)
+{
+	LaunchParamBlockRec lpb;
+	AppleEvent ev;
+	AEDesc params;
+	FInfo finfo;
+	OSErr e;
+
+	if (FSpGetFInfo(app, &finfo) != noErr || finfo.fdType != 'APPL')
+	{
+		printf_s(idx, "%s: not an application\r\n", cmd);
+		return paramErr;
+	}
+
+	if (find_running_app(app, psn_out))
+	{
+		SetFrontProcess(psn_out);
+		if (ndocs == 0) return noErr;
+		e = make_odoc(docs, ndocs, psn_out, 0, &ev);
+		if (e == noErr)
+		{
+			AppleEvent reply;
+			e = AESend(&ev, &reply, kAENoReply, kAENormalPriority, kAEDefaultTimeout, NULL, NULL);
+			AEDisposeDesc(&ev);
+		}
+		if (e != noErr) printf_s(idx, "%s: cannot send the documents (error %d)\r\n", cmd, (int)e);
+		return e;
+	}
+
+	memset(&lpb, 0, sizeof(lpb));
+	params.dataHandle = NULL;
+	if (ndocs > 0)
+	{
+		e = make_odoc(docs, ndocs, NULL, finfo.fdCreator, &ev);
+		if (e == noErr)
+		{
+			e = AECoerceDesc(&ev, typeAppParameters, &params);
+			AEDisposeDesc(&ev);
+		}
+		if (e != noErr) { printf_s(idx, "%s: cannot pass the documents (error %d)\r\n", cmd, (int)e); return e; }
+		HLock(params.dataHandle);
+		lpb.launchAppParameters = (AppParametersPtr)*params.dataHandle;
+	}
+	lpb.launchBlockID = extendedBlock;
+	lpb.launchEPBLength = extendedBlockLen;
+	lpb.launchAppSpec = app;
+	lpb.launchControlFlags = launchContinue | launchNoFileFlags;
+	e = LaunchApplication(&lpb);
+	if (params.dataHandle) AEDisposeDesc(&params);
+	if (e != noErr)
+	{
+		printf_s(idx, "%s: launch failed (error %d%s)\r\n", cmd, (int)e,
+		         e == memFullErr ? ", not enough memory" : "");
+		return e;
+	}
+	*psn_out = lpb.launchProcessSN;
+	return noErr;
+}
+
+/* resolves the documents in argv[first..argc-1]; returns how many, or -1 */
+#define MAX_DOCS 8
+static int resolve_docs(int idx, const char* cmd, int argc, char* argv[], int first, FSSpec* docs)
+{
+	int i, n = 0;
+	for (i = first; i < argc; i++)
+	{
+		if (n == MAX_DOCS) { printf_s(idx, "%s: at most %d documents\r\n", cmd, MAX_DOCS); return -1; }
+		if (resolve_path_alias(idx, argv[i], &docs[n]) != noErr)
+		{
+			printf_s(idx, "%s: file not found: %s\r\n", cmd, argv[i]);
+			return -1;
+		}
+		n++;
+	}
+	return n;
+}
+
+/* open <application> [document ...] | open [-a <application>] <document ...>
+   Without -a a document opens in its creator's application. */
+static void cmd_open(int idx, int argc, char* argv[])
+{
+	FSSpec app, docs[MAX_DOCS];
+	ProcessSerialNumber psn;
+	FInfo finfo;
+	int ndocs;
+
+	if (argc < 2 || (strcmp(argv[1], "-a") == 0 && argc < 3))
+	{
+		vt_write(idx, "usage: open <application> [document ...]   or   open [-a <application>] <document ...>\r\n");
+		return;
+	}
+	if (strcmp(argv[1], "-a") == 0)
+	{
+		if (resolve_path_alias(idx, argv[2], &app) != noErr) { printf_s(idx, "open: application not found: %s\r\n", argv[2]); return; }
+		ndocs = resolve_docs(idx, "open", argc, argv, 3, docs);
+	}
+	else
+	{
+		if (resolve_path_alias(idx, argv[1], &app) != noErr) { printf_s(idx, "open: file not found: %s\r\n", argv[1]); return; }
+		if (FSpGetFInfo(&app, &finfo) != noErr) { vt_write(idx, "open: cannot get file info\r\n"); return; }
+		if (finfo.fdType == 'APPL') ndocs = resolve_docs(idx, "open", argc, argv, 2, docs);
+		else
+		{
+			ndocs = resolve_docs(idx, "open", argc, argv, 1, docs);
+			if (ndocs < 0) return;
+			if (find_app_for_creator(finfo.fdCreator, &app) != noErr)
+			{
+				printf_s(idx, "open: no application for creator '%.4s' (use open -a)\r\n", (char*)&finfo.fdCreator);
+				return;
+			}
+		}
+	}
+	if (ndocs < 0) return;
+	launch_app(idx, "open", &app, docs, ndocs, &psn);
+}
+
+/* quit <name|CREA> [-w seconds]: ask an application to quit, as the
+   Finder does at shutdown (works for apps without Apple event support
+   too; the Process Manager chooses Quit in their menu) */
+static void start_wait_worker(int idx, const ProcessSerialNumber* psn, const char* name, long timeout_s);
+static int worker_free(int idx, const char* cmd);
+
+static void cmd_quit_app(int idx, int argc, char* argv[])
+{
+	ProcessSerialNumber psn, me;
+	Boolean same = false;
+	AEAddressDesc target;
+	AppleEvent ev, reply;
+	char name[64];
+	long wait_s = -1;
+	OSErr e;
+
+	if (argc == 4 && strcmp(argv[2], "-w") == 0) wait_s = atol(argv[3]);
+	else if (argc != 2) { vt_write(idx, "usage: quit <application name or creator> [-w seconds]\r\n"); return; }
+
+	if (wait_s >= 0 && worker_free(idx, "quit")) return;
+	if (!find_process(argv[1], &psn, name, sizeof(name)))
+	{
+		printf_s(idx, "quit: no running application '%s' ('ps' lists them)\r\n", argv[1]);
+		return;
+	}
+	MacGetCurrentProcess(&me);
+	SameProcess(&psn, &me, &same);
+	if (same) { vt_write(idx, "quit: that is SevenTTY itself (use 'sshd quit' or 'exit')\r\n"); return; }
+
+	e = AECreateDesc(typeProcessSerialNumber, &psn, sizeof(psn), &target);
+	if (e == noErr)
+	{
+		e = AECreateAppleEvent(kCoreEventClass, kAEQuitApplication, &target,
+		                       kAutoGenerateReturnID, kAnyTransactionID, &ev);
+		AEDisposeDesc(&target);
+		if (e == noErr)
+		{
+			e = AESend(&ev, &reply, kAENoReply, kAENormalPriority, kAEDefaultTimeout, NULL, NULL);
+			AEDisposeDesc(&ev);
+		}
+	}
+	if (e != noErr) { printf_s(idx, "quit: cannot send quit to %s (error %d)\r\n", name, (int)e); return; }
+	if (wait_s < 0) { printf_s(idx, "asked %s to quit\r\n", name); return; }
+	start_wait_worker(idx, &psn, name, wait_s);
+}
+
+/* ------------------------------------------------------------------ */
 /* run - launch an application and wait until it quits                */
 /* ------------------------------------------------------------------ */
 
@@ -8331,9 +8580,9 @@ static void* run_worker_thread(void* arg)
 	{
 		unsigned long secs = (TickCount() - run_started[idx]) / 60;
 		if (result)
-			snprintf(buf, sizeof(buf), "run: %s: %s (%lu s)\r\n", run_name[idx], result, secs);
+			snprintf(buf, sizeof(buf), "%s: %s (%lu s)\r\n", run_name[idx], result, secs);
 		else
-			snprintf(buf, sizeof(buf), "run: %s quit after %lu s\r\n", run_name[idx], secs);
+			snprintf(buf, sizeof(buf), "%s quit after %lu s\r\n", run_name[idx], secs);
 		vt_write(idx, buf);
 		/* 0 = it quit, 124 = timeout (as GNU timeout), 130 = stopped waiting */
 		shell_set_status(idx, !result ? 0 : (s->thread_command == EXIT || !s->in_use) ? 130 : 124);
@@ -8349,104 +8598,83 @@ static void* run_worker_thread(void* arg)
 	return 0;
 }
 
-static void cmd_run(int idx, int argc, char* argv[])
+/* waits in a worker thread until psn is gone (run, quit -w) */
+static void start_wait_worker(int idx, const ProcessSerialNumber* psn, const char* name, long timeout_s)
 {
 	struct session* s = &sessions[idx];
-	FSSpec spec;
-	FInfo finfo;
-	LaunchParamBlockRec lpb;
 	ThreadID tid = kNoThreadID;
 	OSErr e;
-	long timeout_s = 0;
-	int argi = 1;
-	char buf[96];
 
-	if (argi + 1 < argc && strcmp(argv[argi], "-t") == 0)
-	{
-		timeout_s = atol(argv[argi + 1]);
-		argi += 2;
-	}
-	if (argi + 1 != argc || timeout_s < 0)
-	{
-		vt_write(idx, "usage: run [-t seconds] <application>\r\n");
-		return;
-	}
-
-	if (s->worker_mode == WORKER_NC)
-	{
-		vt_write(idx, "run: unavailable while nc session is active\r\n");
-		return;
-	}
-	if (s->thread_state == DONE && s->thread_id != kNoThreadID)
-	{
-		session_reap_thread(idx, 0);
-		if (s->thread_id != kNoThreadID)
-		{
-			vt_write(idx, "run: previous worker thread could not be reclaimed\r\n");
-			return;
-		}
-	}
-	if (local_shell_worker_active(s))
-	{
-		vt_write(idx, "run: another local command is already running\r\n");
-		return;
-	}
-
-	e = resolve_path_alias(idx, argv[argi], &spec);
-	if (e != noErr) { vt_write(idx, "run: application not found\r\n"); return; }
-	e = FSpGetFInfo(&spec, &finfo);
-	if (e != noErr) { vt_write(idx, "run: cannot get file info\r\n"); return; }
-	if (finfo.fdType != 'APPL')
-	{
-		vt_write(idx, "run: not an application\r\n");
-		return;
-	}
-
-	memset(&lpb, 0, sizeof(lpb));
-	lpb.launchBlockID = extendedBlock;
-	lpb.launchEPBLength = extendedBlockLen;
-	lpb.launchAppSpec = &spec;
-	lpb.launchControlFlags = launchContinue | launchNoFileFlags;
-
-	e = LaunchApplication(&lpb);
-	if (e != noErr)
-	{
-		snprintf(buf, sizeof(buf), "run: launch failed (error %d)\r\n", (int)e);
-		vt_write(idx, buf);
-		return;
-	}
-
-	run_psn[idx] = lpb.launchProcessSN;
+	run_psn[idx] = *psn;
 	run_started[idx] = TickCount();
 	run_timeout[idx] = (unsigned long)timeout_s * 60;
-	{
-		int n = spec.name[0];
-		if (n > (int)sizeof(run_name[idx]) - 1) n = sizeof(run_name[idx]) - 1;
-		memcpy(run_name[idx], spec.name + 1, n);
-		run_name[idx][n] = 0;
-	}
+	copy_cstr_trunc(run_name[idx], sizeof(run_name[idx]), name);
 
 	s->thread_command = READ;
 	s->thread_state = OPEN;
 	s->endpoint = kOTInvalidEndpointRef;
-
-	e = NewThread(kCooperativeThread, run_worker_thread,
-	              (void*)(long)idx, THREAD_STACK_WORKER,
+	e = NewThread(kCooperativeThread, run_worker_thread, (void*)(long)idx, THREAD_STACK_WORKER,
 	              kCreateIfNeeded, NULL, &tid);
 	if (e != noErr)
 	{
 		s->thread_command = WAIT;
 		s->thread_state = DONE;
 		s->thread_id = kNoThreadID;
-		snprintf(buf, sizeof(buf), "run: launched, but cannot wait (err=%d)\r\n", (int)e);
-		vt_write(idx, buf);
+		printf_s(idx, "%s is running, but cannot wait for it (err=%d)\r\n", name, (int)e);
+		shell_set_status(idx, 1);
 		return;
 	}
-
 	s->thread_id = tid;
 	s->worker_mode = WORKER_RUN;
-	snprintf(buf, sizeof(buf), "run: %s started, waiting (Ctrl-C stops waiting)\r\n", run_name[idx]);
-	vt_write(idx, buf);
+}
+
+/* checks before starting a worker; 0 = ok */
+static int worker_free(int idx, const char* cmd)
+{
+	struct session* s = &sessions[idx];
+	if (s->worker_mode == WORKER_NC) { printf_s(idx, "%s: unavailable while nc session is active\r\n", cmd); return -1; }
+	if (s->thread_state == DONE && s->thread_id != kNoThreadID)
+	{
+		session_reap_thread(idx, 0);
+		if (s->thread_id != kNoThreadID) { printf_s(idx, "%s: previous worker thread could not be reclaimed\r\n", cmd); return -1; }
+	}
+	if (local_shell_worker_active(s)) { printf_s(idx, "%s: another local command is already running\r\n", cmd); return -1; }
+	return 0;
+}
+
+/* run [-t seconds] <application> [document ...] */
+static void cmd_run(int idx, int argc, char* argv[])
+{
+	FSSpec app, docs[MAX_DOCS];
+	ProcessSerialNumber psn;
+	long timeout_s = 0;
+	int argi = 1, ndocs;
+	char name[64];
+
+	if (argi + 1 < argc && strcmp(argv[argi], "-t") == 0)
+	{
+		timeout_s = atol(argv[argi + 1]);
+		argi += 2;
+	}
+	if (argi >= argc || timeout_s < 0)
+	{
+		vt_write(idx, "usage: run [-t seconds] <application> [document ...]\r\n");
+		return;
+	}
+	if (worker_free(idx, "run")) return;
+	if (resolve_path_alias(idx, argv[argi], &app) != noErr) { vt_write(idx, "run: application not found\r\n"); return; }
+	ndocs = resolve_docs(idx, "run", argc, argv, argi + 1, docs);
+	if (ndocs < 0) return;
+	if (launch_app(idx, "run", &app, docs, ndocs, &psn) != noErr) return;
+
+	{
+		int n = app.name[0] < 63 ? app.name[0] : 63;
+		memcpy(name, app.name + 1, n);
+		name[n] = 0;
+	}
+	start_wait_worker(idx, &psn, name, timeout_s);
+	if (local_shell_worker_active(&sessions[idx]))
+		printf_s(idx, "%s started, waiting (Ctrl-C stops waiting)\r\n", name);
 }
 
 /* ------------------------------------------------------------------ */
@@ -10506,7 +10734,9 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    ps                 list running processes",
 		"    history            command history",
 		"    open <path>        launch application",
-		"    run [-t s] <app>   launch and wait until it quits",
+		"    run [-t s] <app> [doc]  launch, wait until it quits",
+		"    open -a <app> <doc> open documents in an application",
+		"    quit <app> [-w s]  ask an application to quit",
 		"    restart|shutdown   quit SevenTTY, then restart/shut down",
 		"    ext [list]         list extensions/control panels",
 		"    ext on|off <name>  move to/from the (Disabled) folder",
@@ -11379,6 +11609,7 @@ static void shell_execute_one(int idx, char* line)
 	else if (strcmp(cmd, "tx") == 0)       cmd_tx(idx, argc, argv);
 	else if (strcmp(cmd, "macbin") == 0)   cmd_macbin(idx, argc, argv);
 	else if (strcmp(cmd, "run") == 0)      cmd_run(idx, argc, argv);
+	else if (strcmp(cmd, "quit") == 0 && argc > 1) cmd_quit_app(idx, argc, argv);
 	else if (strcmp(cmd, "restart") == 0)  cmd_power(idx, argc, argv, kAERestart);
 	else if (strcmp(cmd, "reboot") == 0)   cmd_power(idx, argc, argv, kAERestart);
 	else if (strcmp(cmd, "shutdown") == 0) cmd_power(idx, argc, argv, kAEShutDown);
