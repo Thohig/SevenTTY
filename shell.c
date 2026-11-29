@@ -3680,6 +3680,7 @@ static void cmd_grep(int idx, int argc, char** argv)
 	}
 
 	FSClose(refNum);
+	if (match_count == 0) sshd_mac_set_status(idx, 1);   /* as grep: 1 = no match */
 }
 
 /* ------------------------------------------------------------------ */
@@ -4650,6 +4651,7 @@ static void cmd_cmp(int idx, int argc, char** argv)
 				         "%s %s differ: byte %ld, line %ld\r\n",
 				         argv[1], argv[2], offset + i + 1, line);
 				vt_write(idx, msg);
+				sshd_mac_set_status(idx, 1);
 				FSClose(ref1);
 				FSClose(ref2);
 				return;
@@ -8258,6 +8260,8 @@ static void* run_worker_thread(void* arg)
 		else
 			snprintf(buf, sizeof(buf), "run: %s quit after %lu s\r\n", run_name[idx], secs);
 		vt_write(idx, buf);
+		/* 0 = it quit, 124 = timeout (as GNU timeout), 130 = stopped waiting */
+		sshd_mac_set_status(idx, !result ? 0 : (s->thread_command == EXIT || !s->in_use) ? 130 : 124);
 	}
 
 	s->worker_mode = WORKER_NONE;
@@ -8576,6 +8580,7 @@ static void cmd_ext(int idx, int argc, char* argv[])
 			found[found[0] + 1] = 0;
 			snprintf(buf, sizeof(buf), "ext: '%s' is already %s\r\n", (char*)found + 1, want_on ? "on" : "off");
 			vt_write(idx, buf);
+			sshd_mac_set_status(idx, 0);   /* already as asked: not an error */
 			return;
 		}
 	}
@@ -9298,6 +9303,7 @@ static void scp_download(int idx)
 		printf_s(idx, "scp: cancelled\r\n");
 	else
 		printf_s(idx, "scp: downloaded %ld bytes -> %s\r\n", total_read, s->scp_local_path);
+		sshd_mac_set_status(idx, 0);
 
 	/* cleanup: caller owns connection after successful auth */
 	end_connection(idx);
@@ -9485,6 +9491,7 @@ upload_done:
 		printf_s(idx, "scp: upload incomplete (%ld bytes sent)\r\n", total_written);
 	else
 		printf_s(idx, "scp: uploaded %ld bytes -> %s\r\n", total_written, s->scp_remote_path);
+		sshd_mac_set_status(idx, 0);
 
 	end_connection(idx);
 	OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
@@ -11128,6 +11135,7 @@ static void shell_execute(int idx, char* line)
 		{
 			vt_write(idx, cmd);
 			vt_write(idx, ": command not found (type 'help')\r\n");
+			sshd_mac_set_status(idx, 127);
 		}
 	}
 
