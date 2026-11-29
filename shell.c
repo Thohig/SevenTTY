@@ -9575,6 +9575,319 @@ static void cmd_osa(int idx, int argc, char* argv[])
 }
 
 /* ------------------------------------------------------------------ */
+/* screenshot - the main screen as a 24-bit BMP                       */
+/* ------------------------------------------------------------------ */
+
+/* BMP rather than PICT: opens on any Mac, old or new, and is written a
+   row at a time straight from screen memory, with no large buffer. */
+static void put_le32(unsigned char* p, unsigned long v)
+{
+	p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+	p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
+}
+
+static void cmd_screenshot(int idx, int argc, char* argv[])
+{
+	static unsigned char row[3 * 2048 + 4];
+	unsigned char hdr[54];
+	GDHandle gd = GetMainDevice();
+	PixMapHandle pm;
+	CTabHandle ct;
+	int w, h, depth, y, x, to_stdout;
+	long rowbytes, out_row;
+	Ptr base;
+	short ref = 0;
+	FSSpec spec;
+	OSErr e;
+
+	if (argc != 2) { vt_write(idx, "usage: screenshot <file.bmp> | screenshot -   (BMP to stdout over ssh)\r\n"); return; }
+	to_stdout = strcmp(argv[1], "-") == 0;
+
+	pm = (**gd).gdPMap;
+	HLock((Handle)pm);
+	w = (**pm).bounds.right - (**pm).bounds.left;
+	h = (**pm).bounds.bottom - (**pm).bounds.top;
+	depth = (**pm).pixelSize;
+	rowbytes = (**pm).rowBytes & 0x3FFF;
+	base = (**pm).baseAddr;
+	ct = (**pm).pmTable;
+	if (w <= 0 || h <= 0 || w > 2048 || (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16 && depth != 32))
+	{
+		HUnlock((Handle)pm);
+		printf_s(idx, "screenshot: unsupported screen (%dx%d, %d bits)\r\n", w, h, depth);
+		return;
+	}
+	out_row = (3L * w + 3) & ~3L;
+
+	memset(hdr, 0, sizeof(hdr));
+	hdr[0] = 'B'; hdr[1] = 'M';
+	put_le32(hdr + 2, 54 + out_row * h);
+	put_le32(hdr + 10, 54);
+	put_le32(hdr + 14, 40);
+	put_le32(hdr + 18, (unsigned long)w);
+	put_le32(hdr + 22, (unsigned long)h);
+	hdr[26] = 1; hdr[28] = 24;
+	put_le32(hdr + 34, out_row * h);
+	put_le32(hdr + 38, 2835); put_le32(hdr + 42, 2835);   /* 72 dpi */
+
+	if (to_stdout)
+	{
+		if (sshd_mac_write_raw(idx, hdr, 0) == -2)
+		{
+			HUnlock((Handle)pm);
+			vt_write(idx, "screenshot: '-' writes to stdout, only over ssh\r\n");
+			return;
+		}
+	}
+	else
+	{
+		e = resolve_path(idx, argv[1], &spec);
+		if (e == noErr) { HUnlock((Handle)pm); printf_s(idx, "screenshot: '%s' already exists\r\n", argv[1]); return; }
+		if (e != fnfErr || FSpCreate(&spec, 'ogle', 'BMPf', smSystemScript) != noErr ||
+		    FSpOpenDF(&spec, fsWrPerm, &ref) != noErr)
+		{
+			HUnlock((Handle)pm);
+			printf_s(idx, "screenshot: cannot create '%s'\r\n", argv[1]);
+			return;
+		}
+	}
+
+	e = noErr;
+	{
+		long n = 54;
+		if (to_stdout) e = sshd_mac_write_raw(idx, hdr, 54) ? ioErr : noErr;
+		else e = FSWrite(ref, &n, hdr);
+	}
+	/* BMP rows go bottom-up */
+	for (y = h - 1; y >= 0 && e == noErr; y--)
+	{
+		const unsigned char* src = (const unsigned char*)base + (long)y * rowbytes;
+		unsigned char* d = row;
+		for (x = 0; x < w; x++)
+		{
+			unsigned int r, g, b;
+			if (depth == 32)
+			{
+				const unsigned char* p = src + 4L * x;   /* xRGB */
+				r = p[1]; g = p[2]; b = p[3];
+			}
+			else if (depth == 16)
+			{
+				unsigned int v = ((unsigned int)src[2 * x] << 8) | src[2 * x + 1];   /* x RRRRR GGGGG BBBBB */
+				r = (v >> 10) & 31; g = (v >> 5) & 31; b = v & 31;
+				r = (r << 3) | (r >> 2); g = (g << 3) | (g >> 2); b = (b << 3) | (b >> 2);
+			}
+			else
+			{
+				long bit = (long)x * depth;
+				unsigned int v = (src[bit >> 3] >> (8 - depth - (bit & 7))) & ((1 << depth) - 1);
+				if (ct && v <= (unsigned int)(**ct).ctSize)
+				{
+					RGBColor c = (**ct).ctTable[v].rgb;
+					r = c.red >> 8; g = c.green >> 8; b = c.blue >> 8;
+				}
+				else r = g = b = v ? 0 : 255;
+			}
+			*d++ = (unsigned char)b; *d++ = (unsigned char)g; *d++ = (unsigned char)r;
+		}
+		while ((d - row) < out_row) *d++ = 0;
+		if (to_stdout) e = sshd_mac_write_raw(idx, row, (size_t)out_row) ? ioErr : noErr;
+		else { long n = out_row; e = FSWrite(ref, &n, row); }
+	}
+	HUnlock((Handle)pm);
+
+	if (!to_stdout)
+	{
+		FSClose(ref);
+		if (e != noErr) { FSpDelete(&spec); vt_write(idx, "screenshot: write failed (disk full?)\r\n"); return; }
+		printf_s(idx, "%s: %dx%d, %d-bit screen\r\n", argv[1], w, h, depth);
+	}
+	else if (e != noErr) shell_set_status(idx, 1);
+}
+
+/* ------------------------------------------------------------------ */
+/* tail -f                                                            */
+/* ------------------------------------------------------------------ */
+
+static FSSpec follow_spec[MAX_SESSIONS];
+static long follow_pos[MAX_SESSIONS];
+
+static void* follow_worker_thread(void* arg)
+{
+	int idx = (int)(long)arg;
+	struct session* s = &sessions[idx];
+	static char buf[1024];
+	unsigned long last = 0;
+	short ref = 0;
+
+	if (FSpOpenDF(&follow_spec[idx], fsRdPerm, &ref) != noErr) ref = 0;
+	while (ref && s->in_use && s->thread_command != EXIT)
+	{
+		long eof = 0;
+		if (TickCount() - last < 30) { YieldToAnyThread(); continue; }
+		last = TickCount();
+		if (GetEOF(ref, &eof) != noErr) break;
+		if (eof < follow_pos[idx]) follow_pos[idx] = 0;      /* the file was emptied */
+		while (follow_pos[idx] < eof && s->in_use && s->thread_command != EXIT)
+		{
+			long n = eof - follow_pos[idx], i, start = 0;
+			if (n > (long)sizeof(buf)) n = sizeof(buf);
+			if (SetFPos(ref, fsFromStart, follow_pos[idx]) != noErr || FSRead(ref, &n, buf) != noErr || n <= 0) break;
+			follow_pos[idx] += n;
+			for (i = 0; i < n; i++)
+				if (buf[i] == '\r' || buf[i] == '\n')
+				{
+					if (i > start) vt_write_n(idx, buf + start, (size_t)(i - start));
+					if (buf[i] == '\r' || i == 0 || buf[i - 1] != '\r') vt_write(idx, "\r\n");
+					start = i + 1;
+				}
+			if (n > start) vt_write_n(idx, buf + start, (size_t)(n - start));
+		}
+	}
+	if (ref) FSClose(ref);
+	else if (s->in_use) vt_write(idx, "tail: cannot open the file to follow\r\n");
+
+	s->worker_mode = WORKER_NONE;
+	s->thread_state = DONE;
+	s->thread_command = WAIT;
+	if (s->in_use && s->type == SESSION_LOCAL) shell_prompt(idx);
+	return 0;
+}
+
+/* tail ... -f <file>: the usual tail, then follow the file (Ctrl-C stops) */
+static void cmd_tail(int idx, int argc, char** argv);
+static void cmd_tail_maybe_follow(int idx, int argc, char** argv)
+{
+	struct session* s = &sessions[idx];
+	char* args[MAX_ARGS];
+	int i, n = 0, follow = 0;
+	const char* file = NULL;
+	ThreadID tid = kNoThreadID;
+	for (i = 0; i < argc && n < MAX_ARGS; i++)
+	{
+		if (i > 0 && strcmp(argv[i], "-f") == 0) { follow = 1; continue; }
+		args[n++] = argv[i];
+		if (i > 0 && argv[i][0] != '-' && !(i > 1 && strcmp(argv[i - 1], "-n") == 0)) file = argv[i];
+	}
+	if (!follow) { cmd_tail(idx, argc, argv); return; }
+	if (!file) { vt_write(idx, "usage: tail [-n N] -f <file>\r\n"); return; }
+	if (worker_free(idx, "tail")) return;
+	if (resolve_path_alias(idx, file, &follow_spec[idx]) != noErr) { printf_s(idx, "tail: file not found: %s\r\n", file); return; }
+
+	cmd_tail(idx, n, args);
+	{
+		short ref;
+		long eof = 0;
+		if (FSpOpenDF(&follow_spec[idx], fsRdPerm, &ref) == noErr) { GetEOF(ref, &eof); FSClose(ref); }
+		follow_pos[idx] = eof;
+	}
+	s->thread_command = READ;
+	s->thread_state = OPEN;
+	s->endpoint = kOTInvalidEndpointRef;
+	if (NewThread(kCooperativeThread, follow_worker_thread, (void*)(long)idx, THREAD_STACK_WORKER,
+	              kCreateIfNeeded, NULL, &tid) != noErr)
+	{
+		s->thread_command = WAIT;
+		s->thread_state = DONE;
+		s->thread_id = kNoThreadID;
+		vt_write(idx, "tail: cannot follow (no thread)\r\n");
+		return;
+	}
+	s->thread_id = tid;
+	s->worker_mode = WORKER_RUN;   /* slow polling, like run */
+}
+
+/* ------------------------------------------------------------------ */
+/* date -s                                                            */
+/* ------------------------------------------------------------------ */
+
+/* date -s "YYYY-MM-DD HH:MM[:SS]" (local time) | date -s @<unix seconds> */
+static void cmd_date(int idx, int argc, char* argv[]);
+static void cmd_date_maybe_set(int idx, int argc, char* argv[])
+{
+	unsigned long secs;
+	char when[64];
+	int i;
+	if (argc < 2 || strcmp(argv[1], "-s") != 0) { cmd_date(idx, argc, argv); return; }
+	if (argc < 3) { vt_write(idx, "usage: date -s \"YYYY-MM-DD HH:MM[:SS]\" | date -s @<unix seconds>\r\n"); return; }
+	/* "date -s 2026-11-29 16:40" arrives as two words */
+	when[0] = 0;
+	for (i = 2; i < argc; i++)
+	{
+		if (i > 2) strncat(when, " ", sizeof(when) - strlen(when) - 1);
+		strncat(when, argv[i], sizeof(when) - strlen(when) - 1);
+	}
+	if (when[0] == '@')
+	{
+		/* Unix time is UTC; the Mac clock runs on local time */
+		MachineLocation loc;
+		long delta;
+		ReadLocation(&loc);
+		delta = loc.u.gmtDelta & 0x00FFFFFF;
+		if (delta & 0x00800000) delta |= 0xFF000000;   /* sign-extend 24 bits */
+		secs = strtoul(when + 1, NULL, 10) + 2082844800UL + (unsigned long)delta;
+	}
+	else
+	{
+		DateTimeRec dt;
+		int Y, M, D, hh, mm, ss = 0;
+		if (sscanf(when, "%d-%d-%d %d:%d:%d", &Y, &M, &D, &hh, &mm, &ss) < 5 ||
+		    Y < 1904 || Y > 2039 || M < 1 || M > 12 || D < 1 || D > 31 || hh > 23 || mm > 59 || ss > 59)
+		{
+			vt_write(idx, "date: use \"YYYY-MM-DD HH:MM[:SS]\" or @<unix seconds>\r\n");
+			return;
+		}
+		memset(&dt, 0, sizeof(dt));
+		dt.year = Y; dt.month = M; dt.day = D; dt.hour = hh; dt.minute = mm; dt.second = ss;
+		DateToSeconds(&dt, &secs);
+	}
+	if (SetDateTime(secs) != noErr) { vt_write(idx, "date: cannot set the clock\r\n"); return; }
+	cmd_date(idx, 1, argv);
+}
+
+/* ------------------------------------------------------------------ */
+/* gestalt                                                            */
+/* ------------------------------------------------------------------ */
+
+static void cmd_gestalt(int idx, int argc, char* argv[])
+{
+	static const struct { const char* sel; const char* what; } common[] = {
+		{ "sysv", "system version (BCD)" }, { "mach", "machine type" },
+		{ "cput", "CPU type" },             { "ram ", "physical RAM" },
+		{ "lram", "logical RAM" },          { "vm  ", "virtual memory" },
+		{ "rom ", "ROM size" },             { "romv", "ROM version" },
+		{ "qd  ", "QuickDraw version" },    { "otvr", "Open Transport version" },
+		{ "ascv", "AppleScript version" },  { "thds", "Thread Manager" },
+		{ "fpu ", "FPU" },                  { "pclb", "PCI support" },
+		{ "bclk", "bus clock (Hz)" },       { "pclk", "CPU clock (Hz)" },
+	};
+	char line[96];
+	long v;
+	int i;
+	if (argc == 1)
+	{
+		for (i = 0; i < (int)(sizeof(common) / sizeof(common[0])); i++)
+		{
+			if (Gestalt(parse_ostype(common[i].sel), &v) == noErr)
+				snprintf(line, sizeof(line), "'%s'  0x%08lX  %11ld  %s\r\n", common[i].sel, (unsigned long)v, v, common[i].what);
+			else
+				snprintf(line, sizeof(line), "'%s'  (not defined)            %s\r\n", common[i].sel, common[i].what);
+			vt_write(idx, line);
+		}
+		return;
+	}
+	for (i = 1; i < argc; i++)
+	{
+		OSErr e;
+		if (strlen(argv[i]) > 4) { printf_s(idx, "gestalt: selector is 4 characters: '%s'\r\n", argv[i]); continue; }
+		e = Gestalt(parse_ostype(argv[i]), &v);
+		if (e != noErr) { printf_s(idx, "gestalt: '%s' not defined (%d)\r\n", argv[i], (int)e); continue; }
+		snprintf(line, sizeof(line), "'%-4s'  0x%08lX  %ld\r\n", argv[i], (unsigned long)v, v);
+		vt_write(idx, line);
+	}
+}
+
+/* ------------------------------------------------------------------ */
 /* scp - SSH file copy (download and upload)                          */
 /* ------------------------------------------------------------------ */
 
@@ -10945,6 +11258,10 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    tx [-r] <file>     a fork to stdout (over ssh)",
 		"    macbin <file>      MacBinary to stdout (over ssh)",
 		"    osa <script>|-f f|- run AppleScript",
+		"    screenshot <f.bmp>|- main screen as BMP",
+		"    gestalt [SEL ...]  Gestalt values",
+		"    tail -f <file>     follow a growing file",
+		"    date -s \"Y-M-D h:m\" set the clock (or @unixtime)",
 		"    unbin|debinhex -   unpack stdin (over ssh)",
 		"    telnet <h> [port]  open telnet tab",
 		"    wget [-n] <url>    HTTP/FTP download",
@@ -11024,12 +11341,12 @@ static const char* shell_commands[] = {
 	"basename", "cal", "cat", "cd", "chattr", "chmod", "chown", "clear",
 	"cls", "cmp", "colors", "copy", "cp", "crc32", "cut", "date", "debinhex", "del",
 	"delete", "df", "dir", "dirname", "dos2unix", "echo", "exit", "ext", "file",
-	"fixtype", "fold", "free", "ftp", "getinfo", "grep", "head", "help", "hexdump",
+	"fixtype", "fold", "free", "ftp", "gestalt", "getinfo", "grep", "head", "help", "hexdump",
 	"history", "host", "hostname", "ifconfig", "info", "label", "less",
 	"ln", "ls", "mac2unix", "macbin", "md", "md5sum", "mkdir", "more", "mv", "nc",
 	"nl", "open", "osa", "ping", "ps", "pwd", "quit", "rd", "readlink",
 	"realpath", "reboot", "ren", "rename", "restart", "rev", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
-	"setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
+	"screenshot", "setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
 	"ssh", "sshd", "strings", "tail", "telnet", "touch", "tx", "type", "unbin", "uname",
 	"unix2dos", "unix2mac", "uptime", "wc", "wget", "which", "xxd"
 };
@@ -11750,7 +12067,7 @@ static void shell_execute_one(int idx, char* line)
 	else if (strcmp(cmd, "chattr") == 0)     cmd_chattr(idx, argc, argv);
 	else if (strcmp(cmd, "label") == 0)      cmd_label(idx, argc, argv);
 	else if (strcmp(cmd, "df") == 0)         cmd_df(idx, argc, argv);
-	else if (strcmp(cmd, "date") == 0)       cmd_date(idx, argc, argv);
+	else if (strcmp(cmd, "date") == 0)       cmd_date_maybe_set(idx, argc, argv);
 	else if (strcmp(cmd, "uname") == 0)      cmd_uname(idx, argc, argv);
 	else if (strcmp(cmd, "free") == 0)       cmd_free(idx, argc, argv);
 	else if (strcmp(cmd, "ps") == 0)         cmd_ps(idx, argc, argv);
@@ -11771,7 +12088,7 @@ static void shell_execute_one(int idx, char* line)
 	else if (strcmp(cmd, "rot13") == 0)     cmd_rot13(idx, argc, argv);
 	else if (strcmp(cmd, "grep") == 0)      cmd_grep(idx, argc, argv);
 	else if (strcmp(cmd, "head") == 0)      cmd_head(idx, argc, argv);
-	else if (strcmp(cmd, "tail") == 0)      cmd_tail(idx, argc, argv);
+	else if (strcmp(cmd, "tail") == 0)      cmd_tail_maybe_follow(idx, argc, argv);
 	else if (strcmp(cmd, "hexdump") == 0)   cmd_hexdump(idx, argc, argv);
 	else if (strcmp(cmd, "strings") == 0)   cmd_strings(idx, argc, argv);
 	else if (strcmp(cmd, "uptime") == 0)    cmd_uptime(idx, argc, argv);
@@ -11806,6 +12123,8 @@ static void shell_execute_one(int idx, char* line)
 	else if (strcmp(cmd, "rx") == 0)       cmd_rx(idx, argc, argv);
 	else if (strcmp(cmd, "tx") == 0)       cmd_tx(idx, argc, argv);
 	else if (strcmp(cmd, "osa") == 0)      cmd_osa(idx, argc, argv);
+	else if (strcmp(cmd, "screenshot") == 0) cmd_screenshot(idx, argc, argv);
+	else if (strcmp(cmd, "gestalt") == 0)  cmd_gestalt(idx, argc, argv);
 	else if (strcmp(cmd, "macbin") == 0)   cmd_macbin(idx, argc, argv);
 	else if (strcmp(cmd, "run") == 0)      cmd_run(idx, argc, argv);
 	else if (strcmp(cmd, "quit") == 0 && argc > 1) cmd_quit_app(idx, argc, argv);
