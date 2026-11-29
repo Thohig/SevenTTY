@@ -27,6 +27,9 @@
 #include <TextUtils.h>
 #include <Threads.h>
 #include <Aliases.h>
+#include <AppleEvents.h>
+#include <AERegistry.h>
+#include <ShutDown.h>
 
 #include <mbedtls/md5.h>
 #include <mbedtls/sha1.h>
@@ -8205,6 +8208,381 @@ static void cmd_wget(int idx, int argc, char** argv)
 }
 
 /* ------------------------------------------------------------------ */
+/* run - launch an application and wait until it quits                */
+/* ------------------------------------------------------------------ */
+
+static ProcessSerialNumber run_psn[MAX_SESSIONS];
+static unsigned long run_started[MAX_SESSIONS];
+static unsigned long run_timeout[MAX_SESSIONS];   /* ticks, 0 = none */
+static char run_name[MAX_SESSIONS][64];
+
+static void* run_worker_thread(void* arg)
+{
+	int idx = (int)(long)arg;
+	struct session* s = &sessions[idx];
+	unsigned long last_check = 0;
+	char buf[128];
+	const char* result = NULL;
+
+	for (;;)
+	{
+		if (s->thread_command == EXIT || !s->in_use)
+		{
+			result = "stopped waiting, application still running";
+			break;
+		}
+		if (TickCount() - last_check >= 30)
+		{
+			ProcessInfoRec info;
+			OSErr e;
+			last_check = TickCount();
+			memset(&info, 0, sizeof(info));
+			info.processInfoLength = sizeof(info);
+			e = GetProcessInformation(&run_psn[idx], &info);
+			if (e != noErr) break;    /* procNotFound: it quit */
+			if (run_timeout[idx] && TickCount() - run_started[idx] >= run_timeout[idx])
+			{
+				result = "timeout, application still running";
+				break;
+			}
+		}
+		YieldToAnyThread();
+	}
+
+	if (s->in_use)
+	{
+		unsigned long secs = (TickCount() - run_started[idx]) / 60;
+		if (result)
+			snprintf(buf, sizeof(buf), "run: %s: %s (%lu s)\r\n", run_name[idx], result, secs);
+		else
+			snprintf(buf, sizeof(buf), "run: %s quit after %lu s\r\n", run_name[idx], secs);
+		vt_write(idx, buf);
+	}
+
+	s->worker_mode = WORKER_NONE;
+	s->thread_state = DONE;
+	s->thread_command = WAIT;
+
+	if (s->in_use && s->type == SESSION_LOCAL)
+		shell_prompt(idx);
+
+	return 0;
+}
+
+static void cmd_run(int idx, int argc, char* argv[])
+{
+	struct session* s = &sessions[idx];
+	FSSpec spec;
+	FInfo finfo;
+	LaunchParamBlockRec lpb;
+	ThreadID tid = kNoThreadID;
+	OSErr e;
+	long timeout_s = 0;
+	int argi = 1;
+	char buf[96];
+
+	if (argi + 1 < argc && strcmp(argv[argi], "-t") == 0)
+	{
+		timeout_s = atol(argv[argi + 1]);
+		argi += 2;
+	}
+	if (argi + 1 != argc || timeout_s < 0)
+	{
+		vt_write(idx, "usage: run [-t seconds] <application>\r\n");
+		return;
+	}
+
+	if (s->worker_mode == WORKER_NC)
+	{
+		vt_write(idx, "run: unavailable while nc session is active\r\n");
+		return;
+	}
+	if (s->thread_state == DONE && s->thread_id != kNoThreadID)
+	{
+		session_reap_thread(idx, 0);
+		if (s->thread_id != kNoThreadID)
+		{
+			vt_write(idx, "run: previous worker thread could not be reclaimed\r\n");
+			return;
+		}
+	}
+	if (local_shell_worker_active(s))
+	{
+		vt_write(idx, "run: another local command is already running\r\n");
+		return;
+	}
+
+	e = resolve_path_alias(idx, argv[argi], &spec);
+	if (e != noErr) { vt_write(idx, "run: application not found\r\n"); return; }
+	e = FSpGetFInfo(&spec, &finfo);
+	if (e != noErr) { vt_write(idx, "run: cannot get file info\r\n"); return; }
+	if (finfo.fdType != 'APPL')
+	{
+		vt_write(idx, "run: not an application\r\n");
+		return;
+	}
+
+	memset(&lpb, 0, sizeof(lpb));
+	lpb.launchBlockID = extendedBlock;
+	lpb.launchEPBLength = extendedBlockLen;
+	lpb.launchAppSpec = &spec;
+	lpb.launchControlFlags = launchContinue | launchNoFileFlags;
+
+	e = LaunchApplication(&lpb);
+	if (e != noErr)
+	{
+		snprintf(buf, sizeof(buf), "run: launch failed (error %d)\r\n", (int)e);
+		vt_write(idx, buf);
+		return;
+	}
+
+	run_psn[idx] = lpb.launchProcessSN;
+	run_started[idx] = TickCount();
+	run_timeout[idx] = (unsigned long)timeout_s * 60;
+	{
+		int n = spec.name[0];
+		if (n > (int)sizeof(run_name[idx]) - 1) n = sizeof(run_name[idx]) - 1;
+		memcpy(run_name[idx], spec.name + 1, n);
+		run_name[idx][n] = 0;
+	}
+
+	s->thread_command = READ;
+	s->thread_state = OPEN;
+	s->endpoint = kOTInvalidEndpointRef;
+
+	e = NewThread(kCooperativeThread, run_worker_thread,
+	              (void*)(long)idx, THREAD_STACK_WORKER,
+	              kCreateIfNeeded, NULL, &tid);
+	if (e != noErr)
+	{
+		s->thread_command = WAIT;
+		s->thread_state = DONE;
+		s->thread_id = kNoThreadID;
+		snprintf(buf, sizeof(buf), "run: launched, but cannot wait (err=%d)\r\n", (int)e);
+		vt_write(idx, buf);
+		return;
+	}
+
+	s->thread_id = tid;
+	s->worker_mode = WORKER_RUN;
+	snprintf(buf, sizeof(buf), "run: %s started, waiting (Ctrl-C stops waiting)\r\n", run_name[idx]);
+	vt_write(idx, buf);
+}
+
+/* ------------------------------------------------------------------ */
+/* restart / shutdown                                                 */
+/* ------------------------------------------------------------------ */
+
+/* The command only schedules the request. Two seconds later the main
+   loop quits SevenTTY (shell_power_idle), so an ssh client gets its
+   answer and sshd closes cleanly; then main() calls shell_power_finish,
+   which asks the Finder to restart or shut down. */
+static OSType power_request = 0;      /* kAERestart, kAEShutDown or 0 */
+static unsigned long power_at = 0;
+
+static void cmd_power(int idx, int argc, char* argv[], OSType what)
+{
+	if (argc > 1 && strcmp(argv[1], "-c") == 0)
+	{
+		if (power_request) vt_write(idx, "cancelled\r\n");
+		else vt_write(idx, "nothing to cancel\r\n");
+		power_request = 0;
+		return;
+	}
+	if (argc > 1)
+	{
+		vt_write(idx, what == kAERestart ? "usage: restart [-c]\r\n" : "usage: shutdown [-c]\r\n");
+		return;
+	}
+	power_request = what;
+	power_at = TickCount() + 120;
+	vt_write(idx, what == kAERestart
+	         ? "restarting in 2 seconds (SevenTTY quits first; 'restart -c' cancels)\r\n"
+	         : "shutting down in 2 seconds (SevenTTY quits first; 'shutdown -c' cancels)\r\n");
+}
+
+void shell_power_idle(void)
+{
+	if (power_request && !exit_requested && (long)(TickCount() - power_at) >= 0)
+		exit_requested = 1;
+}
+
+void shell_power_finish(void)
+{
+	AEAddressDesc finder;
+	AppleEvent ev, reply;
+	OSType sig = 'MACS';
+	OSErr e;
+
+	if (!power_request || !exit_requested) return;
+
+	e = AECreateDesc(typeApplSignature, &sig, sizeof(sig), &finder);
+	if (e == noErr)
+	{
+		e = AECreateAppleEvent(kAEFinderEvents, power_request, &finder,
+		                       kAutoGenerateReturnID, kAnyTransactionID, &ev);
+		if (e == noErr)
+		{
+			e = AESend(&ev, &reply, kAENoReply, kAENormalPriority,
+			           kAEDefaultTimeout, NULL, NULL);
+			AEDisposeDesc(&ev);
+		}
+		AEDisposeDesc(&finder);
+	}
+
+	/* no Finder (or it refused): ask the Shutdown Manager directly */
+	if (e != noErr)
+	{
+		if (power_request == kAERestart) ShutDwnStart();
+		else ShutDwnPower();
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* ext - turn extensions and control panels on or off                 */
+/* ------------------------------------------------------------------ */
+
+/* Moves items between the enabled folder and its "(Disabled)" twin, the
+   same thing Extensions Manager does. The folders are found with
+   FindFolder, so the localized names (Tillägg (Avstängda)) don't matter. */
+static const struct { const char* tag; OSType on; OSType off; } ext_kinds[] = {
+	{ "ext",  kExtensionFolderType,    kExtensionDisabledFolderType },
+	{ "cp",   kControlPanelFolderType, kControlPanelDisabledFolderType },
+	{ "strt", kStartupFolderType,      kStartupItemsDisabledFolderType },
+	{ "shdn", kShutdownFolderType,     kShutdownItemsDisabledFolderType },
+};
+#define EXT_NKINDS (sizeof(ext_kinds) / sizeof(ext_kinds[0]))
+
+static OSErr ext_folder(OSType type, Boolean create, short* vref, long* dirid)
+{
+	return FindFolder(kOnSystemDisk, type, create ? kCreateFolder : kDontCreateFolder, vref, dirid);
+}
+
+/* find an item by name (case-insensitive) in a folder; fills its exact name */
+static int ext_find(short vref, long dirid, ConstStr255Param want, Str255 found)
+{
+	CInfoPBRec pb;
+	short i;
+	for (i = 1; ; i++)
+	{
+		memset(&pb, 0, sizeof(pb));
+		found[0] = 0;
+		pb.hFileInfo.ioNamePtr = found;
+		pb.hFileInfo.ioVRefNum = vref;
+		pb.hFileInfo.ioDirID = dirid;
+		pb.hFileInfo.ioFDirIndex = i;
+		if (PBGetCatInfoSync(&pb) != noErr) return 0;
+		if (EqualString(found, want, false, true)) return 1;
+	}
+}
+
+static void ext_list_folder(int idx, const char* tag, int enabled, short vref, long dirid)
+{
+	CInfoPBRec pb;
+	Str255 name;
+	char line[300];
+	short i;
+	for (i = 1; ; i++)
+	{
+		memset(&pb, 0, sizeof(pb));
+		pb.hFileInfo.ioNamePtr = name;
+		pb.hFileInfo.ioVRefNum = vref;
+		pb.hFileInfo.ioDirID = dirid;
+		pb.hFileInfo.ioFDirIndex = i;
+		if (PBGetCatInfoSync(&pb) != noErr) break;
+		if (pb.hFileInfo.ioFlFndrInfo.fdFlags & kIsInvisible) continue;
+		name[name[0] + 1] = 0;
+		snprintf(line, sizeof(line), "%-3s %-4s %s\r\n", enabled ? "on" : "off", tag, (char*)name + 1);
+		vt_write(idx, line);
+	}
+}
+
+static void cmd_ext(int idx, int argc, char* argv[])
+{
+	int k, want_on;
+	Str255 want, found;
+	char buf[320];
+
+	if (argc == 1 || (argc == 2 && strcmp(argv[1], "list") == 0))
+	{
+		for (k = 0; k < (int)EXT_NKINDS; k++)
+		{
+			short vref; long dirid;
+			if (ext_folder(ext_kinds[k].on, false, &vref, &dirid) == noErr)
+				ext_list_folder(idx, ext_kinds[k].tag, 1, vref, dirid);
+			if (ext_folder(ext_kinds[k].off, false, &vref, &dirid) == noErr)
+				ext_list_folder(idx, ext_kinds[k].tag, 0, vref, dirid);
+		}
+		return;
+	}
+	if (argc != 3 || (strcmp(argv[1], "on") != 0 && strcmp(argv[1], "off") != 0))
+	{
+		vt_write(idx, "usage: ext [list] | ext on|off <name>\r\n");
+		return;
+	}
+	want_on = strcmp(argv[1], "on") == 0;
+	{
+		int n = strlen(argv[2]);
+		if (n > 255) n = 255;
+		want[0] = n;
+		memcpy(want + 1, argv[2], n);
+	}
+
+	for (k = 0; k < (int)EXT_NKINDS; k++)
+	{
+		short src_vref, dst_vref;
+		long src_dir, dst_dir;
+		CMovePBRec mpb;
+		OSErr e;
+
+		OSType src = want_on ? ext_kinds[k].off : ext_kinds[k].on;
+		OSType dst = want_on ? ext_kinds[k].on : ext_kinds[k].off;
+
+		if (ext_folder(src, false, &src_vref, &src_dir) != noErr) continue;
+		if (!ext_find(src_vref, src_dir, want, found)) continue;
+
+		e = ext_folder(dst, true, &dst_vref, &dst_dir);
+		if (e == noErr && dst_vref != src_vref) e = diffVolErr;
+		if (e == noErr)
+		{
+			memset(&mpb, 0, sizeof(mpb));
+			mpb.ioNamePtr = found;
+			mpb.ioVRefNum = src_vref;
+			mpb.ioDirID = src_dir;
+			mpb.ioNewName = NULL;
+			mpb.ioNewDirID = dst_dir;
+			e = PBCatMoveSync(&mpb);
+		}
+		found[found[0] + 1] = 0;
+		if (e == dupFNErr)
+			snprintf(buf, sizeof(buf), "ext: '%s' exists in both folders, nothing moved\r\n", (char*)found + 1);
+		else if (e != noErr)
+			snprintf(buf, sizeof(buf), "ext: cannot move '%s' (error %d)\r\n", (char*)found + 1, (int)e);
+		else
+			snprintf(buf, sizeof(buf), "%s %s: %s (takes effect after restart)\r\n",
+			         ext_kinds[k].tag, want_on ? "on" : "off", (char*)found + 1);
+		vt_write(idx, buf);
+		return;
+	}
+
+	/* not in the source folders: already in the wanted state? */
+	for (k = 0; k < (int)EXT_NKINDS; k++)
+	{
+		short vref; long dirid;
+		if (ext_folder(want_on ? ext_kinds[k].on : ext_kinds[k].off, false, &vref, &dirid) == noErr &&
+		    ext_find(vref, dirid, want, found))
+		{
+			found[found[0] + 1] = 0;
+			snprintf(buf, sizeof(buf), "ext: '%s' is already %s\r\n", (char*)found + 1, want_on ? "on" : "off");
+			vt_write(idx, buf);
+			return;
+		}
+	}
+	snprintf(buf, sizeof(buf), "ext: '%s' not found ('ext list' shows all)\r\n", argv[2]);
+	vt_write(idx, buf);
+}
+
+/* ------------------------------------------------------------------ */
 /* scp - SSH file copy (download and upload)                          */
 /* ------------------------------------------------------------------ */
 
@@ -9559,6 +9937,10 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    ps                 list running processes",
 		"    history            command history",
 		"    open <path>        launch application",
+		"    run [-t s] <app>   launch and wait until it quits",
+		"    restart|shutdown   quit SevenTTY, then restart/shut down",
+		"    ext [list]         list extensions/control panels",
+		"    ext on|off <name>  move to/from the (Disabled) folder",
 		"    ssh [user@]h[:p]   open SSH tab",
 		"    sshd [start|stop]  SSH server (sshd help)",
 		"    unbin <f.bin> [n]  extract MacBinary file",
@@ -9639,13 +10021,13 @@ static int escape_and_append(char* line, int pos, int max, const char* src, int 
 static const char* shell_commands[] = {
 	"basename", "cal", "cat", "cd", "chattr", "chmod", "chown", "clear",
 	"cls", "cmp", "colors", "copy", "cp", "crc32", "cut", "date", "del",
-	"delete", "df", "dir", "dirname", "dos2unix", "echo", "exit", "file",
+	"delete", "df", "dir", "dirname", "dos2unix", "echo", "exit", "ext", "file",
 	"fixtype", "fold", "free", "ftp", "getinfo", "grep", "head", "help", "hexdump",
 	"history", "host", "hostname", "ifconfig", "info", "label", "less",
 	"ln", "ls", "mac2unix", "md", "md5sum", "mkdir", "more", "mv", "nc",
 	"nl", "open", "ping", "ps", "pwd", "quit", "rd", "readlink",
-	"realpath", "ren", "rename", "rev", "rm", "rmdir", "rot13", "scp", "seq",
-	"setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "sleep",
+	"realpath", "reboot", "ren", "rename", "restart", "rev", "rm", "rmdir", "rot13", "run", "scp", "seq",
+	"setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
 	"ssh", "sshd", "strings", "tail", "telnet", "touch", "type", "unbin", "uname",
 	"unix2dos", "unix2mac", "uptime", "wc", "wget", "which", "xxd"
 };
@@ -10315,6 +10697,11 @@ static void shell_execute(int idx, char* line)
 	else if (strcmp(cmd, "ftp") == 0)      cmd_ftp(idx, argc, argv);
 	else if (strcmp(cmd, "sshd") == 0)     sshd_mac_command(idx, argc, argv);
 	else if (strcmp(cmd, "unbin") == 0)    cmd_unbin(idx, argc, argv);
+	else if (strcmp(cmd, "run") == 0)      cmd_run(idx, argc, argv);
+	else if (strcmp(cmd, "restart") == 0)  cmd_power(idx, argc, argv, kAERestart);
+	else if (strcmp(cmd, "reboot") == 0)   cmd_power(idx, argc, argv, kAERestart);
+	else if (strcmp(cmd, "shutdown") == 0) cmd_power(idx, argc, argv, kAEShutDown);
+	else if (strcmp(cmd, "ext") == 0)      cmd_ext(idx, argc, argv);
 	else if (strcmp(cmd, "help") == 0)       cmd_help(idx, argc, argv);
 	else if (strcmp(cmd, "?") == 0)          cmd_help(idx, argc, argv);
 	else if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "quit") == 0)

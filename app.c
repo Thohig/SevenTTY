@@ -1999,6 +1999,7 @@ static int has_active_local_worker(void)
 		if (!s->in_use) continue;
 		if (s->type != SESSION_LOCAL) continue;
 		if (s->worker_mode == WORKER_NC) continue; /* nc inline has separate behavior */
+		if (s->worker_mode == WORKER_RUN) continue; /* polls twice a second: no need to keep WaitNextEvent short */
 		if (s->thread_id == kNoThreadID) continue;
 		if (s->thread_state == DONE || s->thread_state == UNINITIALIZED) continue;
 		return 1;
@@ -2076,6 +2077,7 @@ void event_loop(void)
 			YieldToAnyThread();
 			reap_detached_sessions();
 			sshd_mac_idle();
+			shell_power_idle();
 
 			// iterate all windows for idle tasks
 			int i;
@@ -2299,6 +2301,7 @@ void event_loop(void)
 		reap_detached_sessions();
 		sshd_mac_entropy(&event, sizeof(event));
 		sshd_mac_idle();
+		shell_power_idle();
 	} while (!exit_event_loop && !exit_requested);
 }
 
@@ -3107,4 +3110,8 @@ int main(int argc, char** argv)
 
 	if (prefs.pubkey_path != NULL && prefs.pubkey_path[0] != '\0') free(prefs.pubkey_path);
 	if (prefs.privkey_path != NULL && prefs.privkey_path[0] != '\0') free(prefs.privkey_path);
+
+	/* restart/shutdown requested from the shell: now that SevenTTY has
+	   cleaned up, ask the Finder to do it */
+	shell_power_finish();
 }

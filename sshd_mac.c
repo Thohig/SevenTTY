@@ -448,8 +448,22 @@ static int cb_on_pty(void* ctx, const char* term, uint32_t cols, uint32_t rows) 
 static int cb_on_shell(void* ctx) { S.want_shell = 1; return 1; }
 static int cb_on_exec(void* ctx, const char* cmd)
 {
-	strncpy(S.exec_cmd, cmd, sizeof(S.exec_cmd) - 1);
-	S.exec_cmd[sizeof(S.exec_cmd) - 1] = 0;
+	/* the client sends UTF-8; Mac file names are MacRoman */
+	const unsigned char* p = (const unsigned char*)cmd;
+	size_t o = 0;
+	while (*p && o < sizeof(S.exec_cmd) - 1)
+	{
+		unsigned long cp; int extra;
+		if (*p < 0x80)      { cp = *p; extra = 0; }
+		else if (*p >= 0xF0) { cp = *p & 0x07; extra = 3; }
+		else if (*p >= 0xE0) { cp = *p & 0x0F; extra = 2; }
+		else if (*p >= 0xC0) { cp = *p & 0x1F; extra = 1; }
+		else { p++; S.exec_cmd[o++] = '?'; continue; }   /* stray continuation byte */
+		p++;
+		while (extra > 0 && (*p & 0xC0) == 0x80) { cp = (cp << 6) | (*p & 0x3F); p++; extra--; }
+		S.exec_cmd[o++] = extra ? '?' : (char)shell_unicode_to_macroman(cp);
+	}
+	S.exec_cmd[o] = 0;
 	S.want_exec = 1;
 	return 1;
 }
