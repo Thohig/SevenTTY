@@ -26,6 +26,7 @@
 #include <Aliases.h>
 #include <Resources.h>
 #include <Script.h>
+#include <LowMem.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -117,6 +118,7 @@ static struct
 	char key_comment[MAX_KEYS][48];
 	uint8_t hostkey[32];
 	int have_hostkey;
+	char setupid[24];       /* first-install block already applied */
 } cfg;
 
 static void c2pstr_n(Str255 out, const char* s)
@@ -309,6 +311,7 @@ static void load_config(void)
 			else if (strncmp(line, "autostart ", 10) == 0) cfg.autostart = atoi(line + 10);
 			else if (strncmp(line, "hw ", 3) == 0) cfg.hw = atoi(line + 3);
 			else if (strncmp(line, "log ", 4) == 0) log_enabled = atoi(line + 4);
+			else if (strncmp(line, "setup ", 6) == 0) { strncpy(cfg.setupid, line + 6, sizeof(cfg.setupid) - 1); }
 			else if (strncmp(line, "key ", 4) == 0 && cfg.nkeys < MAX_KEYS)
 			{
 				if (parse_pubkey(line + 4, cfg.keys[cfg.nkeys], cfg.key_comment[cfg.nkeys],
@@ -352,6 +355,7 @@ static int save_config(void)
 	p += sprintf(p, "autostart %d\r", cfg.autostart);
 	p += sprintf(p, "hw %d\r", cfg.hw);
 	p += sprintf(p, "log %d\r", log_enabled);
+	if (cfg.setupid[0]) p += sprintf(p, "setup %s\r", cfg.setupid);
 	for (i = 0; i < cfg.nkeys; i++)
 	{
 		uint8_t blob[51]; char b64[80];
@@ -412,6 +416,8 @@ static struct
 
 static int in_dispatch;
 static void flush_output(void);
+static int hello_pending;          /* first install: report to deploy.sh */
+static void send_hello(void);
 
 static void set_error_quiet(const char* msg) { strncpy(S.last_error, msg, sizeof(S.last_error) - 1); }
 static void set_error(const char* msg) { set_error_quiet(msg); sshd_log("error: %s", msg); }
@@ -702,6 +708,7 @@ static pascal void* server_thread(void* arg)
 	OTSetNonBlocking(S.listener);
 	S.last_error[0] = 0;
 	sshd_log("listening on port %u", (unsigned)cfg.port);
+	if (hello_pending) { hello_pending = 0; send_hello(); }
 
 	while (!S.stop)
 	{
@@ -1242,6 +1249,226 @@ static int startitem_exists(void)
 	return startitem_spec(&spec) == noErr;
 }
 
+/* ------------------------------------------------------------------ */
+/* first install (deploy.sh --first)                                   */
+/* ------------------------------------------------------------------ */
+
+/* deploy.sh --first appends a text block to the end of the app's data
+   fork, after the code fragment (the Code Fragment Manager loads the
+   fragment by the offsets in 'cfrg' and ignores what follows):
+
+     #SevenTTY-setup-1
+     id 3f9a...                    (applied once per id)
+     key ssh-ed25519 AAAA... name  (added to the allowed keys)
+     autostart 1
+     startitem 1
+     password -                    (no password login)
+     hello 192.168.1.23 8001       (report IP and host key there)
+     #end
+
+   So the first launch needs no typing: keys, settings and host key are
+   set up, sshd starts, and deploy.sh learns the address and host key. */
+
+#define SETUP_MARK "#SevenTTY-setup-1"
+#define SETUP_MAX  4096
+
+static unsigned long hello_ip;
+static unsigned short hello_port;
+static int hello_pending, hello_sid = -1;
+
+static int own_spec(FSSpec* app)
+{
+	ProcessSerialNumber psn;
+	ProcessInfoRec info;
+	memset(&info, 0, sizeof(info));
+	info.processInfoLength = sizeof(info);
+	info.processAppSpec = app;
+	return MacGetCurrentProcess(&psn) == noErr && GetProcessInformation(&psn, &info) == noErr;
+}
+
+/* the text after the marker at the end of our data fork, or 0 */
+static long read_setup(char* text, long max)
+{
+	static char buf[SETUP_MAX + 1];
+	FSSpec app;
+	short ref;
+	long eof = 0, n, i, ml = (long)strlen(SETUP_MARK);
+	if (!own_spec(&app) || FSpOpenDF(&app, fsRdPerm, &ref) != noErr) return 0;
+	GetEOF(ref, &eof);
+	n = eof < SETUP_MAX ? eof : SETUP_MAX;
+	SetFPos(ref, fsFromStart, eof - n);
+	if (FSRead(ref, &n, buf) != noErr && n <= 0) n = 0;
+	FSClose(ref);
+	buf[n] = 0;
+	for (i = n - ml; i >= 0; i--)
+		if (memcmp(buf + i, SETUP_MARK, ml) == 0)
+		{
+			long len = n - i - ml;
+			if (len > max - 1) len = max - 1;
+			memcpy(text, buf + i + ml, len);
+			text[len] = 0;
+			return len;
+		}
+	return 0;
+}
+
+static int parse_ipv4(const char* s, unsigned long* ip)
+{
+	unsigned long a, b, c, d;
+	if (sscanf(s, "%lu.%lu.%lu.%lu", &a, &b, &c, &d) != 4 || a > 255 || b > 255 || c > 255 || d > 255) return 0;
+	*ip = (a << 24) | (b << 16) | (c << 8) | d;
+	return 1;
+}
+
+/* apply the block once (per id); 1 when something was applied */
+static int apply_setup(void)
+{
+	static char text[SETUP_MAX + 1];
+	char* line;
+	char id[24] = "";
+	int startitem = 0, changed = 0;
+
+	if (read_setup(text, sizeof(text)) <= 0) return 0;
+	/* first pass: the id decides whether this block is new */
+	for (line = strtok(text, "\r\n"); line; line = strtok(NULL, "\r\n"))
+	{
+		if (strcmp(line, "#end") == 0) break;
+		if (strncmp(line, "id ", 3) == 0) { strncpy(id, line + 3, sizeof(id) - 1); break; }
+	}
+	if (!id[0] || strcmp(id, cfg.setupid) == 0) return 0;
+	read_setup(text, sizeof(text));
+	for (line = strtok(text, "\r\n"); line; line = strtok(NULL, "\r\n"))
+	{
+		if (strcmp(line, "#end") == 0) break;
+		if (strncmp(line, "key ", 4) == 0 && cfg.nkeys < MAX_KEYS)
+		{
+			uint8_t k[32]; char comment[48]; int i, have = 0;
+			if (!parse_pubkey(line + 4, k, comment, sizeof(comment))) continue;
+			for (i = 0; i < cfg.nkeys; i++) if (memcmp(cfg.keys[i], k, 32) == 0) have = 1;
+			if (!have)
+			{
+				memcpy(cfg.keys[cfg.nkeys], k, 32);
+				strcpy(cfg.key_comment[cfg.nkeys], comment);
+				cfg.nkeys++;
+			}
+		}
+		else if (strcmp(line, "autostart 1") == 0) cfg.autostart = 1;
+		else if (strcmp(line, "password -") == 0) cfg.password[0] = 0;
+		else if (strcmp(line, "startitem 1") == 0) startitem = 1;
+		else if (strncmp(line, "hello ", 6) == 0)
+		{
+			char ip[32]; unsigned port = 0;
+			if (sscanf(line + 6, "%31s %u", ip, &port) == 2 && port > 0 && port < 65536 &&
+			    parse_ipv4(ip, &hello_ip))
+			{
+				hello_port = (unsigned short)port;
+				hello_pending = 1;
+			}
+		}
+	}
+	strcpy(cfg.setupid, id);
+	save_config();
+	changed = 1;
+	if (startitem)
+	{
+		OSErr e = startitem_create();
+		if (e != noErr) sshd_log("setup: could not create the startup item (%d)", (int)e);
+	}
+	sshd_log("setup %s applied: %d key(s), autostart %s, password %s", id, cfg.nkeys,
+	         cfg.autostart ? "on" : "off", cfg.password[0] ? "set" : "none");
+	return changed;
+}
+
+static void url_encode(const char* in, char* out, size_t max)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	size_t o = 0;
+	for (; *in && o + 4 < max; in++)
+	{
+		unsigned char c = (unsigned char)*in;
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_')
+			out[o++] = (char)c;
+		else { out[o++] = '%'; out[o++] = hex[c >> 4]; out[o++] = hex[c & 15]; }
+	}
+	out[o] = 0;
+}
+
+/* report our address and host key to deploy.sh (server thread, once) */
+static void send_hello(void)
+{
+	InetInterfaceInfo info;
+	EndpointRef ep;
+	OSStatus err;
+	TCall call;
+	InetAddress addr;
+	char ip[24] = "0.0.0.0", pk[128], pk_enc[256], fp[64], app[40], app_enc[100], req[600], msg[300];
+	long t0;
+	int connected = 0, sent = 0;
+
+	if (OTInetGetInterfaceInfo(&info, kDefaultInetInterface) == noErr) OTInetHostToString(info.fAddress, ip);
+	sshd_public_key_line(cfg.hostkey, pk);
+	sshd_fingerprint(cfg.hostkey, fp);
+	{
+		StringPtr p = LMGetCurApName();
+		int k = p[0] < 39 ? p[0] : 39;
+		memcpy(app, p + 1, k); app[k] = 0;
+	}
+	if (hello_sid >= 0)
+	{
+		snprintf(msg, sizeof(msg), "\r\n\033[1;32m*** first install: sshd is running\r\n"
+		         "*** address:  %s\r\n*** host key: %s\033[0m\r\n", ip, fp);
+		shell_write(hello_sid, msg);
+	}
+	url_encode(pk, pk_enc, sizeof(pk_enc));
+	url_encode(app, app_enc, sizeof(app_enc));
+	snprintf(req, sizeof(req), "GET /hello?ip=%s&app=%s&key=%s HTTP/1.0\r\nHost: deploy\r\n\r\n", ip, app_enc, pk_enc);
+
+	ep = OTOpenEndpoint(OTCreateConfiguration(kTCPName), 0, NULL, &err);
+	if (err != noErr) { sshd_log("hello: no endpoint (%ld)", (long)err); return; }
+	if (OTBind(ep, NULL, NULL) != noErr) { OTCloseProvider(ep); sshd_log("hello: bind failed"); return; }
+	OTSetNonBlocking(ep);
+	OTInitInetAddress(&addr, hello_port, hello_ip);
+	memset(&call, 0, sizeof(call));
+	call.addr.buf = (UInt8*)&addr;
+	call.addr.len = sizeof(addr);
+	err = OTConnect(ep, &call, NULL);
+	if (err == noErr) connected = 1;
+	t0 = TickCount();
+	while (!connected && (err == kOTNoDataErr || err == noErr) && TickCount() - t0 < 10 * 60)
+	{
+		OTResult ev = OTLook(ep);
+		if (ev == T_CONNECT) { OTRcvConnect(ep, NULL); connected = 1; }
+		else if (ev == T_DISCONNECT) { OTRcvDisconnect(ep, NULL); break; }
+		else YieldToAnyThread();
+	}
+	if (connected)
+	{
+		size_t off = 0, len = strlen(req);
+		t0 = TickCount();
+		while (off < len && TickCount() - t0 < 5 * 60)
+		{
+			OTResult r = OTSnd(ep, req + off, len - off, 0);
+			if (r > 0) off += (size_t)r; else YieldToAnyThread();
+		}
+		sent = off == len;
+		/* give the answer a moment, then close */
+		t0 = TickCount();
+		while (TickCount() - t0 < 2 * 60)
+		{
+			char b[256]; OTFlags f = 0;
+			OTResult r = OTRcv(ep, b, sizeof(b), &f);
+			if (r == kOTLookErr) { OTResult ev = OTLook(ep); if (ev == T_ORDREL) { OTRcvOrderlyDisconnect(ep); break; }
+			                       if (ev == T_DISCONNECT) { OTRcvDisconnect(ep, NULL); break; } }
+			else if (r <= 0) YieldToAnyThread();
+		}
+		OTSndOrderlyDisconnect(ep);
+	}
+	OTUnbind(ep);
+	OTCloseProvider(ep);
+	sshd_log("hello to %lu.%lu.%lu.%lu:%u: %s", hello_ip >> 24, (hello_ip >> 16) & 255, (hello_ip >> 8) & 255,
+	         hello_ip & 255, (unsigned)hello_port, sent ? "sent" : connected ? "send failed" : "no connection");
+}
+
 void sshd_mac_init(void)
 {
 	long n;
@@ -1263,6 +1490,7 @@ void sshd_mac_init(void)
 
 	load_config();
 	log_trim();
+	if (apply_setup()) hello_sid = active_session_global();
 	/* a new version (SevenTTY-NNN) takes over the startup item */
 	if (startitem_exists())
 	{
