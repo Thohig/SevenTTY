@@ -13,6 +13,7 @@
 #include "sshd_mac.h"
 #include "macbinary.h"
 #include "binhex.h"
+#include "rsrcfork.h"
 #include "console.h"
 #include "debug.h"
 #include "net.h"
@@ -9888,6 +9889,151 @@ static void cmd_gestalt(int idx, int argc, char* argv[])
 }
 
 /* ------------------------------------------------------------------ */
+/* rlist, rget - read a resource fork without the Resource Manager    */
+/* ------------------------------------------------------------------ */
+
+/* opens the fork and reads the header and the map; 0 = ok (error printed) */
+static int rsrc_load(int idx, const char* cmd, const char* path, short* ref, rsrc_header* h, Ptr* map)
+{
+	FSSpec spec;
+	unsigned char hdr[16];
+	long eof = 0, n = 16;
+	const char* err;
+
+	*map = NULL;
+	if (resolve_path_alias(idx, path, &spec) != noErr) { printf_s(idx, "%s: file not found: %s\r\n", cmd, path); return -1; }
+	if (FSpOpenRF(&spec, fsRdPerm, ref) != noErr) { printf_s(idx, "%s: cannot open the resource fork\r\n", cmd); return -1; }
+	GetEOF(*ref, &eof);
+	if (eof >= 16 && FSRead(*ref, &n, hdr) != noErr) eof = 0;
+	err = rsrc_parse_header(hdr, (unsigned long)eof, h);
+	if (err) { FSClose(*ref); printf_s(idx, "%s: %s\r\n", cmd, err); return -1; }
+	*map = NewPtr((Size)h->map_len);
+	if (!*map) { FSClose(*ref); printf_s(idx, "%s: resource map too large for memory\r\n", cmd); return -1; }
+	n = (long)h->map_len;
+	if (SetFPos(*ref, fsFromStart, (long)h->map_off) != noErr || FSRead(*ref, &n, *map) != noErr || n != (long)h->map_len)
+	{
+		DisposePtr(*map); *map = NULL; FSClose(*ref);
+		printf_s(idx, "%s: cannot read the resource map\r\n", cmd);
+		return -1;
+	}
+	return 0;
+}
+
+static unsigned long rsrc_size(short ref, unsigned long off)
+{
+	unsigned char b[4];
+	long n = 4;
+	if (SetFPos(ref, fsFromStart, (long)off) != noErr || FSRead(ref, &n, b) != noErr || n != 4) return 0;
+	return ((unsigned long)b[0] << 24) | ((unsigned long)b[1] << 16) | ((unsigned long)b[2] << 8) | b[3];
+}
+
+/* rlist <file> [TYPE]: type, id, size, attributes, name */
+static void cmd_rlist(int idx, int argc, char* argv[])
+{
+	short ref;
+	rsrc_header h;
+	Ptr map;
+	int t, i, nt;
+	char line[320];
+	if (argc < 2 || argc > 3) { vt_write(idx, "usage: rlist <file> [TYPE]\r\n"); return; }
+	if (rsrc_load(idx, "rlist", argv[1], &ref, &h, &map)) return;
+	nt = rsrc_type_count((unsigned char*)map, h.map_len);
+	if (nt < 0) vt_write(idx, "rlist: broken resource map\r\n");
+	for (t = 0; t < nt; t++)
+	{
+		unsigned long type; int count;
+		if (rsrc_type_at((unsigned char*)map, h.map_len, t, &type, &count)) break;
+		if (argc == 3 && type != parse_ostype(argv[2])) continue;
+		for (i = 0; i < count; i++)
+		{
+			rsrc_entry r;
+			char ty[5];
+			if (rsrc_entry_at((unsigned char*)map, h.map_len, &h, t, i, &r)) { vt_write(idx, "rlist: broken resource entry\r\n"); break; }
+			ty[0] = (char)(type >> 24); ty[1] = (char)(type >> 16); ty[2] = (char)(type >> 8); ty[3] = (char)type; ty[4] = 0;
+			snprintf(line, sizeof(line), "'%s' %6d %8lu  %c%c%c%c  %s\r\n", ty, r.id, rsrc_size(ref, r.data_off),
+			         (r.attrs & 0x40) ? 's' : '-', (r.attrs & 0x20) ? 'u' : '-',   /* sys heap, purgeable */
+			         (r.attrs & 0x10) ? 'l' : '-', (r.attrs & 0x08) ? 'p' : '-',   /* locked, protected */
+			         r.name);
+			vt_write(idx, line);
+		}
+	}
+	DisposePtr(map);
+	FSClose(ref);
+}
+
+/* rget <file> TYPE id [-o out]: one resource's bytes to stdout over ssh, or to a file */
+static void cmd_rget(int idx, int argc, char* argv[])
+{
+	short ref, out = 0;
+	rsrc_header h;
+	Ptr map;
+	int t, i, nt, want_id, found = 0;
+	unsigned long want_type;
+	FSSpec ospec;
+	static unsigned char buf[4096];
+
+	if (!(argc == 4 || (argc == 6 && strcmp(argv[4], "-o") == 0)))
+	{
+		vt_write(idx, "usage: rget <file> TYPE id [-o out]   (without -o: to stdout over ssh)\r\n");
+		return;
+	}
+	if (argc == 4 && sshd_mac_write_raw(idx, buf, 0) == -2) { vt_write(idx, "rget: without -o only over ssh\r\n"); return; }
+	if (argc == 6)
+	{
+		OSErr e = resolve_path(idx, argv[5], &ospec);
+		if (e == noErr) { printf_s(idx, "rget: '%s' already exists\r\n", argv[5]); return; }
+		if (e != fnfErr) { printf_s(idx, "rget: bad path '%s'\r\n", argv[5]); return; }
+	}
+	want_type = parse_ostype(argv[2]);
+	want_id = atoi(argv[3]);
+	if (rsrc_load(idx, "rget", argv[1], &ref, &h, &map)) return;
+
+	nt = rsrc_type_count((unsigned char*)map, h.map_len);
+	for (t = 0; t < nt && !found; t++)
+	{
+		unsigned long type; int count;
+		if (rsrc_type_at((unsigned char*)map, h.map_len, t, &type, &count) || type != want_type) continue;
+		for (i = 0; i < count && !found; i++)
+		{
+			rsrc_entry r;
+			unsigned long len, done = 0;
+			if (rsrc_entry_at((unsigned char*)map, h.map_len, &h, t, i, &r) || r.id != want_id) continue;
+			found = 1;
+			len = rsrc_size(ref, r.data_off);
+			if (r.data_off + 4 + len > h.data_off + h.data_len) { vt_write(idx, "rget: broken resource length\r\n"); break; }
+			if (argc == 6)
+			{
+				if (FSpCreate(&ospec, '????', '????', smSystemScript) != noErr || FSpOpenDF(&ospec, fsWrPerm, &out) != noErr)
+				{
+					printf_s(idx, "rget: cannot create '%s'\r\n", argv[5]);
+					break;
+				}
+			}
+			SetFPos(ref, fsFromStart, (long)(r.data_off + 4));
+			while (done < len)
+			{
+				long n = (len - done) < sizeof(buf) ? (long)(len - done) : (long)sizeof(buf);
+				long want = n;
+				if (FSRead(ref, &n, buf) != noErr || n != want) { found = -1; break; }
+				if (out) { if (FSWrite(out, &n, buf) != noErr) { found = -1; break; } }
+				else if (sshd_mac_write_raw(idx, buf, (size_t)n) != 0) { found = -1; break; }
+				done += (unsigned long)n;
+			}
+			if (out)
+			{
+				FSClose(out);
+				if (found < 0) { FSpDelete(&ospec); vt_write(idx, "rget: write failed\r\n"); }
+				else printf_s(idx, "%s: %lu bytes\r\n", argv[5], len);
+			}
+			else if (found < 0) shell_set_status(idx, 1);
+		}
+	}
+	if (!found) printf_s(idx, "rget: no resource '%.4s' %d\r\n", argv[2], want_id);
+	DisposePtr(map);
+	FSClose(ref);
+}
+
+/* ------------------------------------------------------------------ */
 /* scp - SSH file copy (download and upload)                          */
 /* ------------------------------------------------------------------ */
 
@@ -11260,6 +11406,8 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    osa <script>|-f f|- run AppleScript",
 		"    screenshot <f.bmp>|- main screen as BMP",
 		"    gestalt [SEL ...]  Gestalt values",
+		"    rlist <f> [TYPE]   list resources",
+		"    rget <f> TYPE id   resource bytes (stdout or -o file)",
 		"    tail -f <file>     follow a growing file",
 		"    date -s \"Y-M-D h:m\" set the clock (or @unixtime)",
 		"    unbin|debinhex -   unpack stdin (over ssh)",
@@ -11345,7 +11493,7 @@ static const char* shell_commands[] = {
 	"history", "host", "hostname", "ifconfig", "info", "label", "less",
 	"ln", "ls", "mac2unix", "macbin", "md", "md5sum", "mkdir", "more", "mv", "nc",
 	"nl", "open", "osa", "ping", "ps", "pwd", "quit", "rd", "readlink",
-	"realpath", "reboot", "ren", "rename", "restart", "rev", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
+	"realpath", "reboot", "ren", "rename", "restart", "rev", "rget", "rlist", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
 	"screenshot", "setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
 	"ssh", "sshd", "strings", "tail", "telnet", "touch", "tx", "type", "unbin", "uname",
 	"unix2dos", "unix2mac", "uptime", "wc", "wget", "which", "xxd"
@@ -12125,6 +12273,8 @@ static void shell_execute_one(int idx, char* line)
 	else if (strcmp(cmd, "osa") == 0)      cmd_osa(idx, argc, argv);
 	else if (strcmp(cmd, "screenshot") == 0) cmd_screenshot(idx, argc, argv);
 	else if (strcmp(cmd, "gestalt") == 0)  cmd_gestalt(idx, argc, argv);
+	else if (strcmp(cmd, "rlist") == 0)    cmd_rlist(idx, argc, argv);
+	else if (strcmp(cmd, "rget") == 0)     cmd_rget(idx, argc, argv);
 	else if (strcmp(cmd, "macbin") == 0)   cmd_macbin(idx, argc, argv);
 	else if (strcmp(cmd, "run") == 0)      cmd_run(idx, argc, argv);
 	else if (strcmp(cmd, "quit") == 0 && argc > 1) cmd_quit_app(idx, argc, argv);
