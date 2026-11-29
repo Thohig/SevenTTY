@@ -1,4 +1,4 @@
-#include "Icons.r"
+#include "Types.r"  /* pulls in Apple's Icons.r; a direct "Icons.r" resolves to this file on case-insensitive macOS */
 
 /* use this regex to get rid of data comments: "            \/\*[^\*]*\*\/" */
 

@@ -13,6 +13,7 @@ add_application(SevenTTY CREATOR "SSH7" app.c console.c resources.r symbolfont.r
 set(ENABLE_PROGRAMS OFF CACHE BOOL "disable mbedtls programs" FORCE)
 set(UNSAFE_BUILD ON CACHE BOOL "ignore mac os jank for mbedtls" FORCE)
 set(ENABLE_TESTING OFF CACHE BOOL "disable mbedtls tests" FORCE)
+set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "newer Retro68 gcc warns in mbedtls headers" FORCE)
 add_subdirectory(opentransport-mbedtls)
 
 # set up and build libssh2

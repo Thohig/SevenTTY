@@ -11,6 +11,7 @@
 #include "telnet.h"
 #include "unicode.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include <Sound.h>
