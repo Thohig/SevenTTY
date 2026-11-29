@@ -22,9 +22,11 @@
 #include <Events.h>
 #include <Memory.h>
 #include <Processes.h>
+#include <DateTimeUtils.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 
 #include "app.h"
 #include "shell.h"
@@ -152,6 +154,90 @@ static int write_file(const char* name, const void* buf, long len, OSType type)
 	return err == noErr ? 0 : -1;
 }
 
+/* ------------------------------------------------------------------ */
+/* debug log (System Folder:Preferences:SevenTTY sshd log)             */
+/* ------------------------------------------------------------------ */
+
+/* Each line is appended, the file closed and the volume flushed, so the
+   log survives a crash + forced restart up to the last line written.
+   Only events are logged (never key data, passwords or exec arguments). */
+
+#define LOG_FILE  "SevenTTY sshd log"
+#define LOG_MAX   (64L * 1024)   /* truncated at launch when larger */
+
+static int log_enabled = 1;
+
+static void sshd_log(const char* fmt, ...)
+{
+	char line[256];
+	FSSpec spec; short ref; long n, eof;
+	unsigned long secs; DateTimeRec dt;
+	va_list ap;
+	int len;
+	OSErr err;
+
+	if (!log_enabled) return;
+	GetDateTime(&secs);
+	SecondsToDate(secs, &dt);
+	len = snprintf(line, sizeof(line), "%02d:%02d:%02d ", dt.hour, dt.minute, dt.second);
+	va_start(ap, fmt);
+	vsnprintf(line + len, sizeof(line) - len - 1, fmt, ap);
+	va_end(ap);
+	len = strlen(line);
+	line[len++] = '\r';
+
+	err = pref_spec(LOG_FILE, &spec);
+	if (err != noErr && err != fnfErr) return;
+	if (err == fnfErr) FSpCreate(&spec, 'ttxt', 'TEXT', smSystemScript);
+	if (FSpOpenDF(&spec, fsRdWrPerm, &ref) != noErr) return;
+	if (GetEOF(ref, &eof) == noErr) SetFPos(ref, fsFromStart, eof);
+	n = len;
+	FSWrite(ref, &n, line);
+	FSClose(ref);
+	FlushVol(NULL, spec.vRefNum);
+}
+
+/* at launch: start over when the log has grown too big */
+static void log_trim(void)
+{
+	FSSpec spec; short ref; long eof;
+	if (pref_spec(LOG_FILE, &spec) != noErr) return;
+	if (FSpOpenDF(&spec, fsRdWrPerm, &ref) != noErr) return;
+	if (GetEOF(ref, &eof) == noErr && eof > LOG_MAX) SetEOF(ref, 0);
+	FSClose(ref);
+}
+
+/* "sshd log": print the last part of the log */
+static void log_show(int idx)
+{
+	static char buf[2049];
+	FSSpec spec; short ref; long eof, n = 2048, i;
+	char* p;
+	if (pref_spec(LOG_FILE, &spec) != noErr || FSpOpenDF(&spec, fsRdPerm, &ref) != noErr)
+	{
+		shell_write(idx, "sshd: no log yet\r\n");
+		return;
+	}
+	GetEOF(ref, &eof);
+	if (eof > n) SetFPos(ref, fsFromStart, eof - n);
+	if (FSRead(ref, &n, buf) != noErr && n <= 0) n = 0;
+	FSClose(ref);
+	buf[n] = 0;
+	p = buf;
+	if (eof > 2048) { while (*p && *p != '\r') p++; if (*p) p++; }  /* skip partial line */
+	/* print line by line with CR LF */
+	while (*p)
+	{
+		char* e = p;
+		while (*e && *e != '\r') e++;
+		i = *e; *e = 0;
+		shell_write(idx, p);
+		shell_write(idx, "\r\n");
+		if (!i) break;
+		p = e + 1;
+	}
+}
+
 static int b64val(int c)
 {
 	if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -198,6 +284,7 @@ static void load_config(void)
 
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.port = 22;
+	log_enabled = 1;
 	strcpy(cfg.user, "mac");
 
 	n = read_file(CFG_FILE, text, sizeof(text) - 1);
@@ -215,6 +302,7 @@ static void load_config(void)
 			else if (strncmp(line, "user ", 5) == 0) { strncpy(cfg.user, line + 5, sizeof(cfg.user) - 1); }
 			else if (strncmp(line, "password ", 9) == 0) { strncpy(cfg.password, line + 9, sizeof(cfg.password) - 1); }
 			else if (strncmp(line, "autostart ", 10) == 0) cfg.autostart = atoi(line + 10);
+			else if (strncmp(line, "log ", 4) == 0) log_enabled = atoi(line + 4);
 			else if (strncmp(line, "key ", 4) == 0 && cfg.nkeys < MAX_KEYS)
 			{
 				if (parse_pubkey(line + 4, cfg.keys[cfg.nkeys], cfg.key_comment[cfg.nkeys],
@@ -256,6 +344,7 @@ static int save_config(void)
 	p += sprintf(p, "user %s\r", cfg.user);
 	if (cfg.password[0]) p += sprintf(p, "password %s\r", cfg.password);
 	p += sprintf(p, "autostart %d\r", cfg.autostart);
+	p += sprintf(p, "log %d\r", log_enabled);
 	for (i = 0; i < cfg.nkeys; i++)
 	{
 		uint8_t blob[51]; char b64[80];
@@ -308,7 +397,8 @@ static struct
 static int in_dispatch;
 static void flush_output(void);
 
-static void set_error(const char* msg) { strncpy(S.last_error, msg, sizeof(S.last_error) - 1); }
+static void set_error_quiet(const char* msg) { strncpy(S.last_error, msg, sizeof(S.last_error) - 1); }
+static void set_error(const char* msg) { set_error_quiet(msg); sshd_log("error: %s", msg); }
 
 /* ---- engine callbacks (run in the server thread) ---- */
 
@@ -337,16 +427,20 @@ static int const_eq(const char* a, const char* b)
 
 static int cb_auth_password(void* ctx, const char* user, const char* pass)
 {
-	if (!cfg.password[0]) return 0;
-	return const_eq(user, cfg.user) & const_eq(pass, cfg.password);
+	int ok;
+	if (!cfg.password[0]) { sshd_log("password auth for '%s': disabled", user); return 0; }
+	ok = const_eq(user, cfg.user) & const_eq(pass, cfg.password);
+	sshd_log("password auth for '%s': %s", user, ok ? "ok" : "wrong user or password");
+	return ok;
 }
 
 static int cb_auth_pubkey(void* ctx, const char* user, const uint8_t pk[32])
 {
 	int i;
-	if (!const_eq(user, cfg.user)) return 0;
+	if (!const_eq(user, cfg.user)) { sshd_log("key auth: unknown user '%s'", user); return 0; }
 	for (i = 0; i < cfg.nkeys; i++)
-		if (memcmp(pk, cfg.keys[i], 32) == 0) return 1;
+		if (memcmp(pk, cfg.keys[i], 32) == 0) { sshd_log("key auth for '%s': matches key %d", user, i + 1); return 1; }
+	sshd_log("key auth for '%s': key not in list", user);
 	return 0;
 }
 
@@ -371,7 +465,8 @@ static void cb_on_data(void* ctx, const uint8_t* d, size_t n)
 }
 static void cb_log(void* ctx, const char* msg)
 {
-	if (strncmp(msg, "disconnect: ", 12) == 0) set_error(msg + 12);
+	sshd_log("core: %s", msg);
+	if (strncmp(msg, "disconnect: ", 12) == 0) set_error_quiet(msg + 12);
 }
 
 /* ------------------------------------------------------------------ */
@@ -398,6 +493,8 @@ static void serve_connection(void)
 	uint8_t buf[2048];
 	int done = 0;
 	long closing_since = 0;   /* TickCount when the engine dropped the link */
+	const char* why = "server stopping";
+	long why_code = 0;
 
 	S.tx_head = S.tx_len = S.rx_head = S.rx_len = S.tout_len = 0;
 	S.esc_state = 0; S.utf8_need = 0;
@@ -423,13 +520,14 @@ static void serve_connection(void)
 			if (r > 0) { S.tx_head = (S.tx_head + r) % TX_SIZE; S.tx_len -= r; }
 			else if (r == kOTFlowErr || r == kOTNoDataErr || r == 0) break;
 			else if (r == kOTLookErr) break;
-			else { done = 1; break; }
+			else { why = "OTSnd error"; why_code = r; done = 1; break; }
 		}
 
 		if (sshd_is_closed(S.conn))
 		{
 			/* flush a final DISCONNECT message (max 3 s), then stop */
 			if (closing_since == 0) closing_since = TickCount();
+			why = "closed by ssh engine";
 			if (S.tx_len == 0 || TickCount() - closing_since > 180) break;
 			YieldToAnyThread();
 			continue;
@@ -441,22 +539,28 @@ static void serve_connection(void)
 		{
 			sshd_mac_entropy(&r, sizeof(r));
 			if (sshd_feed(S.conn, buf, (size_t)r) < 0 && !sshd_is_closed(S.conn))
+			{
+				sshd_log("sshd_feed failed (%ld bytes in)", (long)r);
 				sshd_disconnect(S.conn, "internal error");
+			}
 		}
 		else if (r == kOTLookErr)
 		{
 			OTResult ev = OTLook(S.ep);
-			if (ev == T_ORDREL) { OTRcvOrderlyDisconnect(S.ep); done = 1; }
-			else if (ev == T_DISCONNECT) { OTRcvDisconnect(S.ep, NULL); done = 1; }
+			if (ev == T_ORDREL) { OTRcvOrderlyDisconnect(S.ep); why = "client closed TCP"; done = 1; }
+			else if (ev == T_DISCONNECT) { OTRcvDisconnect(S.ep, NULL); why = "TCP reset"; done = 1; }
 		}
 		else if (r != kOTNoDataErr && r != 0)
 		{
+			why = "OTRcv error"; why_code = r;
 			done = 1;
 		}
 
 		YieldToAnyThread();
 	}
 
+	if (why_code) sshd_log("connection closed: %s (%ld)", why, why_code);
+	else sshd_log("connection closed: %s", why);
 	OTSndOrderlyDisconnect(S.ep);
 	sshd_free(S.conn);
 	S.conn = NULL;
@@ -472,7 +576,7 @@ static pascal void* server_thread(void* arg)
 	int tries;
 
 	S.listener = OTOpenEndpoint(OTCreateConfiguration(kTCPName), 0, NULL, &err);
-	if (err != noErr) { set_error("could not open TCP endpoint"); goto out; }
+	if (err != noErr) { sshd_log("OTOpenEndpoint failed (%ld)", (long)err); set_error("could not open TCP endpoint"); goto out; }
 
 	OTSetBlocking(S.listener);
 	OTInitInetAddress(&addr, cfg.port, kOTAnyInetAddress);
@@ -496,7 +600,7 @@ static pascal void* server_thread(void* arg)
 		if (err == noErr && raddr.fPort == cfg.port) break;
 		if (err == noErr) OTUnbind(S.listener);
 		if (S.stop || tries >= 30) { set_error("could not bind port (in use?)"); goto out; }
-		set_error("port busy, retrying");
+		if (tries == 0) { sshd_log("OTBind err %ld, got port %u", (long)err, (unsigned)raddr.fPort); set_error("port busy, retrying"); }
 		{
 			long t0 = TickCount();
 			while (!S.stop && TickCount() - t0 < 60) YieldToAnyThread();
@@ -504,6 +608,7 @@ static pascal void* server_thread(void* arg)
 	}
 	OTSetNonBlocking(S.listener);
 	S.last_error[0] = 0;
+	sshd_log("listening on port %u", (unsigned)cfg.port);
 
 	while (!S.stop)
 	{
@@ -531,18 +636,20 @@ static pascal void* server_thread(void* arg)
 		/* only one login at a time */
 		if (S.session_idx >= 0 || S.closed_pending)
 		{
+			sshd_log("busy: rejected a second connection");
 			OTSndDisconnect(S.listener, &call);
 			continue;
 		}
 
 		S.ep = OTOpenEndpoint(OTCreateConfiguration(kTCPName), 0, NULL, &err);
-		if (err != noErr) { OTSndDisconnect(S.listener, &call); continue; }
+		if (err != noErr) { sshd_log("OTOpenEndpoint (accept) failed (%ld)", (long)err); OTSndDisconnect(S.listener, &call); continue; }
 
 		OTSetBlocking(S.listener);
 		err = OTAccept(S.listener, S.ep, &call);
 		OTSetNonBlocking(S.listener);
 		if (err != noErr)
 		{
+			sshd_log("OTAccept failed (%ld)", (long)err);
 			OTCloseProvider(S.ep);
 			S.ep = kOTInvalidEndpointRef;
 			continue;
@@ -554,6 +661,7 @@ static pascal void* server_thread(void* arg)
 			snprintf(S.peer, sizeof(S.peer), "%lu.%lu.%lu.%lu",
 			         (ip >> 24) & 255, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
 		}
+		sshd_log("connection from %s", S.peer);
 
 		serve_connection();
 
@@ -563,6 +671,7 @@ static pascal void* server_thread(void* arg)
 
 out:
 	close_ep(&S.listener);
+	sshd_log("server thread exits");
 	S.running = 0;
 	return NULL;
 }
@@ -604,7 +713,13 @@ static int server_start(void)
 	   before the thread touches any OT call (also covers autostart) */
 	if (InitOpenTransport() != noErr) { set_error("Open Transport not available"); return 0; }
 	if (!buffers_ok()) { set_error("out of memory"); return 0; }
-	if (!cfg.have_hostkey && !make_hostkey()) { set_error("could not save host key"); return 0; }
+	if (!cfg.have_hostkey)
+	{
+		sshd_log("generating host key");
+		if (!make_hostkey()) { set_error("could not save host key"); return 0; }
+	}
+	sshd_log("starting server (port %u, %d keys, password %s)", (unsigned)cfg.port,
+	         cfg.nkeys, cfg.password[0] ? "set" : "none");
 	S.stop = 0;
 	S.running = 1;
 	err = NewThread(kCooperativeThread, server_thread, NULL, THREAD_STACK,
@@ -618,9 +733,11 @@ static void server_stop(void)
 {
 	long t0 = TickCount();
 	if (!S.running) return;
+	sshd_log("stopping server");
 	S.stop = 1;
 	if (S.conn) sshd_disconnect(S.conn, "server shutting down");
 	while (S.running && TickCount() - t0 < 300) YieldToAnyThread();
+	if (S.running) sshd_log("server thread did not stop within 5 s");
 	S.tid = kNoThreadID;
 }
 
@@ -782,14 +899,15 @@ static void open_remote_session(int exec_mode)
 {
 	int wid = pick_window();
 	int idx;
-	if (wid < 0) { sshd_disconnect(S.conn, "could not open a window"); return; }
+	if (wid < 0) { sshd_log("could not open a window"); sshd_disconnect(S.conn, "could not open a window"); return; }
+	sshd_log("opening %s tab", exec_mode ? "exec" : "shell");
 
 	shell_next_session_remote(exec_mode ? 2 : 1);
 	S.opening = 1;
 	idx = new_session(&windows[wid], SESSION_LOCAL);
 	S.opening = 0;
 	shell_next_session_remote(0);
-	if (idx < 0) { S.session_idx = -1; sshd_disconnect(S.conn, "no free session"); return; }
+	if (idx < 0) { sshd_log("no free session"); S.session_idx = -1; sshd_disconnect(S.conn, "no free session"); return; }
 	S.session_idx = idx;
 	snprintf(sessions[idx].tab_label, sizeof(sessions[idx].tab_label),
 	         "ssh %s", S.peer);
@@ -817,6 +935,11 @@ void sshd_mac_idle(void)
 			open_remote_session(1);
 			if (S.session_idx >= 0)
 			{
+				/* only the command name: arguments may hold a password */
+				char name[32]; int i;
+				for (i = 0; i < 31 && S.exec_cmd[i] && S.exec_cmd[i] != ' '; i++) name[i] = S.exec_cmd[i];
+				name[i] = 0;
+				sshd_log("exec: %s", name);
 				S.exec_running = 1;
 				in_dispatch = 1;
 				shell_run_command(S.session_idx, S.exec_cmd);
@@ -830,6 +953,7 @@ void sshd_mac_idle(void)
 	if (idx >= 0 && !sessions[idx].in_use)
 	{
 		S.session_idx = -1;
+		sshd_log("shell tab closed");
 		if (S.conn) { flush_output(); sshd_exit(S.conn, 0); }
 		idx = -1;
 	}
@@ -856,6 +980,7 @@ void sshd_mac_idle(void)
 		flush_output();
 		if (S.tout_len == 0 && S.conn)
 		{
+			sshd_log("exec finished");
 			sshd_exit(S.conn, 0);
 			S.session_idx = -1;
 			close_session(sid);
@@ -903,11 +1028,15 @@ void sshd_mac_init(void)
 	}
 
 	load_config();
+	log_trim();
+	sshd_log("--- SevenTTY launched (sshd built %s %s), autostart %s",
+	         __DATE__, __TIME__, cfg.autostart ? "on" : "off");
 	if (cfg.autostart && (cfg.password[0] || cfg.nkeys > 0)) server_start();
 }
 
 void sshd_mac_shutdown(void)
 {
+	sshd_log("SevenTTY quitting");
 	server_stop();
 	if (pool_samples > 0) save_seed();
 }
@@ -977,7 +1106,8 @@ static void usage(int idx)
 	         "       sshd keys | delkey <n>  list / remove authorized keys\r\n"
 	         "       sshd autostart on|off   start the server when SevenTTY launches\r\n"
 	         "       sshd seed <text>        mix extra randomness into the pool\r\n"
-	         "       sshd hostkey            show the public host key\r\n");
+	         "       sshd hostkey            show the public host key\r\n"
+	         "       sshd log [on|off]       show the end of the debug log / turn it on or off\r\n");
 }
 
 void sshd_mac_command(int idx, int argc, char* argv[])
@@ -1084,6 +1214,18 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		for (i = 2; i < argc; i++) sshd_mac_entropy(argv[i], strlen(argv[i]));
 		save_seed();
 		out(idx, "sshd: entropy added\r\n");
+	}
+	else if (strcmp(sub, "log") == 0)
+	{
+		if (argc > 2 && (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "off") == 0))
+		{
+			if (strcmp(argv[2], "off") == 0) sshd_log("log turned off");
+			log_enabled = strcmp(argv[2], "on") == 0;
+			save_config();
+			sshd_log("log turned on");
+			out(idx, log_enabled ? "sshd: log on\r\n" : "sshd: log off\r\n");
+		}
+		else log_show(idx);
 	}
 	else if (strcmp(sub, "hostkey") == 0)
 	{
