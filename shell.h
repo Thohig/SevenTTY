@@ -18,5 +18,10 @@ void shell_next_session_remote(int mode);
 unsigned char shell_unicode_to_macroman(unsigned long cp);
 
 /* restart/shutdown: called from the main loop and at the end of main() */
-void shell_power_idle(void);
+void shell_idle(void);              /* lists waiting for a worker, restart */
 void shell_power_finish(void);
+
+/* exit status of the last command; lists ("a && b") in progress */
+void shell_set_status(int session_idx, int status);
+int  shell_get_status(int session_idx);
+int  shell_chain_pending(int session_idx);

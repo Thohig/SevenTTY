@@ -72,6 +72,8 @@ pascal void shell_ot_timeout_notifier(void* context, OTEventCode event,
 /* forward declarations */
 void shell_prompt(int idx);
 static void shell_execute(int idx, char* line);
+static void shell_execute_one(int idx, char* line);
+static void copy_cstr_trunc(char* dst, size_t dst_size, const char* src);
 static void shell_complete(int idx);
 static void ls_show_file(int idx, FSSpec* tspec, int long_fmt);
 static void ls_show_dir(int idx, short vRef, long dID, int long_fmt, int show_all);
@@ -104,10 +106,83 @@ static const unsigned short mac_roman_to_unicode[128] = {
 	0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7
 };
 
+/* ------------------------------------------------------------------ */
+/* exit status of the last command (for "&&", "||" and ssh exec)      */
+/* ------------------------------------------------------------------ */
+
+/* Without touching every command: a command that prints a line starting
+   with its own name and a colon ("cat: file not found") has failed (1);
+   one that prints "usage: ..." got wrong arguments (2). Commands whose
+   normal output looks like that, or that know better (run, grep, cmp,
+   sshd), call shell_set_status() after printing; the last one wins. */
+static struct
+{
+	int status;
+	char cmd[32];
+	char line[48];
+	int line_len, line_done;
+} st[MAX_SESSIONS];
+
+static void st_judge(int idx)
+{
+	size_t n = strlen(st[idx].cmd);
+	char* l = st[idx].line;
+	l[st[idx].line_len] = 0;
+	st[idx].line_done = 1;
+	if (n == 0 || strcmp(st[idx].cmd, "sshd") == 0) return;   /* sshd sets its own */
+	if (strncmp(l, "usage: ", 7) == 0) { st[idx].status = 2; return; }
+	if (strncmp(l, st[idx].cmd, n) != 0 || l[n] != ':' || l[n + 1] != ' ') return;
+	if (strncmp(l + n + 2, "note:", 5) == 0 || strncmp(l + n + 2, "warning:", 8) == 0) return;
+	st[idx].status = 1;
+}
+
+static void st_watch(int idx, const char* p, size_t len)
+{
+	size_t i;
+	if (idx < 0 || idx >= MAX_SESSIONS || !st[idx].cmd[0]) return;
+	for (i = 0; i < len; i++)
+	{
+		char c = p[i];
+		if (c == '\r' || c == '\n')
+		{
+			if (!st[idx].line_done && st[idx].line_len > 0) st_judge(idx);
+			st[idx].line_len = 0; st[idx].line_done = 0;
+			continue;
+		}
+		if (st[idx].line_done) continue;
+		st[idx].line[st[idx].line_len++] = c;
+		if (st[idx].line_len == (int)sizeof(st[idx].line) - 1) st_judge(idx);
+	}
+}
+
+static void st_begin(int idx, const char* cmd)
+{
+	st[idx].status = 0;
+	st[idx].line_len = 0;
+	st[idx].line_done = 0;
+	copy_cstr_trunc(st[idx].cmd, sizeof(st[idx].cmd), cmd);
+}
+
+void shell_set_status(int idx, int status)
+{
+	if (idx < 0 || idx >= MAX_SESSIONS) return;
+	/* a line still being collected was printed before this call */
+	if (!st[idx].line_done && st[idx].line_len > 0) st_judge(idx);
+	st[idx].status = status;
+}
+
+int shell_get_status(int idx)
+{
+	if (idx < 0 || idx >= MAX_SESSIONS) return 0;
+	if (!st[idx].line_done && st[idx].line_len > 0) st_judge(idx);   /* last line without newline */
+	return st[idx].status;
+}
+
 /* terminal output goes to the local vterm and, for ssh-server sessions,
    to the remote client as well */
 static void term_write(int idx, VTerm* vt, const char* buf, size_t len)
 {
+	st_watch(idx, buf, len);
 	if (vt) vterm_input_write(vt, buf, len);
 	if (sessions[idx].remote) sshd_mac_output(idx, buf, len);
 }
@@ -3680,7 +3755,7 @@ static void cmd_grep(int idx, int argc, char** argv)
 	}
 
 	FSClose(refNum);
-	if (match_count == 0) sshd_mac_set_status(idx, 1);   /* as grep: 1 = no match */
+	if (match_count == 0) shell_set_status(idx, 1);   /* as grep: 1 = no match */
 }
 
 /* ------------------------------------------------------------------ */
@@ -4651,7 +4726,7 @@ static void cmd_cmp(int idx, int argc, char** argv)
 				         "%s %s differ: byte %ld, line %ld\r\n",
 				         argv[1], argv[2], offset + i + 1, line);
 				vt_write(idx, msg);
-				sshd_mac_set_status(idx, 1);
+				shell_set_status(idx, 1);
 				FSClose(ref1);
 				FSClose(ref2);
 				return;
@@ -8261,7 +8336,7 @@ static void* run_worker_thread(void* arg)
 			snprintf(buf, sizeof(buf), "run: %s quit after %lu s\r\n", run_name[idx], secs);
 		vt_write(idx, buf);
 		/* 0 = it quit, 124 = timeout (as GNU timeout), 130 = stopped waiting */
-		sshd_mac_set_status(idx, !result ? 0 : (s->thread_command == EXIT || !s->in_use) ? 130 : 124);
+		shell_set_status(idx, !result ? 0 : (s->thread_command == EXIT || !s->in_use) ? 130 : 124);
 	}
 
 	s->worker_mode = WORKER_NONE;
@@ -8406,8 +8481,10 @@ static void cmd_power(int idx, int argc, char* argv[], OSType what)
 	         : "shutting down in 2 seconds (SevenTTY quits first; 'shutdown -c' cancels)\r\n");
 }
 
-void shell_power_idle(void)
+static void shell_chain_idle(void);
+void shell_idle(void)
 {
+	shell_chain_idle();
 	if (power_request && !exit_requested && (long)(TickCount() - power_at) >= 0)
 		exit_requested = 1;
 }
@@ -8580,7 +8657,7 @@ static void cmd_ext(int idx, int argc, char* argv[])
 			found[found[0] + 1] = 0;
 			snprintf(buf, sizeof(buf), "ext: '%s' is already %s\r\n", (char*)found + 1, want_on ? "on" : "off");
 			vt_write(idx, buf);
-			sshd_mac_set_status(idx, 0);   /* already as asked: not an error */
+			shell_set_status(idx, 0);   /* already as asked: not an error */
 			return;
 		}
 	}
@@ -9303,7 +9380,7 @@ static void scp_download(int idx)
 		printf_s(idx, "scp: cancelled\r\n");
 	else
 		printf_s(idx, "scp: downloaded %ld bytes -> %s\r\n", total_read, s->scp_local_path);
-		sshd_mac_set_status(idx, 0);
+		shell_set_status(idx, 0);
 
 	/* cleanup: caller owns connection after successful auth */
 	end_connection(idx);
@@ -9491,7 +9568,7 @@ upload_done:
 		printf_s(idx, "scp: upload incomplete (%ld bytes sent)\r\n", total_written);
 	else
 		printf_s(idx, "scp: uploaded %ld bytes -> %s\r\n", total_written, s->scp_remote_path);
-		sshd_mac_set_status(idx, 0);
+		shell_set_status(idx, 0);
 
 	end_connection(idx);
 	OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
@@ -10964,7 +11041,108 @@ static void redir_close(int idx)
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* command lists: a ; b, a && b, a || b                               */
+/* ------------------------------------------------------------------ */
+
+/* A list runs one command at a time. A command that starts a worker
+   (wget, run, rx ...) returns at once; the list then waits, and
+   shell_idle() continues it when the worker is done. */
+static struct
+{
+	int active;
+	char buf[512];
+	int pos;
+	char op;            /* operator before the next command: ';', '&', '|' */
+} chain[MAX_SESSIONS];
+
+int shell_chain_pending(int idx)
+{
+	return idx >= 0 && idx < MAX_SESSIONS && chain[idx].active;
+}
+
+/* next command of the list into out; returns the operator after it
+   (';', '&', '|') or 0 at the end. Quotes and \x are kept as they are. */
+static char chain_next(int idx, char* out, int max)
+{
+	char* b = chain[idx].buf;
+	int i = chain[idx].pos, o = 0;
+	char q = 0, op = 0;
+	while (b[i])
+	{
+		char c = b[i];
+		if (q) { if (c == q) q = 0; }
+		else if (c == '"' || c == '\'') q = c;
+		else if (c == '\\' && b[i + 1]) { if (o < max - 2) { out[o++] = c; out[o++] = b[i + 1]; } i += 2; continue; }
+		else if (c == ';') { op = ';'; i++; break; }
+		else if ((c == '&' || c == '|') && b[i + 1] == c) { op = c; i += 2; break; }
+		if (o < max - 1) out[o++] = c;
+		i++;
+	}
+	out[o] = 0;
+	chain[idx].pos = i;
+	return op;
+}
+
+static void shell_chain_step(int idx)
+{
+	struct session* s = &sessions[idx];
+	char seg[256];
+	while (chain[idx].active && s->in_use)
+	{
+		char before, after;
+		int run;
+		char* p;
+
+		if (s->worker_mode == WORKER_NC || local_shell_worker_active(s)) return;   /* wait */
+		if (s->thread_state == DONE && s->thread_id != kNoThreadID)
+		{
+			session_reap_thread(idx, 0);
+			if (s->thread_id != kNoThreadID) return;
+		}
+
+		before = chain[idx].op;
+		if (!chain[idx].buf[chain[idx].pos]) { chain[idx].active = 0; break; }
+		after = chain_next(idx, seg, sizeof(seg));
+		chain[idx].op = after ? after : ';';
+
+		run = before == ';' || (before == '&' && shell_get_status(idx) == 0) ||
+		      (before == '|' && shell_get_status(idx) != 0);
+		for (p = seg; *p == ' ' || *p == '\t'; p++) ;
+		if (run && *p) shell_execute_one(idx, p);
+		/* a skipped command leaves the status as it was */
+	}
+}
+
+/* a whole input line: a single command or a list */
 static void shell_execute(int idx, char* line)
+{
+	if (idx < 0 || idx >= MAX_SESSIONS) return;
+	copy_cstr_trunc(chain[idx].buf, sizeof(chain[idx].buf), line);
+	chain[idx].pos = 0;
+	chain[idx].op = ';';
+	chain[idx].active = 1;
+	shell_chain_step(idx);
+}
+
+/* from the main loop: continue lists whose worker has finished */
+static void shell_chain_idle(void)
+{
+	int i;
+	for (i = 0; i < MAX_SESSIONS; i++)
+	{
+		struct session* s = &sessions[i];
+		if (!chain[i].active) continue;
+		if (!s->in_use) { chain[i].active = 0; continue; }
+		shell_chain_step(i);
+		/* the list is done: the prompt the worker skipped (local tabs only;
+		   an ssh exec tab has no prompt) */
+		if (!chain[i].active && s->in_use && s->remote != 2 && s->worker_mode != WORKER_NC)
+			shell_prompt(i);
+	}
+}
+
+static void shell_execute_one(int idx, char* line)
 {
 	char line_copy[256];
 	char* redir_file = NULL;
@@ -10978,6 +11156,7 @@ static void shell_execute(int idx, char* line)
 	int argc = parse_args(line_copy, argv, MAX_ARGS);
 
 	if (argc == 0) return;
+	st_begin(idx, argv[0]);
 
 	/* scan for > or >> redirection */
 	for (i = 1; i < argc; i++)
@@ -11135,7 +11314,7 @@ static void shell_execute(int idx, char* line)
 		{
 			vt_write(idx, cmd);
 			vt_write(idx, ": command not found (type 'help')\r\n");
-			sshd_mac_set_status(idx, 127);
+			shell_set_status(idx, 127);
 		}
 	}
 
@@ -11151,6 +11330,7 @@ static void shell_execute(int idx, char* line)
 void shell_prompt(int idx)
 {
 	struct session* s = &sessions[idx];
+	if (idx >= 0 && idx < MAX_SESSIONS && chain[idx].active) return;   /* list still running */
 	char dirname[64];
 	char esc[20];
 	int c = prefs.prompt_color;
@@ -11245,6 +11425,9 @@ void shell_init(int session_idx)
 	s->shell_saved_len = 0;
 
 	s->remote = g_next_remote;
+	chain[session_idx].active = 0;
+	st[session_idx].cmd[0] = 0;
+	st[session_idx].status = 0;
 	if (s->remote == 2) return;  /* ssh exec: no banner, no prompt */
 
 	vt_write(session_idx, "\033[32mS\033[33me\033[31mv\033[35me\033[34mn\033[36mT\033[32mT\033[33mY\033[0m local shell\r\n");
@@ -11356,6 +11539,8 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 			if (s->endpoint != kOTInvalidEndpointRef)
 				OTCancelSynchronousCalls(s->endpoint, kOTCanceledErr);
 			vt_write(session_idx, "^C\r\n");
+			chain[session_idx].active = 0;   /* Ctrl-C stops the whole list */
+			shell_set_status(session_idx, 130);
 		}
 		return;
 	}

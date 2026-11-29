@@ -383,8 +383,6 @@ static struct
 	int closed_pending;     /* connection ended, main thread must clean up */
 	int stdin_eof;          /* client sent EOF on the channel (end of stdin) */
 	int exec_status;        /* exit status sent when the exec command ends */
-	char exec_name[32];     /* first word of the exec command */
-	char line[48]; int line_len, line_done;  /* start of the current output line */
 
 	uint8_t* tx; size_t tx_head, tx_len;    /* ring buffer */
 	uint8_t* rx; size_t rx_head, rx_len;    /* ring buffer */
@@ -896,53 +894,6 @@ static void flush_output(void)
 	}
 }
 
-/* Exit status without touching every shell command: an exec command
-   that prints a line starting with its own name and a colon
-   ("cat: file not found") has failed (1); one that prints "usage: ..."
-   was given wrong arguments (2). Commands whose normal output looks
-   like that, or that know better (run, grep, cmp, sshd), call
-   sshd_mac_set_status() after printing; the last one wins. */
-static void judge_line(void)
-{
-	size_t n = strlen(S.exec_name);
-	S.line[S.line_len] = 0;
-	S.line_done = 1;
-	if (n == 0 || strcmp(S.exec_name, "sshd") == 0) return;   /* sshd sets its own */
-	if (strncmp(S.line, "usage: ", 7) == 0) { S.exec_status = 2; return; }   /* wrong arguments */
-	if (strncmp(S.line, S.exec_name, n) != 0 || S.line[n] != ':' || S.line[n + 1] != ' ') return;
-	if (strncmp(S.line + n + 2, "note:", 5) == 0 || strncmp(S.line + n + 2, "warning:", 8) == 0) return;
-	S.exec_status = 1;
-}
-
-static void watch_errors(const char* p, size_t len)
-{
-	size_t i;
-	for (i = 0; i < len; i++)
-	{
-		char c = p[i];
-		if (c == '\r' || c == '\n')
-		{
-			if (!S.line_done && S.line_len > 0) judge_line();
-			S.line_len = 0; S.line_done = 0;
-			continue;
-		}
-		if (S.line_done) continue;
-		S.line[S.line_len++] = c;
-		if (S.line_len == (int)sizeof(S.line) - 1) judge_line();
-	}
-}
-
-void sshd_mac_set_status(int session_idx, int status)
-{
-	/* only the exec session's status reaches the client */
-	if (session_idx >= 0 && session_idx == S.session_idx && S.exec_mode)
-	{
-		/* a line still being collected belongs before this call */
-		if (!S.line_done && S.line_len > 0) judge_line();
-		S.exec_status = status;
-	}
-}
-
 void sshd_mac_output(int session_idx, const char* utf8, size_t len)
 {
 	long t0;
@@ -950,7 +901,6 @@ void sshd_mac_output(int session_idx, const char* utf8, size_t len)
 	if (S.opening && S.session_idx < 0 && session_idx >= 0 && sessions[session_idx].remote)
 		S.session_idx = session_idx;
 	if (session_idx != S.session_idx || session_idx < 0) return;
-	if (S.exec_mode && S.exec_running) watch_errors(utf8, len);
 	t0 = TickCount();
 	while (len > 0)
 	{
@@ -1027,9 +977,7 @@ void sshd_mac_idle(void)
 				for (i = 0; i < 31 && S.exec_cmd[i] && S.exec_cmd[i] != ' '; i++) name[i] = S.exec_cmd[i];
 				name[i] = 0;
 				sshd_log("exec: %s", name);
-				strcpy(S.exec_name, name);
 				S.exec_status = 0;
-				S.line_len = 0; S.line_done = 0;
 				S.exec_running = 1;
 				in_dispatch = 1;
 				shell_run_command(S.session_idx, S.exec_cmd);
@@ -1063,14 +1011,15 @@ void sshd_mac_idle(void)
 
 	/* exec finished (including background workers like wget) */
 	if (S.exec_mode && S.exec_running && S.session_idx >= 0 &&
-	    sessions[S.session_idx].worker_mode == WORKER_NONE && !in_dispatch)
+	    sessions[S.session_idx].worker_mode == WORKER_NONE &&
+	    !shell_chain_pending(S.session_idx) && !in_dispatch)
 	{
 		int sid = S.session_idx;
 		S.exec_running = 0;
 		flush_output();
 		if (S.tout_len == 0 && S.conn)
 		{
-			if (!S.line_done && S.line_len > 0) judge_line();   /* last line without newline */
+			S.exec_status = shell_get_status(sid);
 			sshd_log("exec finished, status %d", S.exec_status);
 			sshd_exit(S.conn, (uint32_t)S.exec_status);
 			S.session_idx = -1;
@@ -1137,7 +1086,7 @@ void sshd_mac_shutdown(void)
 /* ------------------------------------------------------------------ */
 
 static void out(int idx, const char* s) { shell_write(idx, s); }
-static void fail(int idx, const char* s) { shell_write(idx, s); sshd_mac_set_status(idx, 1); }
+static void fail(int idx, const char* s) { shell_write(idx, s); shell_set_status(idx, 1); }
 
 static void print_status(int idx)
 {
@@ -1327,5 +1276,5 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		out(idx, line);
 		out(idx, "\r\n");
 	}
-	else { usage(idx); sshd_mac_set_status(idx, 2); }
+	else { usage(idx); shell_set_status(idx, 2); }
 }

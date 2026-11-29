@@ -2085,7 +2085,7 @@ void event_loop(void)
 			YieldToAnyThread();
 			reap_detached_sessions();
 			sshd_mac_idle();
-			shell_power_idle();
+			shell_idle();
 
 			// iterate all windows for idle tasks
 			int i;
@@ -2309,7 +2309,7 @@ void event_loop(void)
 		reap_detached_sessions();
 		sshd_mac_entropy(&event, sizeof(event));
 		sshd_mac_idle();
-		shell_power_idle();
+		shell_idle();
 	} while (!exit_event_loop && !exit_requested);
 }
 
