@@ -23,6 +23,9 @@ int  sshd_mac_is_remote(int session_idx);
    bytes, returns the count, 0 = nothing yet, -1 = end of input,
    -2 = this session has no stdin (not an ssh exec), -3 = connection lost */
 int  sshd_mac_stdin(int session_idx, unsigned char* buf, size_t max);
+/* binary stdout of an exec command, byte for byte (no text conversion):
+   0 = sent, -1 = connection gone or stuck, -2 = not an ssh exec */
+int  sshd_mac_write_raw(int session_idx, const void* data, size_t len);
 
 /* the "sshd" shell command */
 void sshd_mac_command(int session_idx, int argc, char* argv[]);

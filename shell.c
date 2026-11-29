@@ -9052,6 +9052,104 @@ static void cmd_debinhex(int idx, int argc, char* argv[])
 }
 
 /* ------------------------------------------------------------------ */
+/* tx, macbin: a file to stdout over ssh, byte for byte               */
+/* ------------------------------------------------------------------ */
+
+/* send one fork (len bytes) and pad it to a multiple of `pad` (0 = none).
+   Once bytes have gone out, errors only set the status: printing text
+   would corrupt the binary stream. */
+static int raw_send_fork(int idx, FSSpec* spec, int rsrc, unsigned long len, int pad)
+{
+	static unsigned char buf[4096];
+	short ref = 0;
+	unsigned long sent = 0;
+	if (len > 0)
+	{
+		OSErr e = rsrc ? FSpOpenRF(spec, fsRdPerm, &ref) : FSpOpenDF(spec, fsRdPerm, &ref);
+		if (e != noErr) return -1;
+		while (sent < len)
+		{
+			long n = (len - sent) < sizeof(buf) ? (long)(len - sent) : (long)sizeof(buf);
+			long want = n;
+			if (FSRead(ref, &n, buf) != noErr || n != want) { FSClose(ref); return -1; }
+			if (sshd_mac_write_raw(idx, buf, (size_t)n) != 0) { FSClose(ref); return -1; }
+			sent += (unsigned long)n;
+		}
+		FSClose(ref);
+	}
+	if (pad && (len % pad))
+	{
+		memset(buf, 0, sizeof(buf));
+		if (sshd_mac_write_raw(idx, buf, pad - (len % pad)) != 0) return -1;
+	}
+	return 0;
+}
+
+/* file info for tx/macbin; 0 = ok (error printed otherwise) */
+static int raw_file_info(int idx, const char* cmd, const char* path, FSSpec* spec, CInfoPBRec* pb)
+{
+	unsigned char probe = 0;
+	if (sshd_mac_write_raw(idx, &probe, 0) == -2)
+	{
+		printf_s(idx, "%s: only over ssh, e.g.  ssh mac '%s file' > file\r\n", cmd, cmd);
+		return -1;
+	}
+	if (resolve_path_alias(idx, path, spec) != noErr) { printf_s(idx, "%s: file not found: %s\r\n", cmd, path); return -1; }
+	memset(pb, 0, sizeof(*pb));
+	pb->hFileInfo.ioNamePtr = spec->name;
+	pb->hFileInfo.ioVRefNum = spec->vRefNum;
+	pb->hFileInfo.ioDirID = spec->parID;
+	if (PBGetCatInfoSync(pb) != noErr) { printf_s(idx, "%s: cannot read file info\r\n", cmd); return -1; }
+	if (pb->hFileInfo.ioFlAttrib & ioDirMask) { printf_s(idx, "%s: %s is a folder\r\n", cmd, path); return -1; }
+	return 0;
+}
+
+/* tx [-r] <file>: the data fork (or with -r the resource fork) to stdout */
+static void cmd_tx(int idx, int argc, char* argv[])
+{
+	FSSpec spec;
+	CInfoPBRec pb;
+	int rsrc = argc == 3 && strcmp(argv[1], "-r") == 0;
+	if (argc != 2 + rsrc) { vt_write(idx, "usage: tx [-r] <file>   (ssh mac 'tx file' > file)\r\n"); return; }
+	if (raw_file_info(idx, "tx", argv[1 + rsrc], &spec, &pb)) return;
+	if (raw_send_fork(idx, &spec, rsrc, rsrc ? pb.hFileInfo.ioFlRLgLen : pb.hFileInfo.ioFlLgLen, 0))
+		shell_set_status(idx, 1);
+}
+
+/* macbin <file>: MacBinary II to stdout, with type, creator, dates and
+   resource fork (unpack on macOS with: macbinary decode file.bin) */
+static void cmd_macbin(int idx, int argc, char* argv[])
+{
+	FSSpec spec;
+	CInfoPBRec pb;
+	macbin_info mi;
+	unsigned char hdr[128];
+	int n;
+	if (argc != 2) { vt_write(idx, "usage: macbin <file>   (ssh mac 'macbin file' > file.bin)\r\n"); return; }
+	if (raw_file_info(idx, "macbin", argv[1], &spec, &pb)) return;
+
+	memset(&mi, 0, sizeof(mi));
+	n = spec.name[0];
+	if (n > 63) n = 63;
+	memcpy(mi.name, spec.name + 1, n);
+	mi.name[n] = 0;
+	mi.type = pb.hFileInfo.ioFlFndrInfo.fdType;
+	mi.creator = pb.hFileInfo.ioFlFndrInfo.fdCreator;
+	/* not "on desk", not "inited": the receiver's Finder places it anew */
+	mi.finder_flags = pb.hFileInfo.ioFlFndrInfo.fdFlags & ~(0x0001 | 0x0100);
+	mi.data_len = (unsigned long)pb.hFileInfo.ioFlLgLen;
+	mi.rsrc_len = (unsigned long)pb.hFileInfo.ioFlRLgLen;
+	mi.created = pb.hFileInfo.ioFlCrDat;
+	mi.modified = pb.hFileInfo.ioFlMdDat;
+	macbin_make_header(&mi, hdr);
+
+	if (sshd_mac_write_raw(idx, hdr, 128) != 0 ||
+	    raw_send_fork(idx, &spec, 0, mi.data_len, 128) ||
+	    raw_send_fork(idx, &spec, 1, mi.rsrc_len, 128))
+		shell_set_status(idx, 1);
+}
+
+/* ------------------------------------------------------------------ */
 /* scp - SSH file copy (download and upload)                          */
 /* ------------------------------------------------------------------ */
 
@@ -10417,6 +10515,8 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    unbin <f.bin> [n]  extract MacBinary file",
 		"    debinhex <f.hqx> [n] extract BinHex 4.0 file",
 		"    rx <file>          save stdin (over ssh) as a file",
+		"    tx [-r] <file>     a fork to stdout (over ssh)",
+		"    macbin <file>      MacBinary to stdout (over ssh)",
 		"    unbin|debinhex -   unpack stdin (over ssh)",
 		"    telnet <h> [port]  open telnet tab",
 		"    wget [-n] <url>    HTTP/FTP download",
@@ -10498,11 +10598,11 @@ static const char* shell_commands[] = {
 	"delete", "df", "dir", "dirname", "dos2unix", "echo", "exit", "ext", "file",
 	"fixtype", "fold", "free", "ftp", "getinfo", "grep", "head", "help", "hexdump",
 	"history", "host", "hostname", "ifconfig", "info", "label", "less",
-	"ln", "ls", "mac2unix", "md", "md5sum", "mkdir", "more", "mv", "nc",
+	"ln", "ls", "mac2unix", "macbin", "md", "md5sum", "mkdir", "more", "mv", "nc",
 	"nl", "open", "ping", "ps", "pwd", "quit", "rd", "readlink",
 	"realpath", "reboot", "ren", "rename", "restart", "rev", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
 	"setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
-	"ssh", "sshd", "strings", "tail", "telnet", "touch", "type", "unbin", "uname",
+	"ssh", "sshd", "strings", "tail", "telnet", "touch", "tx", "type", "unbin", "uname",
 	"unix2dos", "unix2mac", "uptime", "wc", "wget", "which", "xxd"
 };
 #define NUM_SHELL_COMMANDS (sizeof(shell_commands) / sizeof(shell_commands[0]))
@@ -11276,6 +11376,8 @@ static void shell_execute_one(int idx, char* line)
 	else if (strcmp(cmd, "unbin") == 0)    cmd_unbin(idx, argc, argv);
 	else if (strcmp(cmd, "debinhex") == 0) cmd_debinhex(idx, argc, argv);
 	else if (strcmp(cmd, "rx") == 0)       cmd_rx(idx, argc, argv);
+	else if (strcmp(cmd, "tx") == 0)       cmd_tx(idx, argc, argv);
+	else if (strcmp(cmd, "macbin") == 0)   cmd_macbin(idx, argc, argv);
 	else if (strcmp(cmd, "run") == 0)      cmd_run(idx, argc, argv);
 	else if (strcmp(cmd, "restart") == 0)  cmd_power(idx, argc, argv, kAERestart);
 	else if (strcmp(cmd, "reboot") == 0)   cmd_power(idx, argc, argv, kAERestart);

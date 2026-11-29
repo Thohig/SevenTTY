@@ -60,6 +60,8 @@ const char* macbin_parse(const unsigned char* hdr, unsigned long file_size, macb
 	out->type = be32(hdr + 65);
 	out->creator = be32(hdr + 69);
 	out->finder_flags = ((unsigned int)hdr[73] << 8) | (out->version >= 2 ? hdr[101] : 0);
+	out->created = be32(hdr + 91);
+	out->modified = be32(hdr + 95);
 	out->data_len = be32(hdr + 83);
 	out->rsrc_len = be32(hdr + 87);
 	if (out->data_len > MB_MAX_FORK || out->rsrc_len > MB_MAX_FORK) return "fork too large";
@@ -73,4 +75,33 @@ const char* macbin_parse(const unsigned char* hdr, unsigned long file_size, macb
 	if (out->rsrc_len > 0 && out->rsrc_off + out->rsrc_len > file_size)
 		return "file truncated (resource fork)";
 	return 0;
+}
+
+static void put32(unsigned char* p, unsigned long v)
+{
+	p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16);
+	p[2] = (unsigned char)(v >> 8);  p[3] = (unsigned char)v;
+}
+
+void macbin_make_header(const macbin_info* in, unsigned char hdr[128])
+{
+	int n = (int)strlen(in->name);
+	unsigned int crc;
+	if (n > 63) n = 63;
+	memset(hdr, 0, 128);
+	hdr[1] = (unsigned char)n;
+	memcpy(hdr + 2, in->name, n);
+	put32(hdr + 65, in->type);
+	put32(hdr + 69, in->creator);
+	hdr[73] = (unsigned char)(in->finder_flags >> 8);
+	put32(hdr + 83, in->data_len);
+	put32(hdr + 87, in->rsrc_len);
+	put32(hdr + 91, in->created);
+	put32(hdr + 95, in->modified);
+	hdr[101] = (unsigned char)in->finder_flags;
+	hdr[122] = 129;   /* MacBinary II */
+	hdr[123] = 129;
+	crc = crc16(hdr, 124);
+	hdr[124] = (unsigned char)(crc >> 8);
+	hdr[125] = (unsigned char)crc;
 }

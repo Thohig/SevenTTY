@@ -383,6 +383,7 @@ static struct
 	int closed_pending;     /* connection ended, main thread must clean up */
 	int stdin_eof;          /* client sent EOF on the channel (end of stdin) */
 	int exec_status;        /* exit status sent when the exec command ends */
+	int raw_out;            /* sshd_mac_write_raw() is sending */
 
 	uint8_t* tx; size_t tx_head, tx_len;    /* ring buffer */
 	uint8_t* rx; size_t rx_head, rx_len;    /* ring buffer */
@@ -894,18 +895,36 @@ static void flush_output(void)
 	}
 }
 
+static int push_output(const char* utf8, size_t len);
+
 void sshd_mac_output(int session_idx, const char* utf8, size_t len)
 {
-	long t0;
 	/* shell_init() prints banner + prompt before new_session() returns */
 	if (S.opening && S.session_idx < 0 && session_idx >= 0 && sessions[session_idx].remote)
 		S.session_idx = session_idx;
 	if (session_idx != S.session_idx || session_idx < 0) return;
-	t0 = TickCount();
+	if (S.raw_out) return;   /* binary stdout in progress: no terminal text mixed in */
+	push_output(utf8, len);
+}
+
+int sshd_mac_write_raw(int session_idx, const void* data, size_t len)
+{
+	int r;
+	if (session_idx < 0 || session_idx != S.session_idx || !S.exec_mode) return -2;
+	S.raw_out = 1;
+	r = push_output((const char*)data, len);
+	S.raw_out = 0;
+	return r;
+}
+
+/* into the channel, waiting while it is full; 0 = all sent, -1 = gave up */
+static int push_output(const char* utf8, size_t len)
+{
+	long t0 = TickCount();
 	while (len > 0)
 	{
 		size_t room = TOUT_SIZE - S.tout_len, n = len < room ? len : room;
-		if (!S.conn) return;  /* connection gone: drop */
+		if (!S.conn) return -1;  /* connection gone: drop */
 		if (n > 0)
 		{
 			memcpy(S.tout + S.tout_len, utf8, n);
@@ -917,9 +936,10 @@ void sshd_mac_output(int session_idx, const char* utf8, size_t len)
 		{
 			/* backpressure: let the server thread send */
 			YieldToAnyThread();
-			if (TickCount() - t0 > 60 * 30) return; /* stuck 30 s: give up */
+			if (TickCount() - t0 > 60 * 30) return -1; /* stuck 30 s: give up */
 		}
 	}
+	return 0;
 }
 
 static int pick_window(void)
