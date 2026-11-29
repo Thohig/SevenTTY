@@ -11,6 +11,7 @@
 #include "app.h"
 #include "shell.h"
 #include "sshd_mac.h"
+#include "macbinary.h"
 #include "console.h"
 #include "debug.h"
 #include "net.h"
@@ -1747,6 +1748,130 @@ static void cmd_cp(int idx, int argc, char* argv[])
 			}
 			FSClose(srcRef);
 		}
+	}
+}
+
+/* copy len bytes from offset off of src into dst (both open); 0 = ok */
+static int unbin_copy(short src, long off, unsigned long len, short dst)
+{
+	char buf[4096];
+	if (SetFPos(src, fsFromStart, off) != noErr) return -1;
+	while (len > 0)
+	{
+		long n = len < sizeof(buf) ? (long)len : (long)sizeof(buf);
+		long want = n;
+		if (FSRead(src, &n, buf) != noErr || n != want) return -1;
+		if (FSWrite(dst, &n, buf) != noErr || n != want) return -1;
+		len -= (unsigned long)n;
+	}
+	return 0;
+}
+
+/* unbin <file.bin> [name]: extract a MacBinary file into a real Mac file
+   with data fork, resource fork, type, creator and Finder flags.
+   Never overwrites: the target must not exist (a running app can't be
+   replaced anyway, so new versions get new names). */
+static void cmd_unbin(int idx, int argc, char* argv[])
+{
+	FSSpec in_spec, out_spec;
+	short in_ref = 0, out_ref = 0;
+	long eof = 0, n = 128;
+	unsigned char hdr[128];
+	macbin_info mi;
+	const char* err;
+	char name[32];
+	Str255 pname;
+	OSErr e;
+	int created = 0, ok = 0;
+
+	if (argc < 2) { vt_write(idx, "usage: unbin <file.bin> [new name]\r\n"); return; }
+
+	if (resolve_path(idx, argv[1], &in_spec) != noErr) { vt_write(idx, "unbin: file not found\r\n"); return; }
+	if (FSpOpenDF(&in_spec, fsRdPerm, &in_ref) != noErr) { vt_write(idx, "unbin: cannot open file\r\n"); return; }
+	if (GetEOF(in_ref, &eof) != noErr || eof < 128 ||
+	    FSRead(in_ref, &n, hdr) != noErr || n != 128)
+	{
+		FSClose(in_ref);
+		vt_write(idx, "unbin: file too short\r\n");
+		return;
+	}
+	err = macbin_parse(hdr, (unsigned long)eof, &mi);
+	if (err) { FSClose(in_ref); printf_s(idx, "unbin: %s\r\n", err); return; }
+
+	/* name: argument, else input name without ".bin", else header name */
+	if (argc > 2) copy_cstr_trunc(name, sizeof(name), argv[2]);
+	else
+	{
+		int l = in_spec.name[0];
+		/* Pascal string: chars are name[1..l], so ".bin" is name[l-3..l] */
+		if (l > 4 && in_spec.name[l - 3] == '.' && (in_spec.name[l - 2] | 0x20) == 'b' &&
+		    (in_spec.name[l - 1] | 0x20) == 'i' && (in_spec.name[l] | 0x20) == 'n')
+		{
+			l -= 4;
+			if (l > 31) l = 31;
+			memcpy(name, in_spec.name + 1, l);
+			name[l] = '\0';
+		}
+		else copy_cstr_trunc(name, sizeof(name), mi.name);
+	}
+	{
+		int i, l = strlen(name);
+		for (i = 0; i < l; i++) if (name[i] == ':') name[i] = '-';
+		pname[0] = (unsigned char)l;
+		memcpy(pname + 1, name, l);
+	}
+	if (pname[0] == 0) { FSClose(in_ref); vt_write(idx, "unbin: empty name\r\n"); return; }
+
+	/* in the same folder as the .bin */
+	e = FSMakeFSSpec(in_spec.vRefNum, in_spec.parID, pname, &out_spec);
+	if (e == noErr) { FSClose(in_ref); printf_s(idx, "unbin: '%s' already exists\r\n", name); return; }
+	if (e != fnfErr) { FSClose(in_ref); vt_write(idx, "unbin: bad target name\r\n"); return; }
+
+	if (FSpCreate(&out_spec, mi.creator, mi.type, smSystemScript) != noErr)
+	{
+		FSClose(in_ref);
+		vt_write(idx, "unbin: cannot create file\r\n");
+		return;
+	}
+	created = 1;
+
+	if (FSpOpenDF(&out_spec, fsRdWrPerm, &out_ref) == noErr)
+	{
+		ok = unbin_copy(in_ref, (long)mi.data_off, mi.data_len, out_ref) == 0;
+		FSClose(out_ref);
+	}
+	if (ok && mi.rsrc_len > 0)
+	{
+		ok = 0;
+		if (FSpOpenRF(&out_spec, fsRdWrPerm, &out_ref) == noErr)
+		{
+			ok = unbin_copy(in_ref, (long)mi.rsrc_off, mi.rsrc_len, out_ref) == 0;
+			FSClose(out_ref);
+		}
+	}
+	FSClose(in_ref);
+
+	if (ok)
+	{
+		FInfo fi;
+		if (FSpGetFInfo(&out_spec, &fi) == noErr)
+		{
+			fi.fdType = mi.type;
+			fi.fdCreator = mi.creator;
+			/* keep the file's own flags, but let the Finder re-place it and
+			   re-read its bundle (kHasBeenInited, kIsOnDesk off) */
+			fi.fdFlags = (unsigned short)(mi.finder_flags & ~(0x0100 | 0x0001));
+			fi.fdLocation.h = fi.fdLocation.v = 0;
+			fi.fdFldr = 0;
+			FSpSetFInfo(&out_spec, &fi);
+		}
+		printf_s(idx, "%s: data %lu + rsrc %lu bytes, type '%.4s' creator '%.4s'\r\n",
+		         name, mi.data_len, mi.rsrc_len, (char*)&mi.type, (char*)&mi.creator);
+	}
+	else
+	{
+		if (created) FSpDelete(&out_spec);
+		vt_write(idx, "unbin: write failed (disk full?), nothing created\r\n");
 	}
 }
 
@@ -6322,14 +6447,18 @@ retry_redirect:
 			if (check_macbinary(first_bytes, first_bytes_len,
 			                    &mb_type, &mb_creator, &mb_data, &mb_rsrc))
 			{
-				ftype = mb_type;
-				fcreator = mb_creator;
+				/* the bytes on disk are still MacBinary-encoded: typing the file as
+				   the embedded type (e.g. APPL) makes a broken app that can crash
+				   when opened.  BINA/SITx opens in StuffIt; 'unbin' extracts it. */
+				(void)mb_type; (void)mb_creator;
+				ftype = 'BINA';
+				fcreator = 'SITx';
 				checked_macbinary = 1;
 				{
 					char tb[5], cb[5];
 					memcpy(tb, &mb_type, 4); tb[4] = '\0';
 					memcpy(cb, &mb_creator, 4); cb[4] = '\0';
-					printf_s(idx, "\r\nMacBinary detected: type='%s' creator='%s'\r\n",
+					printf_s(idx, "\r\nMacBinary detected: type='%s' creator='%s' (extract with: unbin <file>)\r\n",
 					         tb, cb);
 				}
 			}
@@ -7074,14 +7203,18 @@ static int ftp_download(int idx, EndpointRef ctrl_ep,
 		if (check_macbinary(first_bytes, first_bytes_len,
 		                    &mb_type, &mb_creator, &mb_data, &mb_rsrc))
 		{
-			ftype = mb_type;
-			fcreator = mb_creator;
+			/* the bytes on disk are still MacBinary-encoded: typing the file as
+			   the embedded type (e.g. APPL) makes a broken app that can crash
+			   when opened.  BINA/SITx opens in StuffIt; 'unbin' extracts it. */
+			(void)mb_type; (void)mb_creator;
+			ftype = 'BINA';
+			fcreator = 'SITx';
 			checked_macbinary = 1;
 			{
 				char tb[5], cb[5];
 				memcpy(tb, &mb_type, 4); tb[4] = '\0';
 				memcpy(cb, &mb_creator, 4); cb[4] = '\0';
-				printf_s(idx, "MacBinary detected: type='%s' creator='%s'\r\n",
+				printf_s(idx, "MacBinary detected: type='%s' creator='%s' (extract with: unbin <file>)\r\n",
 				         tb, cb);
 			}
 		}
@@ -9428,6 +9561,7 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    open <path>        launch application",
 		"    ssh [user@]h[:p]   open SSH tab",
 		"    sshd [start|stop]  SSH server (sshd help)",
+		"    unbin <f.bin> [n]  extract MacBinary file",
 		"    telnet <h> [port]  open telnet tab",
 		"    wget [-n] <url>    HTTP/FTP download",
 		"    scp [-n] u@h:/p [l]  SCP download",
@@ -9512,7 +9646,7 @@ static const char* shell_commands[] = {
 	"nl", "open", "ping", "ps", "pwd", "quit", "rd", "readlink",
 	"realpath", "ren", "rename", "rev", "rm", "rmdir", "rot13", "scp", "seq",
 	"setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "sleep",
-	"ssh", "sshd", "strings", "tail", "telnet", "touch", "type", "uname",
+	"ssh", "sshd", "strings", "tail", "telnet", "touch", "type", "unbin", "uname",
 	"unix2dos", "unix2mac", "uptime", "wc", "wget", "which", "xxd"
 };
 #define NUM_SHELL_COMMANDS (sizeof(shell_commands) / sizeof(shell_commands[0]))
@@ -10180,6 +10314,7 @@ static void shell_execute(int idx, char* line)
 	else if (strcmp(cmd, "scp") == 0)      cmd_scp(idx, argc, argv);
 	else if (strcmp(cmd, "ftp") == 0)      cmd_ftp(idx, argc, argv);
 	else if (strcmp(cmd, "sshd") == 0)     sshd_mac_command(idx, argc, argv);
+	else if (strcmp(cmd, "unbin") == 0)    cmd_unbin(idx, argc, argv);
 	else if (strcmp(cmd, "help") == 0)       cmd_help(idx, argc, argv);
 	else if (strcmp(cmd, "?") == 0)          cmd_help(idx, argc, argv);
 	else if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "quit") == 0)

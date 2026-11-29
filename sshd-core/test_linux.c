@@ -1,6 +1,8 @@
 /* Linux test harness for the sshd core: listens on 127.0.0.1:2222.
    Mock shell: echoes lines, "exec" prints the command back.            */
 #include "sshd.h"
+#include "sha256.h"
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +16,12 @@ static int fd = -1;
 static sshd_conn *conn;
 static char line[256]; static int line_len;
 static size_t big_left, big_pos; static uint8_t trusted_pk[32]; static int have_trusted;
+
+/* receive ring like sshd_mac.c: the engine must never overflow it */
+#define RING 4096
+static uint8_t ring[RING]; static size_t ring_head, ring_len;
+static int sink_mode, got_eof; static size_t sink_count; static sha256_ctx sink_h;
+static void shell_bytes(const uint8_t *d, size_t n);
 
 static int io_send(void *ctx, const uint8_t *b, size_t n)
 {
@@ -38,12 +46,36 @@ static int on_exec(void *ctx, const char *cmd)
 {
 	char b[600]; (void)ctx;
 	if (!strncmp(cmd, "big", 3)) { big_left = 300000; big_pos = 0; return 1; }
+	if (!strcmp(cmd, "sink")) { sink_mode = 1; sink_count = 0; sha256_init(&sink_h); return 1; }
 	snprintf(b, sizeof b, "you ran: %s\n", cmd); out(b);
 	sshd_exit(conn, 0); return 1;
 }
 static void on_data(void *ctx, const uint8_t *d, size_t n)
 {
 	(void)ctx;
+	if (ring_len + n > RING) { fprintf(stderr, "RING OVERFLOW (%zu + %zu)\n", ring_len, n); abort(); }
+	for (size_t i = 0; i < n; i++) ring[(ring_head + ring_len + i) % RING] = d[i];
+	ring_len += n;
+}
+/* the "shell" takes at most 700 bytes per loop turn, like a slow Mac */
+static void consume(void)
+{
+	uint8_t b[700]; size_t n = ring_len < sizeof b ? ring_len : sizeof b;
+	for (size_t i = 0; i < n; i++) b[i] = ring[(ring_head + i) % RING];
+	ring_head = (ring_head + n) % RING; ring_len -= n;
+	if (n) { shell_bytes(b, n); sshd_consumed(conn, n); }
+	if (sink_mode && got_eof && ring_len == 0) {
+		uint8_t h[32]; char o[120]; int k = 0;
+		sha256_final(&sink_h, h);
+		k = snprintf(o, sizeof o, "sink %zu ", sink_count);
+		for (int i = 0; i < 32; i++) k += snprintf(o + k, sizeof o - k, "%02x", h[i]);
+		snprintf(o + k, sizeof o - k, "\n"); out(o);
+		sink_mode = 0; sshd_exit(conn, 0);
+	}
+}
+static void shell_bytes(const uint8_t *d, size_t n)
+{
+	if (sink_mode) { sha256_update(&sink_h, d, n); sink_count += n; return; }
 	for (size_t i = 0; i < n; i++) {
 		char ch = d[i];
 		if (ch == '\r') {
@@ -58,7 +90,7 @@ static void on_data(void *ctx, const uint8_t *d, size_t n)
 		}
 	}
 }
-static void on_eof(void *ctx) { (void)ctx; }
+static void on_eof(void *ctx) { (void)ctx; got_eof = 1; }
 static void lg(void *ctx, const char *m) { (void)ctx; fprintf(stderr, "[sshd] %s\n", m); }
 
 int main(int argc, char **argv)
@@ -86,10 +118,17 @@ int main(int argc, char **argv)
 		sshd_callbacks cb = { 0, io_send, io_random, auth_pw, auth_pk, on_pty, on_shell,
 		                      on_exec, 0, on_data, on_eof, lg };
 		conn = sshd_new(&cb, seed); line_len = 0;
+		ring_head = ring_len = 0; sink_mode = got_eof = 0;
+		if (!getenv("SSHD_AUTO_WINDOW")) sshd_set_receive_window(conn, RING);  /* env: old behaviour, to prove the test catches overflow */
 		sshd_start(conn);
 		uint8_t buf[4096]; ssize_t n;
-		while ((n = read(fd, buf, sizeof buf)) > 0)
+		for (;;)
 		{
+			struct pollfd pf = { fd, POLLIN, 0 };
+			consume();
+			if (sshd_is_closed(conn)) break;
+			if (poll(&pf, 1, ring_len ? 0 : 50) <= 0) continue;
+			if ((n = read(fd, buf, sizeof buf)) <= 0) break;
 			if (sshd_feed(conn, buf, n) < 0) break;
 			while (big_left) {
 				char chunk[1024]; size_t k = big_left < sizeof chunk ? big_left : sizeof chunk, w;

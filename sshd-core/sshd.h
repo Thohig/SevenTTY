@@ -50,6 +50,13 @@ int    sshd_feed(sshd_conn *c, const uint8_t *data, size_t len); /* <0: drop con
    when the outgoing buffer is full; retry after more input is fed). */
 size_t sshd_write(sshd_conn *c, const uint8_t *data, size_t len);
 size_t sshd_write_space(sshd_conn *c);
+/* receive flow control: call right after sshd_new().  The client may then
+   have at most `window` unconsumed bytes in flight; report each byte the
+   shell has taken with sshd_consumed() (it sends WINDOW_ADJUST at half).
+   Without this call the engine re-opens the window as soon as data arrives. */
+void   sshd_set_receive_window(sshd_conn *c, uint32_t window);
+int    sshd_consumed(sshd_conn *c, size_t n);
+
 int    sshd_exit(sshd_conn *c, uint32_t status);          /* exit-status, EOF, CLOSE */
 int    sshd_disconnect(sshd_conn *c, const char *reason);
 

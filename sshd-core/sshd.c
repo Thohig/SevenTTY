@@ -65,6 +65,7 @@ struct sshd_conn {
 
 	int      chan_open, chan_started, chan_eof_sent, chan_close_sent;
 	uint32_t chan_remote, remote_window, remote_maxpkt, local_consumed;
+	uint32_t app_window;      /* 0 = auto window; else platform acks via sshd_consumed() */
 	uint8_t  outq[OUTQ_SIZE]; size_t outq_len;
 	int      exit_pending; uint32_t exit_status;
 };
@@ -513,7 +514,8 @@ static int handle_channel_open(sshd_conn *c, const uint8_t *p, size_t n)
 	c->chan_remote = sender; c->remote_window = win; c->remote_maxpkt = maxp ? maxp : 1;
 	c->local_consumed = 0; c->outq_len = 0;
 	w_u8(&w, MSG_CHANNEL_OPEN_CONFIRMATION);
-	w_u32(&w, sender); w_u32(&w, 0); w_u32(&w, LOCAL_WINDOW); w_u32(&w, LOCAL_MAXPKT);
+	w_u32(&w, sender); w_u32(&w, 0);
+	w_u32(&w, c->app_window ? c->app_window : LOCAL_WINDOW); w_u32(&w, LOCAL_MAXPKT);
 	return send_packet(c, c->pay, w.len);
 }
 
@@ -547,12 +549,19 @@ static int handle_channel_request(sshd_conn *c, const uint8_t *p, size_t n)
 	return 0;
 }
 
+int sshd_consumed(sshd_conn *c, size_t n);
+
 static int handle_channel_data(sshd_conn *c, const uint8_t *p, size_t n)
 {
 	rbuf r; size_t dl; const uint8_t *d;
 	r_init(&r, p, n); r_u8(&r);
 	r_u32(&r); d = r_str(&r, &dl);
 	if (r.err || !c->chan_open) return protocol_error(c, "bad CHANNEL_DATA");
+	if (c->app_window) {      /* window reopens only as the platform consumes */
+		if (!dl) return 0;
+		if (c->chan_started && c->cb.on_data) { c->cb.on_data(c->cb.ctx, d, dl); return 0; }
+		return sshd_consumed(c, dl);   /* nobody will consume it: ack now */
+	}
 	c->local_consumed += (uint32_t)dl;
 	if (c->local_consumed >= LOCAL_WINDOW / 2) {
 		wbuf w; w_init(&w, c->pay, sizeof(c->pay));
@@ -768,6 +777,23 @@ int sshd_start(sshd_conn *c)
 	static const char banner[] = SSHD_VERSION "\r\n";
 	if (c->cb.send(c->cb.ctx, (const uint8_t *)banner, sizeof(banner) - 1)) return -1;
 	return send_kexinit(c);
+}
+
+void sshd_set_receive_window(sshd_conn *c, uint32_t window)
+{
+	c->app_window = window;
+}
+
+int sshd_consumed(sshd_conn *c, size_t n)
+{
+	wbuf w;
+	if (!c->app_window || !c->chan_open || c->chan_close_sent || c->state == ST_CLOSED) return 0;
+	c->local_consumed += (uint32_t)n;
+	if (c->local_consumed < c->app_window / 2) return 0;
+	w_init(&w, c->pay, sizeof(c->pay));
+	w_u8(&w, MSG_CHANNEL_WINDOW_ADJUST); w_u32(&w, c->chan_remote); w_u32(&w, c->local_consumed);
+	c->local_consumed = 0;
+	return send_packet(c, c->pay, w.len);
 }
 
 size_t sshd_write_space(sshd_conn *c)

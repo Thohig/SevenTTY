@@ -301,6 +301,7 @@ static struct
 
 	char last_error[96];
 	long connections;
+	int quit_after;         /* "sshd quit": leave SevenTTY when the client is gone */
 } S = { 0, 0, kNoThreadID, kOTInvalidEndpointRef, kOTInvalidEndpointRef, NULL, "", -1 };
 
 static int in_dispatch;
@@ -359,6 +360,8 @@ static int cb_on_exec(void* ctx, const char* cmd)
 }
 static void cb_on_data(void* ctx, const uint8_t* d, size_t n)
 {
+	/* cannot overflow: the receive window is RX_SIZE (guard kept anyway) */
+	if (n > RX_SIZE - S.rx_len) set_error("rx overflow (client ignored window)");
 	while (n > 0 && S.rx_len < RX_SIZE)
 	{
 		S.rx[(S.rx_head + S.rx_len) % RX_SIZE] = *d++;
@@ -399,6 +402,9 @@ static void serve_connection(void)
 	S.esc_state = 0; S.utf8_need = 0;
 	S.conn = sshd_new(&cbs, cfg.hostkey);
 	if (!S.conn) { set_error("out of memory"); return; }
+	/* the client may never have more in flight than S.rx can hold;
+	   sshd_mac_getkey() re-opens the window as the shell eats bytes */
+	sshd_set_receive_window(S.conn, RX_SIZE);
 	S.connections++;
 	sshd_start(S.conn);
 
@@ -462,6 +468,7 @@ static pascal void* server_thread(void* arg)
 	OSStatus err;
 	InetAddress addr;
 	TBind req;
+	int tries;
 
 	S.listener = OTOpenEndpoint(OTCreateConfiguration(kTCPName), 0, NULL, &err);
 	if (err != noErr) { set_error("could not open TCP endpoint"); goto out; }
@@ -472,8 +479,28 @@ static pascal void* server_thread(void* arg)
 	req.addr.len = sizeof(addr);
 	req.addr.maxlen = sizeof(addr);
 	req.qlen = 1;
-	err = OTBind(S.listener, &req, NULL);
-	if (err != noErr) { set_error("could not bind port (in use?)"); goto out; }
+	/* the port may still be held by the previous SevenTTY version that is
+	   quitting (see "sshd quit"): retry once a second for 30 s.  OT may
+	   also bind a different port than asked, so check what we got. */
+	for (tries = 0; ; tries++)
+	{
+		TBind ret;
+		InetAddress raddr;
+		memset(&raddr, 0, sizeof(raddr));
+		ret.addr.buf = (UInt8*)&raddr;
+		ret.addr.len = 0;
+		ret.addr.maxlen = sizeof(raddr);
+		ret.qlen = 0;
+		err = OTBind(S.listener, &req, &ret);
+		if (err == noErr && raddr.fPort == cfg.port) break;
+		if (err == noErr) OTUnbind(S.listener);
+		if (S.stop || tries >= 30) { set_error("could not bind port (in use?)"); goto out; }
+		set_error("port busy, retrying");
+		{
+			long t0 = TickCount();
+			while (!S.stop && TickCount() - t0 < 60) YieldToAnyThread();
+		}
+	}
 	OTSetNonBlocking(S.listener);
 	S.last_error[0] = 0;
 
@@ -683,6 +710,7 @@ int sshd_mac_getkey(int session_idx)
 		int k;
 		S.rx_head = (S.rx_head + 1) % RX_SIZE;
 		S.rx_len--;
+		if (S.conn) sshd_consumed(S.conn, 1);  /* re-open the window */
 		k = decode_byte(b);
 		if (k >= 0) return k;
 	}
@@ -850,6 +878,7 @@ void sshd_mac_idle(void)
 			}
 		}
 		S.want_shell = S.want_exec = S.exec_mode = S.exec_running = 0;
+		if (S.quit_after) exit_requested = 1;
 	}
 }
 
@@ -896,6 +925,8 @@ static void print_status(int idx)
 	         S.running ? "running" : "stopped", (unsigned)cfg.port,
 	         S.conn ? (sshd_is_authenticated(S.conn) ? ", client logged in" : ", client connecting") : "");
 	out(idx, line);
+	snprintf(line, sizeof(line), "  build: %s %s\r\n", __DATE__, __TIME__);
+	out(idx, line);
 	snprintf(line, sizeof(line), "  user: %s   password: %s   keys: %d   autostart: %s\r\n",
 	         cfg.user, cfg.password[0] ? "set" : "none", cfg.nkeys, cfg.autostart ? "on" : "off");
 	out(idx, line);
@@ -920,6 +951,7 @@ static void print_status(int idx)
 static void usage(int idx)
 {
 	out(idx, "usage: sshd start | stop | status\r\n"
+	         "       sshd quit               quit SevenTTY (over ssh: after logout)\r\n"
 	         "       sshd password <pw>      set login password (\"sshd password -\" disables)\r\n"
 	         "       sshd user <name>        set login user name (default: mac)\r\n"
 	         "       sshd port <n>           set TCP port (default: 22)\r\n"
@@ -955,6 +987,15 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		if (sshd_mac_is_remote(idx)) { out(idx, "sshd: refusing to stop from inside the ssh session\r\n"); return; }
 		server_stop();
 		print_status(idx);
+	}
+	else if (strcmp(sub, "quit") == 0)
+	{
+		if (sshd_mac_is_remote(idx))
+		{
+			S.quit_after = 1;
+			out(idx, "sshd: SevenTTY quits when this ssh connection closes\r\n");
+		}
+		else exit_requested = 1;
 	}
 	else if (strcmp(sub, "password") == 0 && argc > 2)
 	{
