@@ -403,7 +403,12 @@ static struct
 	char last_error[96];
 	long connections;
 	int quit_after;         /* "sshd quit": leave SevenTTY when the client is gone */
-} S = { 0, 0, kNoThreadID, kOTInvalidEndpointRef, kOTInvalidEndpointRef, NULL, "", -1 };
+} S = {
+	.tid = kNoThreadID,
+	.listener = kOTInvalidEndpointRef,
+	.ep = kOTInvalidEndpointRef,
+	.session_idx = -1,
+};
 
 static int in_dispatch;
 static void flush_output(void);
@@ -660,7 +665,16 @@ static pascal void* server_thread(void* arg)
 
 		sshd_mac_entropy(&caddr, sizeof(caddr));
 
-		/* only one login at a time */
+		/* one login at a time.  serve_connection() runs on this thread,
+		   so a new caller can only meet the previous login while the main
+		   thread is still cleaning it up (sshd_mac_idle): wait up to 10 s
+		   for that instead of turning back a quick reconnect. */
+		{
+			long t0 = TickCount();
+			while ((S.session_idx >= 0 || S.closed_pending) && !S.stop &&
+			       TickCount() - t0 < 600)
+				YieldToAnyThread();
+		}
 		if (S.session_idx >= 0 || S.closed_pending)
 		{
 			sshd_log("busy: rejected a second connection");
