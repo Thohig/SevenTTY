@@ -26,7 +26,7 @@ enum {
 	MSG_KEX_ECDH_INIT = 30, MSG_KEX_ECDH_REPLY = 31,
 	MSG_USERAUTH_REQUEST = 50, MSG_USERAUTH_FAILURE = 51, MSG_USERAUTH_SUCCESS = 52,
 	MSG_USERAUTH_PK_OK = 60,
-	MSG_GLOBAL_REQUEST = 80, MSG_REQUEST_FAILURE = 82,
+	MSG_GLOBAL_REQUEST = 80, MSG_REQUEST_SUCCESS = 81, MSG_REQUEST_FAILURE = 82,
 	MSG_CHANNEL_OPEN = 90, MSG_CHANNEL_OPEN_CONFIRMATION = 91, MSG_CHANNEL_OPEN_FAILURE = 92,
 	MSG_CHANNEL_WINDOW_ADJUST = 93, MSG_CHANNEL_DATA = 94, MSG_CHANNEL_EXTENDED_DATA = 95,
 	MSG_CHANNEL_EOF = 96, MSG_CHANNEL_CLOSE = 97, MSG_CHANNEL_REQUEST = 98,
@@ -653,6 +653,7 @@ static int handle_packet(sshd_conn *c, const uint8_t *p, size_t n, uint32_t seq)
 		c->chan_open = 0;
 		return 0;
 	case MSG_CHANNEL_SUCCESS: case MSG_CHANNEL_FAILURE:
+	case MSG_REQUEST_SUCCESS: case MSG_REQUEST_FAILURE:   /* answers to sshd_keepalive() */
 		return 0;
 	default: {
 		wbuf w; w_init(&w, c->pay, sizeof(c->pay));
@@ -834,6 +835,15 @@ int sshd_exit(sshd_conn *c, uint32_t status)
 	w_init(&w, c->pay, sizeof(c->pay));
 	w_u8(&w, MSG_CHANNEL_CLOSE); w_u32(&w, c->chan_remote);
 	c->chan_close_sent = 1;
+	return send_packet(c, c->pay, w.len);
+}
+
+int sshd_keepalive(sshd_conn *c)
+{
+	wbuf w;
+	if (c->state != ST_PACKETS || !c->authed) return 0;
+	w_init(&w, c->pay, sizeof(c->pay));
+	w_u8(&w, MSG_GLOBAL_REQUEST); w_cstr(&w, "keepalive@openssh.com"); w_u8(&w, 1);
 	return send_packet(c, c->pay, w.len);
 }
 

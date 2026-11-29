@@ -441,12 +441,35 @@ static int const_eq(const char* a, const char* b)
 	return d == 0;
 }
 
+/* Failed passwords slow down every later attempt, across connections:
+   2, 4, 8, 16, then 30 s per failure, until a correct password or 10
+   minutes without failures.  Without it a client could try about 12
+   passwords a second by reconnecting after each 6. */
+static int pw_fails;
+static long pw_last_fail;
+
 static int cb_auth_password(void* ctx, const char* user, const char* pass)
 {
 	int ok;
 	if (!cfg.password[0]) { sshd_log("password auth for '%s': disabled", user); return 0; }
+	if (pw_fails && TickCount() - pw_last_fail > 10L * 60 * 60) pw_fails = 0;
 	ok = const_eq(user, cfg.user) & const_eq(pass, cfg.password);
-	sshd_log("password auth for '%s': %s", user, ok ? "ok" : "wrong user or password");
+	if (ok)
+	{
+		pw_fails = 0;
+		sshd_log("password auth for '%s': ok", user);
+	}
+	else
+	{
+		long delay, t0;
+		pw_fails++;
+		delay = pw_fails >= 5 ? 30 : 2L << (pw_fails - 1);
+		sshd_log("password auth for '%s': wrong user or password (failure %d, waiting %ld s)",
+		         user, pw_fails, delay);
+		t0 = TickCount();
+		while (!S.stop && (long)(TickCount() - t0) < delay * 60) YieldToAnyThread();
+		pw_last_fail = TickCount();
+	}
 	return ok;
 }
 
@@ -515,6 +538,14 @@ static void close_ep(EndpointRef* ep)
 	}
 }
 
+/* An unauthenticated connection may hold the (single) server for at most
+   LOGIN_GRACE; after login a client that stops sending gets a keepalive
+   every ALIVE_INTERVAL and is dropped after ALIVE_MAX unanswered ones
+   (a peer that vanished without closing TCP, e.g. Wi-Fi or VPN gone). */
+#define LOGIN_GRACE     (30L * 60)   /* ticks */
+#define ALIVE_INTERVAL  (60L * 60)
+#define ALIVE_MAX       3
+
 static void serve_connection(void)
 {
 	static const sshd_callbacks cbs = {
@@ -526,6 +557,8 @@ static void serve_connection(void)
 	long closing_since = 0;   /* TickCount when the engine dropped the link */
 	const char* why = "server stopping";
 	long why_code = 0;
+	long t_start = TickCount(), last_rx = t_start;
+	int alive_sent = 0;
 
 	S.tx_head = S.tx_len = S.rx_head = S.rx_len = S.tout_len = 0;
 	S.esc_state = 0; S.utf8_need = 0;
@@ -569,6 +602,8 @@ static void serve_connection(void)
 		r = OTRcv(S.ep, buf, sizeof(buf), &flags);
 		if (r > 0)
 		{
+			last_rx = TickCount();
+			alive_sent = 0;
 			sshd_mac_entropy(&r, sizeof(r));
 			if (sshd_feed(S.conn, buf, (size_t)r) < 0 && !sshd_is_closed(S.conn))
 			{
@@ -586,6 +621,32 @@ static void serve_connection(void)
 		{
 			why = "OTRcv error"; why_code = r;
 			done = 1;
+		}
+
+		if (!done && !sshd_is_closed(S.conn))
+		{
+			long now = TickCount();
+			if (!sshd_is_authenticated(S.conn))
+			{
+				if (now - t_start > LOGIN_GRACE)
+				{
+					sshd_log("no login within %ld s", LOGIN_GRACE / 60);
+					sshd_disconnect(S.conn, "login grace time exceeded");
+				}
+			}
+			else if (now - last_rx > ALIVE_INTERVAL * (alive_sent + 1))
+			{
+				if (alive_sent >= ALIVE_MAX)
+				{
+					sshd_log("client did not answer %d keepalives", ALIVE_MAX);
+					sshd_disconnect(S.conn, "client not responding");
+				}
+				else
+				{
+					sshd_keepalive(S.conn);
+					alive_sent++;
+				}
+			}
 		}
 
 		YieldToAnyThread();

@@ -60,6 +60,12 @@ int    sshd_consumed(sshd_conn *c, size_t n);
 int    sshd_exit(sshd_conn *c, uint32_t status);          /* exit-status, EOF, CLOSE */
 int    sshd_disconnect(sshd_conn *c, const char *reason);
 
+/* ask the client for a reply ("keepalive@openssh.com", as OpenSSH's
+   ClientAliveInterval does); any answer arrives as normal input, so the
+   platform can tell a quiet user from a peer that is gone.  Only after
+   authentication. */
+int    sshd_keepalive(sshd_conn *c);
+
 int    sshd_is_closed(const sshd_conn *c);
 int    sshd_is_authenticated(const sshd_conn *c);
 const char *sshd_username(const sshd_conn *c);
