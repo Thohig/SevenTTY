@@ -1297,7 +1297,7 @@ static int shell_remote_event(int idx, EventRecord* evt)
 	if (k < 0) return 0;
 	memset(evt, 0, sizeof(*evt));
 	evt->what = keyDown;
-	evt->message = (unsigned char)k;
+	evt->message = (unsigned long)k;  /* (vkeycode << 8) | charcode */
 	return 1;
 }
 

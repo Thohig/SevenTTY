@@ -287,6 +287,7 @@ static struct
 	char peer[32];
 
 	int session_idx;        /* SevenTTY session for this login, -1 = none */
+	int opening;            /* inside new_session(): adopt the remote tab */
 	int want_shell, want_exec, exec_mode, exec_running;
 	char exec_cmd[512];
 	int closed_pending;     /* connection ended, main thread must clean up */
@@ -392,6 +393,7 @@ static void serve_connection(void)
 	};
 	uint8_t buf[2048];
 	int done = 0;
+	long closing_since = 0;   /* TickCount when the engine dropped the link */
 
 	S.tx_head = S.tx_len = S.rx_head = S.rx_len = S.tout_len = 0;
 	S.esc_state = 0; S.utf8_need = 0;
@@ -417,18 +419,22 @@ static void serve_connection(void)
 			else { done = 1; break; }
 		}
 
-		if (sshd_is_closed(S.conn) && S.tx_len == 0) break;
+		if (sshd_is_closed(S.conn))
+		{
+			/* flush a final DISCONNECT message (max 3 s), then stop */
+			if (closing_since == 0) closing_since = TickCount();
+			if (S.tx_len == 0 || TickCount() - closing_since > 180) break;
+			YieldToAnyThread();
+			continue;
+		}
 
 		/* receive */
 		r = OTRcv(S.ep, buf, sizeof(buf), &flags);
 		if (r > 0)
 		{
 			sshd_mac_entropy(&r, sizeof(r));
-			if (sshd_feed(S.conn, buf, (size_t)r) < 0)
-			{
-				/* flush a final DISCONNECT message, then stop */
-				continue;
-			}
+			if (sshd_feed(S.conn, buf, (size_t)r) < 0 && !sshd_is_closed(S.conn))
+				sshd_disconnect(S.conn, "internal error");
 		}
 		else if (r == kOTLookErr)
 		{
@@ -566,6 +572,9 @@ static int server_start(void)
 {
 	OSErr err;
 	if (S.running) return 1;
+	/* the rest of SevenTTY initializes OT lazily per command; we must too,
+	   before the thread touches any OT call (also covers autostart) */
+	if (InitOpenTransport() != noErr) { set_error("Open Transport not available"); return 0; }
 	if (!buffers_ok()) { set_error("out of memory"); return 0; }
 	if (!cfg.have_hostkey && !make_hostkey()) { set_error("could not save host key"); return 0; }
 	S.stop = 0;
@@ -587,17 +596,29 @@ static void server_stop(void)
 	S.tid = kNoThreadID;
 }
 
-/* push one decoded Mac Roman key into the shell */
-static void deliver_key(int c)
+/* push one decoded key into the shell.  k = (vkeycode << 8) | charcode,
+   the same layout as EventRecord.message. */
+static void deliver_key(int k)
 {
-	if (S.session_idx < 0) return;
-	shell_input(S.session_idx, (unsigned char)c, 0, 0);
+	if (S.session_idx < 0 || !sessions[S.session_idx].in_use) return;
+	shell_input(S.session_idx, (unsigned char)(k & 0xFF), 0, (unsigned char)((k >> 8) & 0xFF));
 }
 
-/* terminal input bytes (UTF-8 + VT100 escapes) -> Mac key codes */
+/* Mac virtual key codes, so the shell can tell End (charcode 4) from
+   Ctrl-D and arrows from Ctrl-\ ] ^ _ */
+#define VK(vk, ch)   (((vk) << 8) | (ch))
+#define KEY_UP       VK(0x7E, 0x1E)
+#define KEY_DOWN     VK(0x7D, 0x1F)
+#define KEY_RIGHT    VK(0x7C, 0x1D)
+#define KEY_LEFT     VK(0x7B, 0x1C)
+#define KEY_HOME     VK(0x73, 0x01)
+#define KEY_END      VK(0x77, 0x04)
+#define KEY_FWDDEL   VK(0x75, 0x7F)
+
+/* terminal input bytes (UTF-8 + VT100 escapes) -> Mac keys */
 static int decode_byte(unsigned char b)
 {
-	/* returns a key code, -1 for "need more", -2 for "ignore" */
+	/* returns (vkeycode << 8) | charcode, -1 for "need more", -2 for "ignore" */
 	if (S.utf8_need > 0)
 	{
 		if ((b & 0xC0) != 0x80) { S.utf8_need = 0; return '?'; }
@@ -618,16 +639,16 @@ static int decode_byte(unsigned char b)
 		S.esc_state = 0;
 		switch (b)
 		{
-		case 'A': return 0x1E;  /* up */
-		case 'B': return 0x1F;  /* down */
-		case 'C': return 0x1D;  /* right */
-		case 'D': return 0x1C;  /* left */
-		case 'H': return 0x01;  /* home */
-		case 'F': return 0x04;  /* end */
+		case 'A': return KEY_UP;
+		case 'B': return KEY_DOWN;
+		case 'C': return KEY_RIGHT;
+		case 'D': return KEY_LEFT;
+		case 'H': return KEY_HOME;
+		case 'F': return KEY_END;
 		case '~':
-			if (S.esc_num == 1 || S.esc_num == 7) return 0x01;
-			if (S.esc_num == 4 || S.esc_num == 8) return 0x04;
-			if (S.esc_num == 3) return 0x7F;  /* forward delete */
+			if (S.esc_num == 1 || S.esc_num == 7) return KEY_HOME;
+			if (S.esc_num == 4 || S.esc_num == 8) return KEY_END;
+			if (S.esc_num == 3) return KEY_FWDDEL;
 			return -2;
 		}
 		return -2;
@@ -635,15 +656,16 @@ static int decode_byte(unsigned char b)
 		S.esc_state = 0;
 		switch (b)
 		{
-		case 'A': return 0x1E; case 'B': return 0x1F;
-		case 'C': return 0x1D; case 'D': return 0x1C;
-		case 'H': return 0x01; case 'F': return 0x04;
+		case 'A': return KEY_UP;    case 'B': return KEY_DOWN;
+		case 'C': return KEY_RIGHT; case 'D': return KEY_LEFT;
+		case 'H': return KEY_HOME;  case 'F': return KEY_END;
 		}
 		return -2;
 	}
 	if (b == 0x1B) { S.esc_state = 1; return -1; }
 	if (b == 0x7F) return 0x08;           /* terminals send DEL for backspace */
-	if (b == 0x05) return 0x04;           /* ctrl-E = end of line */
+	if (b == 0x05) return KEY_END;        /* ctrl-E = end of line (not ctrl-D!) */
+	if (b == 0x01) return KEY_HOME;       /* ctrl-A = start of line */
 	if (b == '\n') return -2;             /* CR is the line ending */
 	if (b >= 0xC0 && b < 0xE0) { S.utf8_cp = b & 0x1F; S.utf8_need = 1; return -1; }
 	if (b >= 0xE0 && b < 0xF0) { S.utf8_cp = b & 0x0F; S.utf8_need = 2; return -1; }
@@ -692,6 +714,9 @@ static void flush_output(void)
 void sshd_mac_output(int session_idx, const char* utf8, size_t len)
 {
 	long t0;
+	/* shell_init() prints banner + prompt before new_session() returns */
+	if (S.opening && S.session_idx < 0 && session_idx >= 0 && sessions[session_idx].remote)
+		S.session_idx = session_idx;
 	if (session_idx != S.session_idx || session_idx < 0) return;
 	t0 = TickCount();
 	while (len > 0)
@@ -731,9 +756,11 @@ static void open_remote_session(int exec_mode)
 	if (wid < 0) { sshd_disconnect(S.conn, "could not open a window"); return; }
 
 	shell_next_session_remote(exec_mode ? 2 : 1);
+	S.opening = 1;
 	idx = new_session(&windows[wid], SESSION_LOCAL);
+	S.opening = 0;
 	shell_next_session_remote(0);
-	if (idx < 0) { sshd_disconnect(S.conn, "no free session"); return; }
+	if (idx < 0) { S.session_idx = -1; sshd_disconnect(S.conn, "no free session"); return; }
 	S.session_idx = idx;
 	snprintf(sessions[idx].tab_label, sizeof(sessions[idx].tab_label),
 	         "ssh %s", S.peer);
@@ -783,7 +810,8 @@ void sshd_mac_idle(void)
 	{
 		int k, budget = 64;
 		in_dispatch = 1;
-		while (budget-- > 0 && S.session_idx >= 0 && (k = sshd_mac_getkey(S.session_idx)) >= 0)
+		while (budget-- > 0 && S.session_idx >= 0 && sessions[S.session_idx].in_use &&
+		       (k = sshd_mac_getkey(S.session_idx)) >= 0)
 			deliver_key(k);
 		in_dispatch = 0;
 	}

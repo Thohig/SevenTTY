@@ -419,7 +419,7 @@ resource 'SIZE' (-1) {
 	reserved,
 	reserved,
 	reserved,
-	APP_MINIMUM_PARTITION,
+	APP_PREFERRED_PARTITION,
 	APP_REQUIRED_PARTITION
 };
 

@@ -18,6 +18,8 @@
 /* requested number of bytes for RAM, used in SIZE resource */
 #define APP_MINIMUM_PARTITION   2*1024*1024
 #define APP_REQUIRED_PARTITION  APP_MINIMUM_PARTITION
+/* preferred size: room for the ssh server (~300 KB) on top of the 2 MB minimum */
+#define APP_PREFERRED_PARTITION 3*1024*1024
 
 /* size in bytes for recv and send thread buffers */
 /* making this too large is bad for responsiveness on 68k machines */
