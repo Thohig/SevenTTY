@@ -165,6 +165,9 @@ struct session
 
 	// which window owns this session
 	int window_id;
+
+	// sshd: 0 = local, 1 = remote ssh shell, 2 = remote ssh exec (no banner/prompt)
+	int remote;
 };
 
 extern struct session sessions[MAX_SESSIONS];

@@ -1,0 +1,106 @@
+/* Linux test harness for the sshd core: listens on 127.0.0.1:2222.
+   Mock shell: echoes lines, "exec" prints the command back.            */
+#include "sshd.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
+static int fd = -1;
+static sshd_conn *conn;
+static char line[256]; static int line_len;
+static size_t big_left, big_pos; static uint8_t trusted_pk[32]; static int have_trusted;
+
+static int io_send(void *ctx, const uint8_t *b, size_t n)
+{
+	(void)ctx;
+	while (n) { ssize_t w = write(fd, b, n); if (w <= 0) return -1; b += w; n -= w; }
+	return 0;
+}
+static void io_random(void *ctx, uint8_t *o, size_t n)
+{
+	(void)ctx; FILE *f = fopen("/dev/urandom", "rb"); fread(o, 1, n, f); fclose(f);
+}
+static int auth_pw(void *ctx, const char *u, const char *p)
+{ (void)ctx; return strcmp(u, "mac") == 0 && strcmp(p, "os9") == 0; }
+static int auth_pk(void *ctx, const char *u, const uint8_t pk[32])
+{ (void)ctx; (void)u; return have_trusted && memcmp(pk, trusted_pk, 32) == 0; }
+static void out(const char *s) { sshd_write(conn, (const uint8_t *)s, strlen(s)); }
+static int on_pty(void *ctx, const char *t, uint32_t c, uint32_t r)
+{ (void)ctx; fprintf(stderr, "[pty %s %ux%u]\n", t, c, r); return 1; }
+static int on_shell(void *ctx)
+{ (void)ctx; out("Welcome to the test shell\r\nG4$ "); return 1; }
+static int on_exec(void *ctx, const char *cmd)
+{
+	char b[600]; (void)ctx;
+	if (!strncmp(cmd, "big", 3)) { big_left = 300000; big_pos = 0; return 1; }
+	snprintf(b, sizeof b, "you ran: %s\n", cmd); out(b);
+	sshd_exit(conn, 0); return 1;
+}
+static void on_data(void *ctx, const uint8_t *d, size_t n)
+{
+	(void)ctx;
+	for (size_t i = 0; i < n; i++) {
+		char ch = d[i];
+		if (ch == '\r') {
+			line[line_len] = 0; out("\r\n");
+			if (!strcmp(line, "exit")) { out("bye\r\n"); sshd_exit(conn, 0); return; }
+			if (line_len) { out("echo: "); out(line); out("\r\n"); }
+			line_len = 0; out("G4$ ");
+		} else if (ch == 127 || ch == 8) {
+			if (line_len) { line_len--; out("\b \b"); }
+		} else if (line_len < 255 && ch >= 32) {
+			line[line_len++] = ch; char e[2] = {ch, 0}; out(e);
+		}
+	}
+}
+static void on_eof(void *ctx) { (void)ctx; }
+static void lg(void *ctx, const char *m) { (void)ctx; fprintf(stderr, "[sshd] %s\n", m); }
+
+int main(int argc, char **argv)
+{
+	uint8_t seed[32]; char fp[64], line_pk[128];
+	FILE *f = fopen("hostkey.seed", "rb");
+	if (!f || fread(seed, 1, 32, f) != 32) {
+		io_random(0, seed, 32); f = fopen("hostkey.seed", "wb"); fwrite(seed, 1, 32, f);
+	}
+	fclose(f);
+	if (argc > 1) { /* hex of trusted ed25519 public key */
+		for (int i = 0; i < 32; i++) sscanf(argv[1] + 2*i, "%2hhx", &trusted_pk[i]);
+		have_trusted = 1;
+	}
+	sshd_fingerprint(seed, fp); sshd_public_key_line(seed, line_pk);
+	fprintf(stderr, "host key %s\n%s\n", fp, line_pk);
+
+	int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+	setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_port = htons(2222);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(ls, (void *)&a, sizeof a) || listen(ls, 1)) { perror("bind"); return 1; }
+	for (;;) {
+		fd = accept(ls, 0, 0);
+		sshd_callbacks cb = { 0, io_send, io_random, auth_pw, auth_pk, on_pty, on_shell,
+		                      on_exec, 0, on_data, on_eof, lg };
+		conn = sshd_new(&cb, seed); line_len = 0;
+		sshd_start(conn);
+		uint8_t buf[4096]; ssize_t n;
+		while ((n = read(fd, buf, sizeof buf)) > 0)
+		{
+			if (sshd_feed(conn, buf, n) < 0) break;
+			while (big_left) {
+				char chunk[1024]; size_t k = big_left < sizeof chunk ? big_left : sizeof chunk, w;
+				for (size_t i = 0; i < k; i++) chunk[i] = 'a' + (big_pos + i) % 26;
+				w = sshd_write(conn, (uint8_t *)chunk, k);
+				big_pos += w; big_left -= w;
+				if (!big_left) sshd_exit(conn, 7);
+				if (w < k) break;
+			}
+		}
+		fprintf(stderr, "[connection closed]\n");
+		sshd_free(conn); close(fd);
+	}
+}

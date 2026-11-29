@@ -10,3 +10,9 @@
 void shell_init(int session_idx);
 void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char vkeycode);
 void shell_prompt(int idx);
+
+/* used by the ssh server (sshd_mac.c) */
+void shell_write(int session_idx, const char* s);
+void shell_run_command(int session_idx, const char* line);
+void shell_next_session_remote(int mode);
+unsigned char shell_unicode_to_macroman(unsigned long cp);

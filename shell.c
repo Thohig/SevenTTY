@@ -10,6 +10,7 @@
 
 #include "app.h"
 #include "shell.h"
+#include "sshd_mac.h"
 #include "console.h"
 #include "debug.h"
 #include "net.h"
@@ -77,6 +78,8 @@ static int local_shell_worker_active(const struct session* s);
 
 /* Mac Roman bytes 0x80-0xFF to Unicode codepoints.
    Used to convert local shell output to UTF-8 for vterm. */
+static int g_next_remote = 0;
+
 static const unsigned short mac_roman_to_unicode[128] = {
 	0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1,
 	0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8,
@@ -96,6 +99,14 @@ static const unsigned short mac_roman_to_unicode[128] = {
 	0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7
 };
 
+/* terminal output goes to the local vterm and, for ssh-server sessions,
+   to the remote client as well */
+static void term_write(int idx, VTerm* vt, const char* buf, size_t len)
+{
+	if (vt) vterm_input_write(vt, buf, len);
+	if (sessions[idx].remote) sshd_mac_output(idx, buf, len);
+}
+
 /* Write Mac Roman data to vterm as UTF-8.  Bytes 0x00-0x7F pass through
    unchanged (ASCII = UTF-8).  Bytes 0x80-0xFF are looked up in the Mac
    Roman table and encoded as multi-byte UTF-8. */
@@ -107,7 +118,7 @@ static void vt_write_mr(int idx, const char* s, size_t len)
 	const unsigned char* p = (const unsigned char*)s;
 	VTerm* vt = sessions[idx].vterm;
 
-	if (!vt) return;
+	if (!vt && !sessions[idx].remote) return;
 
 	for (i = 0; i < len; i++)
 	{
@@ -137,12 +148,12 @@ static void vt_write_mr(int idx, const char* s, size_t len)
 		}
 		if (bi >= 508)
 		{
-			vterm_input_write(vt, buf, bi);
+			term_write(idx, vt, buf, bi);
 			bi = 0;
 		}
 	}
 	if (bi > 0)
-		vterm_input_write(vt, buf, bi);
+		term_write(idx, vt, buf, bi);
 }
 
 static void redir_write(int idx, const char* s, size_t len)
@@ -159,7 +170,7 @@ static void vt_write(int idx, const char* s)
 {
 	size_t len = strlen(s);
 	redir_write(idx, s, len);
-	if (!sessions[idx].redir_quiet && sessions[idx].vterm)
+	if (!sessions[idx].redir_quiet && (sessions[idx].vterm || sessions[idx].remote))
 		vt_write_mr(idx, s, len);
 }
 
@@ -177,7 +188,7 @@ static void copy_cstr_trunc(char* dst, size_t dst_size, const char* src)
 static void vt_write_n(int idx, const char* s, size_t n)
 {
 	redir_write(idx, s, n);
-	if (!sessions[idx].redir_quiet && sessions[idx].vterm)
+	if (!sessions[idx].redir_quiet && (sessions[idx].vterm || sessions[idx].remote))
 		vt_write_mr(idx, s, n);
 }
 
@@ -186,10 +197,10 @@ static void vt_char(int idx, char c)
 	unsigned char uc = (unsigned char)c;
 	redir_write(idx, &c, 1);
 	if (sessions[idx].redir_quiet) return;
-	if (!sessions[idx].vterm) return;
+	if (!sessions[idx].vterm && !sessions[idx].remote) return;
 	if (uc < 0x80)
 	{
-		vterm_input_write(sessions[idx].vterm, &c, 1);
+		term_write(idx, sessions[idx].vterm, &c, 1);
 	}
 	else
 	{
@@ -214,7 +225,7 @@ static void vt_char(int idx, char c)
 			buf[2] = 0x80 | (cp & 0x3F);
 			len = 3;
 		}
-		vterm_input_write(sessions[idx].vterm, buf, len);
+		term_write(idx, sessions[idx].vterm, buf, len);
 	}
 }
 
@@ -1277,6 +1288,19 @@ static void cmd_mkdir(int idx, int argc, char* argv[])
 }
 
 /* wait for y/n + Enter, pumping events to keep UI alive */
+/* for ssh-server sessions: fetch a key typed by the remote client */
+static int shell_remote_event(int idx, EventRecord* evt)
+{
+	int k;
+	if (!sessions[idx].remote) return 0;
+	k = sshd_mac_getkey(idx);
+	if (k < 0) return 0;
+	memset(evt, 0, sizeof(*evt));
+	evt->what = keyDown;
+	evt->message = (unsigned char)k;
+	return 1;
+}
+
 static int shell_confirm(int idx)
 {
 	EventRecord evt;
@@ -1284,7 +1308,7 @@ static int shell_confirm(int idx)
 
 	while (1)
 	{
-		if (WaitNextEvent(everyEvent, &evt, 10, NULL))
+		if (shell_remote_event(idx, &evt) || WaitNextEvent(everyEvent, &evt, 10, NULL))
 		{
 			if (evt.what == keyDown)
 			{
@@ -1345,7 +1369,7 @@ static int shell_more_prompt(int idx)
 	vt_write(idx, "\033[7m--more--\033[0m");
 	while (1)
 	{
-		if (WaitNextEvent(everyEvent, &evt, 10, NULL))
+		if (shell_remote_event(idx, &evt) || WaitNextEvent(everyEvent, &evt, 10, NULL))
 		{
 			if (evt.what == keyDown)
 			{
@@ -9403,6 +9427,7 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    history            command history",
 		"    open <path>        launch application",
 		"    ssh [user@]h[:p]   open SSH tab",
+		"    sshd [start|stop]  SSH server (sshd help)",
 		"    telnet <h> [port]  open telnet tab",
 		"    wget [-n] <url>    HTTP/FTP download",
 		"    scp [-n] u@h:/p [l]  SCP download",
@@ -9487,7 +9512,7 @@ static const char* shell_commands[] = {
 	"nl", "open", "ping", "ps", "pwd", "quit", "rd", "readlink",
 	"realpath", "ren", "rename", "rev", "rm", "rmdir", "rot13", "scp", "seq",
 	"setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "sleep",
-	"ssh", "strings", "tail", "telnet", "touch", "type", "uname",
+	"ssh", "sshd", "strings", "tail", "telnet", "touch", "type", "uname",
 	"unix2dos", "unix2mac", "uptime", "wc", "wget", "which", "xxd"
 };
 #define NUM_SHELL_COMMANDS (sizeof(shell_commands) / sizeof(shell_commands[0]))
@@ -10154,6 +10179,7 @@ static void shell_execute(int idx, char* line)
 	else if (strcmp(cmd, "wget") == 0)     cmd_wget(idx, argc, argv);
 	else if (strcmp(cmd, "scp") == 0)      cmd_scp(idx, argc, argv);
 	else if (strcmp(cmd, "ftp") == 0)      cmd_ftp(idx, argc, argv);
+	else if (strcmp(cmd, "sshd") == 0)     sshd_mac_command(idx, argc, argv);
 	else if (strcmp(cmd, "help") == 0)       cmd_help(idx, argc, argv);
 	else if (strcmp(cmd, "?") == 0)          cmd_help(idx, argc, argv);
 	else if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "quit") == 0)
@@ -10294,6 +10320,9 @@ void shell_init(int session_idx)
 	s->shell_history_pos = -1;
 	s->shell_saved_line[0] = '\0';
 	s->shell_saved_len = 0;
+
+	s->remote = g_next_remote;
+	if (s->remote == 2) return;  /* ssh exec: no banner, no prompt */
 
 	vt_write(session_idx, "\033[32mS\033[33me\033[31mv\033[35me\033[34mn\033[36mT\033[32mT\033[33mY\033[0m local shell\r\n");
 	vt_write(session_idx, "type 'help' for commands\r\n\r\n");
@@ -10694,4 +10723,29 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 			}
 		}
 	}
+}
+
+/* ------------------------------------------------------------------ */
+/* ssh server support                                                 */
+/* ------------------------------------------------------------------ */
+
+void shell_next_session_remote(int mode) { g_next_remote = mode; }
+
+void shell_write(int session_idx, const char* str) { vt_write(session_idx, str); }
+
+void shell_run_command(int session_idx, const char* line)
+{
+	char buf[256];
+	strncpy(buf, line, sizeof(buf) - 1);
+	buf[sizeof(buf) - 1] = '\0';
+	shell_execute(session_idx, buf);
+}
+
+unsigned char shell_unicode_to_macroman(unsigned long cp)
+{
+	int i;
+	if (cp < 0x80) return (unsigned char)cp;
+	for (i = 0; i < 128; i++)
+		if (mac_roman_to_unicode[i] == cp) return (unsigned char)(0x80 + i);
+	return '?';
 }

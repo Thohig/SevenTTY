@@ -1,0 +1,14 @@
+# sshd-core
+
+Tiny portable SSH-2 server engine used by SevenTTY's `sshd` command.
+
+- kex: curve25519-sha256 (+ strict kex), host key: ssh-ed25519,
+  cipher: chacha20-poly1305@openssh.com, auth: password / ssh-ed25519 keys
+- no sockets, threads or OS calls: the platform feeds bytes in and gets bytes out
+- crypto: Monocypher (BSD-2 / CC0, see MONOCYPHER-LICENCE.md) + own SHA-256
+
+Test on Linux against OpenSSH:
+
+    gcc -O2 -o test_sshd test_linux.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
+    ./test_sshd            # listens on 127.0.0.1:2222, user mac / password os9
+    ssh -p 2222 mac@127.0.0.1

@@ -10,6 +10,7 @@
 #include "net.h"
 #include "telnet.h"
 #include "shell.h"
+#include "sshd_mac.h"
 #include "debug.h"
 
 #include <Threads.h>
@@ -964,6 +965,7 @@ void init_session(struct session* s)
 {
 	s->in_use = 0;
 	s->type = SESSION_NONE;
+	s->remote = 0;
 	s->tab_label[0] = '\0';
 	s->vterm = NULL;
 	s->vts = NULL;
@@ -2069,10 +2071,11 @@ void event_loop(void)
 	{
 		// wait to get a GUI event
 		while (!WaitNextEvent(everyEvent, &event,
-		                      has_active_local_worker() ? 1 : sleep_time, NULL))
+		                      (has_active_local_worker() || sshd_mac_active()) ? 1 : sleep_time, NULL))
 		{
 			YieldToAnyThread();
 			reap_detached_sessions();
+			sshd_mac_idle();
 
 			// iterate all windows for idle tasks
 			int i;
@@ -2294,6 +2297,8 @@ void event_loop(void)
 
 		YieldToAnyThread();
 		reap_detached_sessions();
+		sshd_mac_entropy(&event, sizeof(event));
+		sshd_mac_idle();
 	} while (!exit_event_loop && !exit_requested);
 }
 
@@ -3076,7 +3081,11 @@ int main(int argc, char** argv)
 	draw_screen(wc, &(wc->win->portRect));
 	EndUpdate(wc->win);
 
+	sshd_mac_init();
+
 	event_loop();
+
+	sshd_mac_shutdown();
 
 	/* cleanup all windows and sessions */
 	{

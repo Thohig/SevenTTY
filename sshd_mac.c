@@ -1,0 +1,1010 @@
+/*
+ * SevenTTY sshd - SSH server for classic Mac OS 7.6.1 - 9.2.2
+ *
+ * Runs the portable sshd core (sshd-core/) on top of Open Transport, in a
+ * cooperative Thread Manager thread.  An accepted login opens a new local
+ * shell tab in SevenTTY; everything written to that tab is mirrored to the
+ * SSH client and the client's keystrokes are fed into the shell.
+ *
+ * Threading rule: sshd_* engine calls never yield, so the main thread and
+ * the server thread can't interleave inside the engine.  The server thread
+ * only moves bytes (OT <-> engine) and queues requests; all shell work
+ * happens on the main thread in sshd_mac_idle().
+ *
+ * Copyright (c) 2026 SevenTTY contributors.  BSD 2-clause (see LICENSE).
+ */
+#include <OpenTransport.h>
+#include <OpenTptInternet.h>
+#include <Threads.h>
+#include <Timer.h>
+#include <Folders.h>
+#include <Files.h>
+#include <Events.h>
+#include <Memory.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "app.h"
+#include "shell.h"
+#include "sshd_mac.h"
+#include "sshd-core/sshd.h"
+#include "sshd-core/sha256.h"
+
+#define TX_SIZE      65536u   /* encrypted bytes waiting for OTSnd */
+#define TX_RESERVE   24576u   /* free tx space required before sshd_write */
+#define RX_SIZE      4096u    /* client keystrokes waiting for the shell */
+#define TOUT_SIZE    8192u    /* shell output waiting for the channel */
+#define THREAD_STACK (96 * 1024)
+
+/* ------------------------------------------------------------------ */
+/* entropy pool                                                        */
+/* ------------------------------------------------------------------ */
+
+/* Classic Mac OS has no RNG.  We hash together every timing source we
+   can find (Microseconds at each event and network packet, TickCount,
+   event records, disk state) plus a seed file that is rewritten every
+   time, so entropy accumulates across launches. */
+
+static uint8_t pool_key[32];
+static uint32_t pool_ctr;
+static long pool_samples;
+
+void sshd_mac_entropy(const void* data, size_t len)
+{
+	sha256_ctx h;
+	UnsignedWide us;
+	Microseconds(&us);
+	sha256_init(&h);
+	sha256_update(&h, pool_key, 32);
+	sha256_update(&h, &us, sizeof(us));
+	if (data && len) sha256_update(&h, data, len);
+	sha256_final(&h, pool_key);
+	pool_samples++;
+}
+
+static void pool_random(uint8_t* out, size_t len)
+{
+	while (len > 0)
+	{
+		sha256_ctx h;
+		uint8_t block[32];
+		size_t n = len < 32 ? len : 32;
+		UnsignedWide us;
+		Microseconds(&us);
+		sha256_init(&h);
+		sha256_update(&h, pool_key, 32);
+		sha256_update(&h, &pool_ctr, sizeof(pool_ctr));
+		sha256_update(&h, &us, sizeof(us));
+		sha256_final(&h, block);
+		pool_ctr++;
+		memcpy(out, block, n);
+		out += n; len -= n;
+	}
+	/* forward secrecy: rekey after every request */
+	{
+		sha256_ctx h;
+		sha256_init(&h);
+		sha256_update(&h, pool_key, 32);
+		sha256_update(&h, "rekey", 5);
+		sha256_update(&h, &pool_ctr, sizeof(pool_ctr));
+		sha256_final(&h, pool_key);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* preference files (in System Folder:Preferences)                     */
+/* ------------------------------------------------------------------ */
+
+#define MAX_KEYS 8
+
+static struct
+{
+	unsigned short port;
+	char user[32];
+	char password[64];
+	int autostart;
+	int nkeys;
+	uint8_t keys[MAX_KEYS][32];
+	char key_comment[MAX_KEYS][48];
+	uint8_t hostkey[32];
+	int have_hostkey;
+} cfg;
+
+static void c2pstr_n(Str255 out, const char* s)
+{
+	size_t n = strlen(s);
+	if (n > 255) n = 255;
+	out[0] = (unsigned char)n;
+	memcpy(out + 1, s, n);
+}
+
+static OSErr pref_spec(const char* name, FSSpec* spec)
+{
+	short vref; long dir; Str255 pname; OSErr err;
+	err = FindFolder(kOnSystemDisk, kPreferencesFolderType, kCreateFolder, &vref, &dir);
+	if (err != noErr) return err;
+	c2pstr_n(pname, name);
+	return FSMakeFSSpec(vref, dir, pname, spec);
+}
+
+static long read_file(const char* name, void* buf, long max)
+{
+	FSSpec spec; short ref; long n = max;
+	if (pref_spec(name, &spec) != noErr) return -1;
+	if (FSpOpenDF(&spec, fsRdPerm, &ref) != noErr) return -1;
+	if (FSRead(ref, &n, buf) != noErr && n <= 0) n = -1;
+	FSClose(ref);
+	return n;
+}
+
+static int write_file(const char* name, const void* buf, long len, OSType type)
+{
+	FSSpec spec; short ref; long n = len; OSErr err;
+	err = pref_spec(name, &spec);
+	if (err != noErr && err != fnfErr) return -1;
+	if (err == fnfErr) FSpCreate(&spec, 'SSH7', type, smSystemScript);
+	if (FSpOpenDF(&spec, fsRdWrPerm, &ref) != noErr) return -1;
+	SetEOF(ref, 0);
+	err = FSWrite(ref, &n, buf);
+	FSClose(ref);
+	return err == noErr ? 0 : -1;
+}
+
+static int b64val(int c)
+{
+	if (c >= 'A' && c <= 'Z') return c - 'A';
+	if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+	if (c >= '0' && c <= '9') return c - '0' + 52;
+	if (c == '+') return 62;
+	if (c == '/') return 63;
+	return -1;
+}
+
+/* "ssh-ed25519 AAAAC3Nza... comment" -> raw 32-byte key */
+static int parse_pubkey(const char* line, uint8_t key[32], char* comment, size_t clen)
+{
+	uint8_t blob[64]; int bl = 0, acc = 0, bits = 0;
+	const char* p = line;
+	if (strncmp(p, "ssh-ed25519 ", 12) != 0) return 0;
+	p += 12;
+	while (*p && *p != ' ' && *p != '=' && bl < (int)sizeof(blob))
+	{
+		int v = b64val((unsigned char)*p++);
+		if (v < 0) return 0;
+		acc = (acc << 6) | v; bits += 6;
+		if (bits >= 8) { bits -= 8; blob[bl++] = (uint8_t)(acc >> bits); }
+	}
+	/* blob = string "ssh-ed25519" (4+11) + string key (4+32) = 51 bytes */
+	if (bl != 51 || blob[3] != 11 || memcmp(blob + 4, "ssh-ed25519", 11) != 0 || blob[18] != 32)
+		return 0;
+	memcpy(key, blob + 19, 32);
+	while (*p == '=') p++;
+	while (*p == ' ') p++;
+	if (comment) { strncpy(comment, p, clen - 1); comment[clen - 1] = 0; }
+	return 1;
+}
+
+#define CFG_FILE   "SevenTTY sshd"
+#define HKEY_FILE  "SevenTTY sshd host key"
+#define SEED_FILE  "SevenTTY random seed"
+
+static void load_config(void)
+{
+	static char text[4096];
+	long n;
+	char* line;
+
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.port = 22;
+	strcpy(cfg.user, "mac");
+
+	n = read_file(CFG_FILE, text, sizeof(text) - 1);
+	if (n > 0)
+	{
+		text[n] = 0;
+		line = text;
+		while (line && *line)
+		{
+			char* next = line;
+			while (*next && *next != '\r' && *next != '\n') next++;
+			if (*next) *next++ = 0; else next = NULL;
+
+			if (strncmp(line, "port ", 5) == 0) cfg.port = (unsigned short)atoi(line + 5);
+			else if (strncmp(line, "user ", 5) == 0) { strncpy(cfg.user, line + 5, sizeof(cfg.user) - 1); }
+			else if (strncmp(line, "password ", 9) == 0) { strncpy(cfg.password, line + 9, sizeof(cfg.password) - 1); }
+			else if (strncmp(line, "autostart ", 10) == 0) cfg.autostart = atoi(line + 10);
+			else if (strncmp(line, "key ", 4) == 0 && cfg.nkeys < MAX_KEYS)
+			{
+				if (parse_pubkey(line + 4, cfg.keys[cfg.nkeys], cfg.key_comment[cfg.nkeys],
+				                 sizeof(cfg.key_comment[0])))
+					cfg.nkeys++;
+			}
+			line = next;
+		}
+	}
+
+	cfg.have_hostkey = read_file(HKEY_FILE, cfg.hostkey, 32) == 32;
+}
+
+static void b64enc(const uint8_t* in, int n, char* out)
+{
+	static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	int i;
+	for (i = 0; i + 2 < n; i += 3)
+	{
+		*out++ = t[in[i] >> 2]; *out++ = t[((in[i] & 3) << 4) | (in[i+1] >> 4)];
+		*out++ = t[((in[i+1] & 15) << 2) | (in[i+2] >> 6)]; *out++ = t[in[i+2] & 63];
+	}
+	if (i < n)
+	{
+		*out++ = t[in[i] >> 2];
+		if (i + 1 < n) { *out++ = t[((in[i] & 3) << 4) | (in[i+1] >> 4)]; *out++ = t[(in[i+1] & 15) << 2]; }
+		else { *out++ = t[(in[i] & 3) << 4]; *out++ = '='; }
+		*out++ = '=';
+	}
+	*out = 0;
+}
+
+static int save_config(void)
+{
+	static char text[4096];
+	int i;
+	char* p = text;
+	p += sprintf(p, "port %u\r", (unsigned)cfg.port);
+	p += sprintf(p, "user %s\r", cfg.user);
+	if (cfg.password[0]) p += sprintf(p, "password %s\r", cfg.password);
+	p += sprintf(p, "autostart %d\r", cfg.autostart);
+	for (i = 0; i < cfg.nkeys; i++)
+	{
+		uint8_t blob[51]; char b64[80];
+		blob[0] = blob[1] = blob[2] = 0; blob[3] = 11; memcpy(blob + 4, "ssh-ed25519", 11);
+		blob[15] = blob[16] = blob[17] = 0; blob[18] = 32; memcpy(blob + 19, cfg.keys[i], 32);
+		b64enc(blob, 51, b64);
+		p += sprintf(p, "key ssh-ed25519 %s %s\r", b64, cfg.key_comment[i]);
+	}
+	return write_file(CFG_FILE, text, p - text, 'TEXT');
+}
+
+static void save_seed(void)
+{
+	uint8_t seed[32];
+	pool_random(seed, 32);
+	write_file(SEED_FILE, seed, 32, 'rand');
+}
+
+/* ------------------------------------------------------------------ */
+/* server state                                                        */
+/* ------------------------------------------------------------------ */
+
+static struct
+{
+	int running;            /* thread alive */
+	int stop;               /* ask thread to quit */
+	ThreadID tid;
+	EndpointRef listener, ep;
+	sshd_conn* conn;
+	char peer[32];
+
+	int session_idx;        /* SevenTTY session for this login, -1 = none */
+	int want_shell, want_exec, exec_mode, exec_running;
+	char exec_cmd[512];
+	int closed_pending;     /* connection ended, main thread must clean up */
+
+	uint8_t* tx; size_t tx_head, tx_len;    /* ring buffer */
+	uint8_t* rx; size_t rx_head, rx_len;    /* ring buffer */
+	uint8_t* tout; size_t tout_len;         /* linear */
+
+	int esc_state; int esc_num;             /* terminal input decoder */
+	unsigned long utf8_cp; int utf8_need;
+
+	char last_error[96];
+	long connections;
+} S = { 0, 0, kNoThreadID, kOTInvalidEndpointRef, kOTInvalidEndpointRef, NULL, "", -1 };
+
+static int in_dispatch;
+static void flush_output(void);
+
+static void set_error(const char* msg) { strncpy(S.last_error, msg, sizeof(S.last_error) - 1); }
+
+/* ---- engine callbacks (run in the server thread) ---- */
+
+static int cb_send(void* ctx, const uint8_t* b, size_t n)
+{
+	if (n > TX_SIZE - S.tx_len) { set_error("tx buffer overflow"); return -1; }
+	while (n > 0)
+	{
+		size_t tail = (S.tx_head + S.tx_len) % TX_SIZE;
+		size_t chunk = TX_SIZE - tail;
+		if (chunk > n) chunk = n;
+		memcpy(S.tx + tail, b, chunk);
+		S.tx_len += chunk; b += chunk; n -= chunk;
+	}
+	return 0;
+}
+
+static void cb_random(void* ctx, uint8_t* out, size_t n) { pool_random(out, n); }
+
+static int const_eq(const char* a, const char* b)
+{
+	size_t la = strlen(a), lb = strlen(b), i; unsigned char d = (la != lb);
+	for (i = 0; i < la && i < lb; i++) d |= (unsigned char)(a[i] ^ b[i]);
+	return d == 0;
+}
+
+static int cb_auth_password(void* ctx, const char* user, const char* pass)
+{
+	if (!cfg.password[0]) return 0;
+	return const_eq(user, cfg.user) & const_eq(pass, cfg.password);
+}
+
+static int cb_auth_pubkey(void* ctx, const char* user, const uint8_t pk[32])
+{
+	int i;
+	if (!const_eq(user, cfg.user)) return 0;
+	for (i = 0; i < cfg.nkeys; i++)
+		if (memcmp(pk, cfg.keys[i], 32) == 0) return 1;
+	return 0;
+}
+
+static int cb_on_pty(void* ctx, const char* term, uint32_t cols, uint32_t rows) { return 1; }
+static int cb_on_shell(void* ctx) { S.want_shell = 1; return 1; }
+static int cb_on_exec(void* ctx, const char* cmd)
+{
+	strncpy(S.exec_cmd, cmd, sizeof(S.exec_cmd) - 1);
+	S.exec_cmd[sizeof(S.exec_cmd) - 1] = 0;
+	S.want_exec = 1;
+	return 1;
+}
+static void cb_on_data(void* ctx, const uint8_t* d, size_t n)
+{
+	while (n > 0 && S.rx_len < RX_SIZE)
+	{
+		S.rx[(S.rx_head + S.rx_len) % RX_SIZE] = *d++;
+		S.rx_len++; n--;
+	}
+}
+static void cb_log(void* ctx, const char* msg)
+{
+	if (strncmp(msg, "disconnect: ", 12) == 0) set_error(msg + 12);
+}
+
+/* ------------------------------------------------------------------ */
+/* server thread                                                       */
+/* ------------------------------------------------------------------ */
+
+static void close_ep(EndpointRef* ep)
+{
+	if (*ep != kOTInvalidEndpointRef)
+	{
+		OTSetBlocking(*ep);
+		OTUnbind(*ep);
+		OTCloseProvider(*ep);
+		*ep = kOTInvalidEndpointRef;
+	}
+}
+
+static void serve_connection(void)
+{
+	static const sshd_callbacks cbs = {
+		NULL, cb_send, cb_random, cb_auth_password, cb_auth_pubkey,
+		cb_on_pty, cb_on_shell, cb_on_exec, NULL, cb_on_data, NULL, cb_log
+	};
+	uint8_t buf[2048];
+	int done = 0;
+
+	S.tx_head = S.tx_len = S.rx_head = S.rx_len = S.tout_len = 0;
+	S.esc_state = 0; S.utf8_need = 0;
+	S.conn = sshd_new(&cbs, cfg.hostkey);
+	if (!S.conn) { set_error("out of memory"); return; }
+	S.connections++;
+	sshd_start(S.conn);
+
+	while (!done && !S.stop)
+	{
+		OTFlags flags = 0;
+		OTResult r;
+
+		/* send what the engine produced */
+		while (S.tx_len > 0)
+		{
+			size_t chunk = TX_SIZE - S.tx_head;
+			if (chunk > S.tx_len) chunk = S.tx_len;
+			r = OTSnd(S.ep, S.tx + S.tx_head, chunk, 0);
+			if (r > 0) { S.tx_head = (S.tx_head + r) % TX_SIZE; S.tx_len -= r; }
+			else if (r == kOTFlowErr || r == kOTNoDataErr || r == 0) break;
+			else if (r == kOTLookErr) break;
+			else { done = 1; break; }
+		}
+
+		if (sshd_is_closed(S.conn) && S.tx_len == 0) break;
+
+		/* receive */
+		r = OTRcv(S.ep, buf, sizeof(buf), &flags);
+		if (r > 0)
+		{
+			sshd_mac_entropy(&r, sizeof(r));
+			if (sshd_feed(S.conn, buf, (size_t)r) < 0)
+			{
+				/* flush a final DISCONNECT message, then stop */
+				continue;
+			}
+		}
+		else if (r == kOTLookErr)
+		{
+			OTResult ev = OTLook(S.ep);
+			if (ev == T_ORDREL) { OTRcvOrderlyDisconnect(S.ep); done = 1; }
+			else if (ev == T_DISCONNECT) { OTRcvDisconnect(S.ep, NULL); done = 1; }
+		}
+		else if (r != kOTNoDataErr && r != 0)
+		{
+			done = 1;
+		}
+
+		YieldToAnyThread();
+	}
+
+	OTSndOrderlyDisconnect(S.ep);
+	sshd_free(S.conn);
+	S.conn = NULL;
+	S.closed_pending = 1;
+}
+
+
+static pascal void* server_thread(void* arg)
+{
+	OSStatus err;
+	InetAddress addr;
+	TBind req;
+
+	S.listener = OTOpenEndpoint(OTCreateConfiguration(kTCPName), 0, NULL, &err);
+	if (err != noErr) { set_error("could not open TCP endpoint"); goto out; }
+
+	OTSetBlocking(S.listener);
+	OTInitInetAddress(&addr, cfg.port, kOTAnyInetAddress);
+	req.addr.buf = (UInt8*)&addr;
+	req.addr.len = sizeof(addr);
+	req.addr.maxlen = sizeof(addr);
+	req.qlen = 1;
+	err = OTBind(S.listener, &req, NULL);
+	if (err != noErr) { set_error("could not bind port (in use?)"); goto out; }
+	OTSetNonBlocking(S.listener);
+	S.last_error[0] = 0;
+
+	while (!S.stop)
+	{
+		TCall call;
+		InetAddress caddr;
+		OSStatus lerr;
+
+		memset(&call, 0, sizeof(call));
+		call.addr.buf = (UInt8*)&caddr;
+		call.addr.maxlen = sizeof(caddr);
+
+		lerr = OTListen(S.listener, &call);
+		if (lerr == kOTNoDataErr) { YieldToAnyThread(); continue; }
+		if (lerr == kOTLookErr)
+		{
+			OTResult ev = OTLook(S.listener);
+			if (ev == T_DISCONNECT) OTRcvDisconnect(S.listener, NULL);
+			YieldToAnyThread();
+			continue;
+		}
+		if (lerr != noErr) { YieldToAnyThread(); continue; }
+
+		sshd_mac_entropy(&caddr, sizeof(caddr));
+
+		/* only one login at a time */
+		if (S.session_idx >= 0 || S.closed_pending)
+		{
+			OTSndDisconnect(S.listener, &call);
+			continue;
+		}
+
+		S.ep = OTOpenEndpoint(OTCreateConfiguration(kTCPName), 0, NULL, &err);
+		if (err != noErr) { OTSndDisconnect(S.listener, &call); continue; }
+
+		OTSetBlocking(S.listener);
+		err = OTAccept(S.listener, S.ep, &call);
+		OTSetNonBlocking(S.listener);
+		if (err != noErr)
+		{
+			OTCloseProvider(S.ep);
+			S.ep = kOTInvalidEndpointRef;
+			continue;
+		}
+		OTSetNonBlocking(S.ep);
+
+		{
+			unsigned long ip = caddr.fHost;
+			snprintf(S.peer, sizeof(S.peer), "%lu.%lu.%lu.%lu",
+			         (ip >> 24) & 255, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
+		}
+
+		serve_connection();
+
+		OTCloseProvider(S.ep);
+		S.ep = kOTInvalidEndpointRef;
+	}
+
+out:
+	close_ep(&S.listener);
+	S.running = 0;
+	return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* main thread                                                         */
+/* ------------------------------------------------------------------ */
+
+static int buffers_ok(void)
+{
+	if (!S.tx)   S.tx = (uint8_t*)NewPtr(TX_SIZE);
+	if (!S.rx)   S.rx = (uint8_t*)NewPtr(RX_SIZE);
+	if (!S.tout) S.tout = (uint8_t*)NewPtr(TOUT_SIZE);
+	return S.tx && S.rx && S.tout;
+}
+
+static int make_hostkey(void)
+{
+	int i;
+	UnsignedWide us;
+	/* stir with scheduling jitter before creating a long-lived key */
+	for (i = 0; i < 512; i++)
+	{
+		YieldToAnyThread();
+		Microseconds(&us);
+		sshd_mac_entropy(&us, sizeof(us));
+	}
+	pool_random(cfg.hostkey, 32);
+	if (write_file(HKEY_FILE, cfg.hostkey, 32, 'skey') != 0) return 0;
+	cfg.have_hostkey = 1;
+	return 1;
+}
+
+static int server_start(void)
+{
+	OSErr err;
+	if (S.running) return 1;
+	if (!buffers_ok()) { set_error("out of memory"); return 0; }
+	if (!cfg.have_hostkey && !make_hostkey()) { set_error("could not save host key"); return 0; }
+	S.stop = 0;
+	S.running = 1;
+	err = NewThread(kCooperativeThread, server_thread, NULL, THREAD_STACK,
+	                kCreateIfNeeded, NULL, &S.tid);
+	if (err != noErr) { S.running = 0; set_error("could not create thread"); return 0; }
+	save_seed();
+	return 1;
+}
+
+static void server_stop(void)
+{
+	long t0 = TickCount();
+	if (!S.running) return;
+	S.stop = 1;
+	if (S.conn) sshd_disconnect(S.conn, "server shutting down");
+	while (S.running && TickCount() - t0 < 300) YieldToAnyThread();
+	S.tid = kNoThreadID;
+}
+
+/* push one decoded Mac Roman key into the shell */
+static void deliver_key(int c)
+{
+	if (S.session_idx < 0) return;
+	shell_input(S.session_idx, (unsigned char)c, 0, 0);
+}
+
+/* terminal input bytes (UTF-8 + VT100 escapes) -> Mac key codes */
+static int decode_byte(unsigned char b)
+{
+	/* returns a key code, -1 for "need more", -2 for "ignore" */
+	if (S.utf8_need > 0)
+	{
+		if ((b & 0xC0) != 0x80) { S.utf8_need = 0; return '?'; }
+		S.utf8_cp = (S.utf8_cp << 6) | (b & 0x3F);
+		if (--S.utf8_need > 0) return -1;
+		return shell_unicode_to_macroman(S.utf8_cp);
+	}
+	switch (S.esc_state)
+	{
+	case 1:
+		if (b == '[') { S.esc_state = 2; S.esc_num = 0; return -1; }
+		if (b == 'O') { S.esc_state = 3; return -1; }
+		S.esc_state = 0;
+		return b;                 /* lost ESC; deliver the char */
+	case 2:
+		if (b >= '0' && b <= '9') { S.esc_num = S.esc_num * 10 + (b - '0'); return -1; }
+		if (b == ';') return -1;
+		S.esc_state = 0;
+		switch (b)
+		{
+		case 'A': return 0x1E;  /* up */
+		case 'B': return 0x1F;  /* down */
+		case 'C': return 0x1D;  /* right */
+		case 'D': return 0x1C;  /* left */
+		case 'H': return 0x01;  /* home */
+		case 'F': return 0x04;  /* end */
+		case '~':
+			if (S.esc_num == 1 || S.esc_num == 7) return 0x01;
+			if (S.esc_num == 4 || S.esc_num == 8) return 0x04;
+			if (S.esc_num == 3) return 0x7F;  /* forward delete */
+			return -2;
+		}
+		return -2;
+	case 3:
+		S.esc_state = 0;
+		switch (b)
+		{
+		case 'A': return 0x1E; case 'B': return 0x1F;
+		case 'C': return 0x1D; case 'D': return 0x1C;
+		case 'H': return 0x01; case 'F': return 0x04;
+		}
+		return -2;
+	}
+	if (b == 0x1B) { S.esc_state = 1; return -1; }
+	if (b == 0x7F) return 0x08;           /* terminals send DEL for backspace */
+	if (b == 0x05) return 0x04;           /* ctrl-E = end of line */
+	if (b == '\n') return -2;             /* CR is the line ending */
+	if (b >= 0xC0 && b < 0xE0) { S.utf8_cp = b & 0x1F; S.utf8_need = 1; return -1; }
+	if (b >= 0xE0 && b < 0xF0) { S.utf8_cp = b & 0x0F; S.utf8_need = 2; return -1; }
+	if (b >= 0xF0) { S.utf8_cp = b & 0x07; S.utf8_need = 3; return -1; }
+	if (b >= 0x80) return -2;
+	return b;
+}
+
+int sshd_mac_getkey(int session_idx)
+{
+	flush_output();
+	while (session_idx == S.session_idx && S.rx_len > 0)
+	{
+		unsigned char b = S.rx[S.rx_head];
+		int k;
+		S.rx_head = (S.rx_head + 1) % RX_SIZE;
+		S.rx_len--;
+		k = decode_byte(b);
+		if (k >= 0) return k;
+	}
+	return -1;
+}
+
+int sshd_mac_active(void) { return S.conn != NULL || S.closed_pending; }
+
+int sshd_mac_is_remote(int session_idx)
+{
+	return session_idx >= 0 && session_idx == S.session_idx;
+}
+
+/* move buffered shell output into the SSH channel */
+static void flush_output(void)
+{
+	size_t free_tx, n;
+	if (!S.conn || S.tout_len == 0) return;
+	free_tx = TX_SIZE - S.tx_len;
+	if (free_tx < TX_RESERVE) return;
+	n = sshd_write(S.conn, S.tout, S.tout_len);
+	if (n > 0)
+	{
+		memmove(S.tout, S.tout + n, S.tout_len - n);
+		S.tout_len -= n;
+	}
+}
+
+void sshd_mac_output(int session_idx, const char* utf8, size_t len)
+{
+	long t0;
+	if (session_idx != S.session_idx || session_idx < 0) return;
+	t0 = TickCount();
+	while (len > 0)
+	{
+		size_t room = TOUT_SIZE - S.tout_len, n = len < room ? len : room;
+		if (!S.conn) return;  /* connection gone: drop */
+		if (n > 0)
+		{
+			memcpy(S.tout + S.tout_len, utf8, n);
+			S.tout_len += n; utf8 += n; len -= n;
+			t0 = TickCount();
+		}
+		flush_output();
+		if (len > 0)
+		{
+			/* backpressure: let the server thread send */
+			YieldToAnyThread();
+			if (TickCount() - t0 > 60 * 30) return; /* stuck 30 s: give up */
+		}
+	}
+}
+
+static int pick_window(void)
+{
+	if (num_windows > 0 && windows[active_window].in_use) return active_window;
+	{
+		int i;
+		for (i = 0; i < MAX_WINDOWS; i++) if (windows[i].in_use) return i;
+	}
+	return new_window();
+}
+
+static void open_remote_session(int exec_mode)
+{
+	int wid = pick_window();
+	int idx;
+	if (wid < 0) { sshd_disconnect(S.conn, "could not open a window"); return; }
+
+	shell_next_session_remote(exec_mode ? 2 : 1);
+	idx = new_session(&windows[wid], SESSION_LOCAL);
+	shell_next_session_remote(0);
+	if (idx < 0) { sshd_disconnect(S.conn, "no free session"); return; }
+	S.session_idx = idx;
+	snprintf(sessions[idx].tab_label, sizeof(sessions[idx].tab_label),
+	         "ssh %s", S.peer);
+	windows[wid].needs_redraw = 1;
+}
+
+void sshd_mac_idle(void)
+{
+	int idx = S.session_idx;
+
+	if (!S.running && !S.closed_pending) return;
+
+	if (S.conn && sshd_is_authenticated(S.conn))
+	{
+		if (S.want_shell && idx < 0)
+		{
+			S.want_shell = 0;
+			S.exec_mode = 0;
+			open_remote_session(0);   /* shell_init prints banner + prompt */
+		}
+		else if (S.want_exec && idx < 0)
+		{
+			S.want_exec = 0;
+			S.exec_mode = 1;
+			open_remote_session(1);
+			if (S.session_idx >= 0)
+			{
+				S.exec_running = 1;
+				in_dispatch = 1;
+				shell_run_command(S.session_idx, S.exec_cmd);
+				in_dispatch = 0;
+			}
+		}
+	}
+	idx = S.session_idx;
+
+	/* the shell tab was closed ("exit" or by the user) */
+	if (idx >= 0 && !sessions[idx].in_use)
+	{
+		S.session_idx = -1;
+		if (S.conn) { flush_output(); sshd_exit(S.conn, 0); }
+		idx = -1;
+	}
+
+	/* keystrokes from the client */
+	if (idx >= 0 && !in_dispatch && !S.exec_mode)
+	{
+		int k, budget = 64;
+		in_dispatch = 1;
+		while (budget-- > 0 && S.session_idx >= 0 && (k = sshd_mac_getkey(S.session_idx)) >= 0)
+			deliver_key(k);
+		in_dispatch = 0;
+	}
+
+	flush_output();
+
+	/* exec finished (including background workers like wget) */
+	if (S.exec_mode && S.exec_running && S.session_idx >= 0 &&
+	    sessions[S.session_idx].worker_mode == WORKER_NONE && !in_dispatch)
+	{
+		int sid = S.session_idx;
+		S.exec_running = 0;
+		flush_output();
+		if (S.tout_len == 0 && S.conn)
+		{
+			sshd_exit(S.conn, 0);
+			S.session_idx = -1;
+			close_session(sid);
+		}
+		else S.exec_running = 1;  /* try again next idle */
+	}
+
+	/* connection ended */
+	if (S.closed_pending)
+	{
+		S.closed_pending = 0;
+		save_seed();
+		if (S.session_idx >= 0)
+		{
+			int sid = S.session_idx;
+			S.session_idx = -1;
+			if (sessions[sid].in_use)
+			{
+				shell_write(sid, "\r\n[ssh connection closed]\r\n");
+				close_session(sid);
+			}
+		}
+		S.want_shell = S.want_exec = S.exec_mode = S.exec_running = 0;
+	}
+}
+
+void sshd_mac_init(void)
+{
+	long n;
+	uint8_t seed[32];
+	UnsignedWide us;
+	unsigned long secs;
+
+	/* seed the pool: previous seed file + clocks */
+	n = read_file(SEED_FILE, seed, 32);
+	if (n > 0) sshd_mac_entropy(seed, (size_t)n);
+	GetDateTime(&secs);
+	Microseconds(&us);
+	sshd_mac_entropy(&secs, sizeof(secs));
+	sshd_mac_entropy(&us, sizeof(us));
+	{
+		long t = TickCount();
+		sshd_mac_entropy(&t, sizeof(t));
+	}
+
+	load_config();
+	if (cfg.autostart && (cfg.password[0] || cfg.nkeys > 0)) server_start();
+}
+
+void sshd_mac_shutdown(void)
+{
+	server_stop();
+	if (pool_samples > 0) save_seed();
+}
+
+/* ------------------------------------------------------------------ */
+/* "sshd" shell command                                                */
+/* ------------------------------------------------------------------ */
+
+static void out(int idx, const char* s) { shell_write(idx, s); }
+
+static void print_status(int idx)
+{
+	char line[160];
+	char fp[64];
+	snprintf(line, sizeof(line), "sshd: %s on port %u%s\r\n",
+	         S.running ? "running" : "stopped", (unsigned)cfg.port,
+	         S.conn ? (sshd_is_authenticated(S.conn) ? ", client logged in" : ", client connecting") : "");
+	out(idx, line);
+	snprintf(line, sizeof(line), "  user: %s   password: %s   keys: %d   autostart: %s\r\n",
+	         cfg.user, cfg.password[0] ? "set" : "none", cfg.nkeys, cfg.autostart ? "on" : "off");
+	out(idx, line);
+	if (cfg.have_hostkey)
+	{
+		sshd_fingerprint(cfg.hostkey, fp);
+		snprintf(line, sizeof(line), "  host key: ED25519 %s\r\n", fp);
+		out(idx, line);
+	}
+	if (S.connections)
+	{
+		snprintf(line, sizeof(line), "  connections since launch: %ld (last from %s)\r\n", S.connections, S.peer);
+		out(idx, line);
+	}
+	if (S.last_error[0])
+	{
+		snprintf(line, sizeof(line), "  last error: %s\r\n", S.last_error);
+		out(idx, line);
+	}
+}
+
+static void usage(int idx)
+{
+	out(idx, "usage: sshd start | stop | status\r\n"
+	         "       sshd password <pw>      set login password (\"sshd password -\" disables)\r\n"
+	         "       sshd user <name>        set login user name (default: mac)\r\n"
+	         "       sshd port <n>           set TCP port (default: 22)\r\n"
+	         "       sshd addkey ssh-ed25519 AAAA... [comment]\r\n"
+	         "       sshd keys | delkey <n>  list / remove authorized keys\r\n"
+	         "       sshd autostart on|off   start the server when SevenTTY launches\r\n"
+	         "       sshd seed <text>        mix extra randomness into the pool\r\n"
+	         "       sshd hostkey            show the public host key\r\n");
+}
+
+void sshd_mac_command(int idx, int argc, char* argv[])
+{
+	const char* sub = argc > 1 ? argv[1] : "status";
+
+	if (strcmp(sub, "status") == 0) print_status(idx);
+	else if (strcmp(sub, "start") == 0)
+	{
+		if (!cfg.password[0] && cfg.nkeys == 0)
+		{
+			out(idx, "sshd: set a password or add a key first (sshd password ... / sshd addkey ...)\r\n");
+			return;
+		}
+		if (!cfg.have_hostkey) out(idx, "sshd: generating host key...\r\n");
+		if (server_start())
+		{
+			long t0 = TickCount();
+			while (TickCount() - t0 < 30) YieldToAnyThread(); /* let it bind */
+		}
+		print_status(idx);
+	}
+	else if (strcmp(sub, "stop") == 0)
+	{
+		if (sshd_mac_is_remote(idx)) { out(idx, "sshd: refusing to stop from inside the ssh session\r\n"); return; }
+		server_stop();
+		print_status(idx);
+	}
+	else if (strcmp(sub, "password") == 0 && argc > 2)
+	{
+		if (strcmp(argv[2], "-") == 0) cfg.password[0] = 0;
+		else { strncpy(cfg.password, argv[2], sizeof(cfg.password) - 1); cfg.password[sizeof(cfg.password) - 1] = 0; }
+		save_config();
+		out(idx, cfg.password[0] ? "sshd: password set\r\n" : "sshd: password login disabled\r\n");
+	}
+	else if (strcmp(sub, "user") == 0 && argc > 2)
+	{
+		strncpy(cfg.user, argv[2], sizeof(cfg.user) - 1); cfg.user[sizeof(cfg.user) - 1] = 0;
+		save_config();
+		out(idx, "sshd: user set\r\n");
+	}
+	else if (strcmp(sub, "port") == 0 && argc > 2)
+	{
+		int p = atoi(argv[2]);
+		if (p <= 0 || p > 65535) { out(idx, "sshd: bad port\r\n"); return; }
+		cfg.port = (unsigned short)p;
+		save_config();
+		out(idx, S.running ? "sshd: port saved; restart the server to use it\r\n" : "sshd: port saved\r\n");
+	}
+	else if (strcmp(sub, "autostart") == 0 && argc > 2)
+	{
+		cfg.autostart = strcmp(argv[2], "on") == 0;
+		save_config();
+		out(idx, cfg.autostart ? "sshd: autostart on\r\n" : "sshd: autostart off\r\n");
+	}
+	else if (strcmp(sub, "addkey") == 0 && argc > 3)
+	{
+		char line[600];
+		int i;
+		snprintf(line, sizeof(line), "%s %s", argv[2], argv[3]);
+		for (i = 4; i < argc; i++) { strncat(line, " ", sizeof(line) - strlen(line) - 1); strncat(line, argv[i], sizeof(line) - strlen(line) - 1); }
+		if (cfg.nkeys >= MAX_KEYS) { out(idx, "sshd: too many keys\r\n"); return; }
+		if (!parse_pubkey(line, cfg.keys[cfg.nkeys], cfg.key_comment[cfg.nkeys], sizeof(cfg.key_comment[0])))
+		{
+			out(idx, "sshd: not an ssh-ed25519 public key\r\n");
+			return;
+		}
+		cfg.nkeys++;
+		save_config();
+		out(idx, "sshd: key added\r\n");
+	}
+	else if (strcmp(sub, "keys") == 0)
+	{
+		int i; char line[96];
+		if (cfg.nkeys == 0) out(idx, "sshd: no authorized keys\r\n");
+		for (i = 0; i < cfg.nkeys; i++)
+		{
+			snprintf(line, sizeof(line), "  %d: ssh-ed25519 %s\r\n", i + 1, cfg.key_comment[i][0] ? cfg.key_comment[i] : "(no comment)");
+			out(idx, line);
+		}
+	}
+	else if (strcmp(sub, "delkey") == 0 && argc > 2)
+	{
+		int k = atoi(argv[2]) - 1;
+		if (k < 0 || k >= cfg.nkeys) { out(idx, "sshd: no such key\r\n"); return; }
+		memmove(cfg.keys[k], cfg.keys[k + 1], (cfg.nkeys - k - 1) * 32);
+		memmove(cfg.key_comment[k], cfg.key_comment[k + 1], (cfg.nkeys - k - 1) * sizeof(cfg.key_comment[0]));
+		cfg.nkeys--;
+		save_config();
+		out(idx, "sshd: key removed\r\n");
+	}
+	else if (strcmp(sub, "seed") == 0 && argc > 2)
+	{
+		int i;
+		for (i = 2; i < argc; i++) sshd_mac_entropy(argv[i], strlen(argv[i]));
+		save_seed();
+		out(idx, "sshd: entropy added\r\n");
+	}
+	else if (strcmp(sub, "hostkey") == 0)
+	{
+		char line[128];
+		if (!cfg.have_hostkey) { out(idx, "sshd: no host key yet (run sshd start)\r\n"); return; }
+		sshd_public_key_line(cfg.hostkey, line);
+		out(idx, line);
+		out(idx, "\r\n");
+	}
+	else usage(idx);
+}
