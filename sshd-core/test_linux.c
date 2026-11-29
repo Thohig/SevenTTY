@@ -18,7 +18,7 @@ static char line[256]; static int line_len;
 static size_t big_left, big_pos; static uint8_t trusted_pk[32]; static int have_trusted;
 
 /* receive ring like sshd_mac.c: the engine must never overflow it */
-#define RING 4096
+#define RING 32768
 static uint8_t ring[RING]; static size_t ring_head, ring_len;
 static int sink_mode, got_eof; static size_t sink_count; static sha256_ctx sink_h;
 static void shell_bytes(const uint8_t *d, size_t n);

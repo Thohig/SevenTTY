@@ -19,6 +19,10 @@ void sshd_mac_output(int session_idx, const char* utf8, size_t len);
    returns a Mac Roman key code for a remote session, or -1 if none */
 int  sshd_mac_getkey(int session_idx);
 int  sshd_mac_is_remote(int session_idx);
+/* stdin of an exec command ("ssh mac 'rx file' < file"): copies up to max
+   bytes, returns the count, 0 = nothing yet, -1 = end of input,
+   -2 = this session has no stdin (not an ssh exec), -3 = connection lost */
+int  sshd_mac_stdin(int session_idx, unsigned char* buf, size_t max);
 
 /* the "sshd" shell command */
 void sshd_mac_command(int session_idx, int argc, char* argv[]);

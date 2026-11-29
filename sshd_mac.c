@@ -36,7 +36,7 @@
 
 #define TX_SIZE      65536u   /* encrypted bytes waiting for OTSnd */
 #define TX_RESERVE   24576u   /* free tx space required before sshd_write */
-#define RX_SIZE      4096u    /* client keystrokes waiting for the shell */
+#define RX_SIZE      32768u   /* client keystrokes or stdin waiting for the shell */
 #define TOUT_SIZE    8192u    /* shell output waiting for the channel */
 #define THREAD_STACK (96 * 1024)
 
@@ -381,6 +381,7 @@ static struct
 	int want_shell, want_exec, exec_mode, exec_running;
 	char exec_cmd[512];
 	int closed_pending;     /* connection ended, main thread must clean up */
+	int stdin_eof;          /* client sent EOF on the channel (end of stdin) */
 
 	uint8_t* tx; size_t tx_head, tx_len;    /* ring buffer */
 	uint8_t* rx; size_t rx_head, rx_len;    /* ring buffer */
@@ -477,6 +478,7 @@ static void cb_on_data(void* ctx, const uint8_t* d, size_t n)
 		S.rx_len++; n--;
 	}
 }
+static void cb_on_eof(void* ctx) { S.stdin_eof = 1; }
 static void cb_log(void* ctx, const char* msg)
 {
 	sshd_log("core: %s", msg);
@@ -502,7 +504,7 @@ static void serve_connection(void)
 {
 	static const sshd_callbacks cbs = {
 		NULL, cb_send, cb_random, cb_auth_password, cb_auth_pubkey,
-		cb_on_pty, cb_on_shell, cb_on_exec, NULL, cb_on_data, NULL, cb_log
+		cb_on_pty, cb_on_shell, cb_on_exec, NULL, cb_on_data, cb_on_eof, cb_log
 	};
 	uint8_t buf[2048];
 	int done = 0;
@@ -512,6 +514,7 @@ static void serve_connection(void)
 
 	S.tx_head = S.tx_len = S.rx_head = S.rx_len = S.tout_len = 0;
 	S.esc_state = 0; S.utf8_need = 0;
+	S.stdin_eof = 0;
 	S.conn = sshd_new(&cbs, cfg.hostkey);
 	if (!S.conn) { set_error("out of memory"); return; }
 	/* the client may never have more in flight than S.rx can hold;
@@ -847,6 +850,25 @@ int sshd_mac_getkey(int session_idx)
 		if (k >= 0) return k;
 	}
 	return -1;
+}
+
+int sshd_mac_stdin(int session_idx, unsigned char* buf, size_t max)
+{
+	size_t n = 0;
+	if (session_idx < 0 || session_idx != S.session_idx || !S.exec_mode) return -2;
+	if (!S.conn) return -3;
+	while (n < max && S.rx_len > 0)
+	{
+		size_t chunk = RX_SIZE - S.rx_head;
+		if (chunk > S.rx_len) chunk = S.rx_len;
+		if (chunk > max - n) chunk = max - n;
+		memcpy(buf + n, S.rx + S.rx_head, chunk);
+		S.rx_head = (S.rx_head + chunk) % RX_SIZE;
+		S.rx_len -= chunk;
+		n += chunk;
+	}
+	if (n > 0) { sshd_consumed(S.conn, n); return (int)n; }
+	return S.stdin_eof ? -1 : 0;
 }
 
 int sshd_mac_active(void) { return S.conn != NULL || S.closed_pending; }

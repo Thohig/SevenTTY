@@ -12,6 +12,7 @@
 #include "shell.h"
 #include "sshd_mac.h"
 #include "macbinary.h"
+#include "binhex.h"
 #include "console.h"
 #include "debug.h"
 #include "net.h"
@@ -8583,6 +8584,392 @@ static void cmd_ext(int idx, int argc, char* argv[])
 }
 
 /* ------------------------------------------------------------------ */
+/* debinhex, and stdin over ssh: rx, unbin -, debinhex -              */
+/* ------------------------------------------------------------------ */
+
+/* Writes a BinHex file into a new Mac file. The file is created when the
+   header has been checked, in folder (vref, dirid), named after the
+   header unless a name was given. */
+struct hqx_out
+{
+	int idx;
+	short vref; long dirid;
+	char name[32];            /* "" = take the name from the header */
+	FSSpec spec;
+	short df, rf;
+	int created;
+	binhex_info info;
+};
+
+static int hqx_on_header(void* ctx, const binhex_info* info)
+{
+	struct hqx_out* o = (struct hqx_out*)ctx;
+	Str255 pname;
+	OSErr e;
+	int i, l;
+
+	o->info = *info;
+	if (!o->name[0]) copy_cstr_trunc(o->name, sizeof(o->name), info->name);
+	l = strlen(o->name);
+	for (i = 0; i < l; i++) if (o->name[i] == ':') o->name[i] = '-';
+	pname[0] = (unsigned char)l;
+	memcpy(pname + 1, o->name, l);
+
+	e = FSMakeFSSpec(o->vref, o->dirid, pname, &o->spec);
+	if (e == noErr) { printf_s(o->idx, "debinhex: '%s' already exists\r\n", o->name); return 1; }
+	if (e != fnfErr || l == 0) { vt_write(o->idx, "debinhex: bad target name\r\n"); return 1; }
+	if (FSpCreate(&o->spec, info->creator, info->type, smSystemScript) != noErr)
+	{
+		vt_write(o->idx, "debinhex: cannot create file\r\n");
+		return 1;
+	}
+	o->created = 1;
+	if (FSpOpenDF(&o->spec, fsRdWrPerm, &o->df) != noErr) o->df = 0;
+	if (o->df && info->rsrc_len > 0 && FSpOpenRF(&o->spec, fsRdWrPerm, &o->rf) != noErr) o->rf = 0;
+	if (!o->df || (info->rsrc_len > 0 && !o->rf))
+	{
+		vt_write(o->idx, "debinhex: cannot open the new file\r\n");
+		return 1;   /* hqx_done closes what was opened and deletes the file */
+	}
+	return 0;
+}
+
+static int hqx_on_fork(void* ctx, int fork, const unsigned char* data, unsigned long len)
+{
+	struct hqx_out* o = (struct hqx_out*)ctx;
+	short ref = fork ? o->rf : o->df;
+	long n = (long)len;
+	if (!ref) return 1;
+	return FSWrite(ref, &n, data) != noErr || n != (long)len;
+}
+
+/* close the forks; on success set the Finder info, else delete the file */
+static void hqx_done(struct hqx_out* o, const binhex_dec* d, int ok)
+{
+	if (o->df) FSClose(o->df);
+	if (o->rf) FSClose(o->rf);
+	o->df = o->rf = 0;
+	if (ok)
+	{
+		FInfo fi;
+		if (FSpGetFInfo(&o->spec, &fi) == noErr)
+		{
+			fi.fdType = o->info.type;
+			fi.fdCreator = o->info.creator;
+			/* as unbin: no kHasBeenInited / kIsOnDesk, Finder places it */
+			fi.fdFlags = (unsigned short)(o->info.finder_flags & ~(0x0100 | 0x0001));
+			fi.fdLocation.h = fi.fdLocation.v = 0;
+			fi.fdFldr = 0;
+			FSpSetFInfo(&o->spec, &fi);
+		}
+		printf_s(o->idx, "%s: data %lu + rsrc %lu bytes, type '%.4s' creator '%.4s'\r\n",
+		         o->name, o->info.data_len, o->info.rsrc_len,
+		         (char*)&o->info.type, (char*)&o->info.creator);
+		return;
+	}
+	if (o->created) FSpDelete(&o->spec);
+	o->created = 0;
+	if (d && d->err && strcmp(d->err, "stopped") != 0)
+		printf_s(o->idx, "debinhex: %s, nothing created\r\n", d->err);
+}
+
+static void hqx_begin(struct hqx_out* o, binhex_dec* d, int idx, short vref, long dirid, const char* name)
+{
+	binhex_callbacks cb;
+	memset(o, 0, sizeof(*o));
+	o->idx = idx;
+	o->vref = vref;
+	o->dirid = dirid;
+	if (name) copy_cstr_trunc(o->name, sizeof(o->name), name);
+	cb.ctx = o;
+	cb.on_header = hqx_on_header;
+	cb.on_fork = hqx_on_fork;
+	bh_init(d, &cb);
+}
+
+/* debinhex <file.hqx> [name]: like unbin, but for BinHex 4.0 */
+static void cmd_debinhex_file(int idx, int argc, char* argv[])
+{
+	FSSpec in_spec;
+	short in_ref;
+	static unsigned char buf[4096];
+	static struct hqx_out o;
+	static binhex_dec d;
+	int r = 0;
+
+	if (resolve_path(idx, argv[1], &in_spec) != noErr) { vt_write(idx, "debinhex: file not found\r\n"); return; }
+	if (FSpOpenDF(&in_spec, fsRdPerm, &in_ref) != noErr) { vt_write(idx, "debinhex: cannot open file\r\n"); return; }
+
+	hqx_begin(&o, &d, idx, in_spec.vRefNum, in_spec.parID, argc > 2 ? argv[2] : NULL);
+	while (r == 0)
+	{
+		long n = sizeof(buf);
+		OSErr e = FSRead(in_ref, &n, buf);
+		if (n > 0) r = bh_feed(&d, buf, (unsigned long)n);
+		if (r == 0 && e == eofErr) { r = bh_finish(&d); break; }
+		if (r == 0 && e != noErr) { d.err = "read error"; r = -1; }
+	}
+	FSClose(in_ref);
+	hqx_done(&o, &d, r == 1);
+}
+
+/* stdin receiver: a worker thread, because data arrives while sshd runs */
+enum { RX_RAW, RX_UNBIN, RX_HQX };
+#define RX_TEMP_NAME "SevenTTY stdin.tmp"
+static char rx_temp_path[300];  /* RX_UNBIN: the temp file, maybe with a folder path */
+
+static struct
+{
+	int mode;
+	FSSpec spec;              /* RX_RAW / RX_UNBIN: the file being written */
+	short ref;
+	unsigned long bytes;
+	char unbin_name[32];      /* RX_UNBIN: optional name for the result */
+	struct hqx_out hqx;       /* RX_HQX */
+	binhex_dec dec;
+} rxs;                        /* sshd serves one login at a time */
+
+static void* rx_worker_thread(void* arg)
+{
+	int idx = (int)(long)arg;
+	struct session* s = &sessions[idx];
+	static unsigned char buf[4096];
+	const char* err = NULL;
+	int done = 0, hqx_r = 0;
+
+	while (!done)
+	{
+		int n;
+		if (s->thread_command == EXIT || !s->in_use) { err = "cancelled"; break; }
+		n = sshd_mac_stdin(idx, buf, sizeof(buf));
+		if (n == 0) { YieldToAnyThread(); continue; }
+		if (n == -1) break;                                  /* end of input */
+		if (n < 0) { err = "connection lost"; break; }
+
+		rxs.bytes += (unsigned long)n;
+		if (rxs.mode == RX_HQX)
+		{
+			hqx_r = bh_feed(&rxs.dec, buf, (unsigned long)n);
+			if (hqx_r < 0) done = 1;
+			/* on 1 (complete) keep reading: the client waits until we take all of stdin */
+		}
+		else
+		{
+			long w = n;
+			if (FSWrite(rxs.ref, &w, buf) != noErr || w != n) { err = "write failed (disk full?)"; break; }
+		}
+	}
+
+	if (rxs.mode == RX_HQX)
+	{
+		if (!err && hqx_r == 0) hqx_r = bh_finish(&rxs.dec);
+		if (err && !rxs.dec.err) rxs.dec.err = err;
+		if (s->in_use) hqx_done(&rxs.hqx, &rxs.dec, !err && hqx_r == 1);
+		else hqx_done(&rxs.hqx, NULL, 0);
+	}
+	else
+	{
+		FSClose(rxs.ref);
+		if (err)
+		{
+			FSpDelete(&rxs.spec);
+			if (s->in_use) printf_s(idx, "rx: %s, nothing created\r\n", err);
+		}
+		else if (rxs.mode == RX_RAW)
+		{
+			if (s->in_use) printf_s(idx, "%.*s: %lu bytes\r\n", rxs.spec.name[0], (char*)rxs.spec.name + 1, rxs.bytes);
+		}
+		else
+		{
+			char* uargv[3];
+			uargv[0] = "unbin";
+			uargv[1] = rx_temp_path;
+			uargv[2] = rxs.unbin_name;
+			if (s->in_use) cmd_unbin(idx, rxs.unbin_name[0] ? 3 : 2, uargv);
+			FSpDelete(&rxs.spec);
+		}
+	}
+
+	s->worker_mode = WORKER_NONE;
+	s->thread_state = DONE;
+	s->thread_command = WAIT;
+	if (s->in_use && s->type == SESSION_LOCAL)
+		shell_prompt(idx);
+	return 0;
+}
+
+/* starts the receiver for `idx`; the target file (RX_RAW, RX_UNBIN) or the
+   decoder (RX_HQX) must be set up in rxs already. 0 = started. */
+static int rx_start(int idx, const char* cmd)
+{
+	struct session* s = &sessions[idx];
+	ThreadID tid = kNoThreadID;
+	OSErr e;
+
+	s->thread_command = READ;
+	s->thread_state = OPEN;
+	s->endpoint = kOTInvalidEndpointRef;
+	e = NewThread(kCooperativeThread, rx_worker_thread, (void*)(long)idx,
+	              THREAD_STACK_WORKER, kCreateIfNeeded, NULL, &tid);
+	if (e != noErr)
+	{
+		s->thread_command = WAIT;
+		s->thread_state = DONE;
+		s->thread_id = kNoThreadID;
+		printf_s(idx, "%s: failed to create worker thread (err=%d)\r\n", cmd, (int)e);
+		return -1;
+	}
+	s->thread_id = tid;
+	s->worker_mode = WORKER_RX;
+	return 0;
+}
+
+/* checks shared by rx, unbin - and debinhex -; 0 = ok to receive */
+static int rx_check(int idx, const char* cmd)
+{
+	struct session* s = &sessions[idx];
+	unsigned char probe;
+	int r = sshd_mac_stdin(idx, &probe, 0);
+	if (r == -2)
+	{
+		printf_s(idx, "%s: stdin only works over ssh, e.g.  ssh mac '%s ...' < file\r\n", cmd, cmd);
+		return -1;
+	}
+	if (r == -3) return -1;
+	if (s->thread_state == DONE && s->thread_id != kNoThreadID)
+	{
+		session_reap_thread(idx, 0);
+		if (s->thread_id != kNoThreadID) { printf_s(idx, "%s: previous worker thread could not be reclaimed\r\n", cmd); return -1; }
+	}
+	if (local_shell_worker_active(s)) { printf_s(idx, "%s: another local command is already running\r\n", cmd); return -1; }
+	return 0;
+}
+
+/* create `path` for writing; refuses to overwrite unless replace is set */
+static int rx_create(int idx, const char* cmd, const char* path, OSType type, OSType creator, int replace)
+{
+	OSErr e = resolve_path(idx, path, &rxs.spec);
+	if (e == noErr && !replace) { printf_s(idx, "%s: '%s' already exists\r\n", cmd, path); return -1; }
+	if (e == noErr) FSpDelete(&rxs.spec);
+	else if (e != fnfErr) { printf_s(idx, "%s: bad path '%s'\r\n", cmd, path); return -1; }
+	if (FSpCreate(&rxs.spec, creator, type, smSystemScript) != noErr ||
+	    FSpOpenDF(&rxs.spec, fsWrPerm, &rxs.ref) != noErr)
+	{
+		FSpDelete(&rxs.spec);
+		printf_s(idx, "%s: cannot create '%s'\r\n", cmd, path);
+		return -1;
+	}
+	rxs.bytes = 0;
+	return 0;
+}
+
+static OSType parse_ostype(const char* s)
+{
+	unsigned char t[4] = { ' ', ' ', ' ', ' ' };
+	int i;
+	for (i = 0; i < 4 && s[i]; i++) t[i] = (unsigned char)s[i];
+	return ((OSType)t[0] << 24) | ((OSType)t[1] << 16) | ((OSType)t[2] << 8) | t[3];
+}
+
+/* rx [-t TYPE] [-c CREA] <file>: save stdin as a new file (data fork) */
+static void cmd_rx(int idx, int argc, char* argv[])
+{
+	OSType type = 0, creator = 0;
+	int argi = 1;
+	while (argi + 1 < argc && argv[argi][0] == '-')
+	{
+		if (strcmp(argv[argi], "-t") == 0) type = parse_ostype(argv[argi + 1]);
+		else if (strcmp(argv[argi], "-c") == 0) creator = parse_ostype(argv[argi + 1]);
+		else break;
+		argi += 2;
+	}
+	if (argi + 1 != argc)
+	{
+		vt_write(idx, "usage: rx [-t TYPE] [-c CREA] <file>   (ssh mac 'rx file' < file)\r\n");
+		return;
+	}
+	if (rx_check(idx, "rx")) return;
+	{
+		/* missing type/creator: from the extension (as wget), else TEXT/ttxt */
+		OSType et = 'TEXT', ec = 'ttxt';
+		lookup_ext_type(argv[argi], &et, &ec);
+		if (!type) type = et;
+		if (!creator) creator = ec;
+	}
+	if (rx_create(idx, "rx", argv[argi], type, creator, 0)) return;
+	rxs.mode = RX_RAW;
+	if (rx_start(idx, "rx")) { FSClose(rxs.ref); FSpDelete(&rxs.spec); }
+}
+
+/* unbin - [path]: receive MacBinary on stdin, then unpack it. The temp
+   file goes in the target folder, because unbin writes next to its input. */
+
+static void cmd_unbin_stdin(int idx, int argc, char* argv[])
+{
+	const char* leaf = "";
+	if (rx_check(idx, "unbin")) return;
+	rx_temp_path[0] = 0;
+	if (argc > 2)
+	{
+		const char* a = argv[2];
+		const char* sep = NULL;
+		const char* p;
+		for (p = a; *p; p++) if (*p == '/' || *p == ':') sep = p;
+		leaf = sep ? sep + 1 : a;
+		if (sep && (size_t)(sep - a + 1) < sizeof(rx_temp_path) - sizeof(RX_TEMP_NAME))
+		{
+			memcpy(rx_temp_path, a, sep - a + 1);
+			rx_temp_path[sep - a + 1] = 0;
+		}
+		else if (sep) { vt_write(idx, "unbin: path too long\r\n"); return; }
+		if (!*leaf) { vt_write(idx, "unbin: give a file name, not a folder\r\n"); return; }
+	}
+	strcat(rx_temp_path, RX_TEMP_NAME);
+	/* a leftover temp file from a crash may be replaced */
+	if (rx_create(idx, "unbin", rx_temp_path, 'mBIN', 'SITx', 1)) return;
+	rxs.mode = RX_UNBIN;
+	copy_cstr_trunc(rxs.unbin_name, sizeof(rxs.unbin_name), leaf);
+	if (rx_start(idx, "unbin")) { FSClose(rxs.ref); FSpDelete(&rxs.spec); }
+}
+
+static void cmd_debinhex(int idx, int argc, char* argv[])
+{
+	if (argc < 2 || argc > 3)
+	{
+		vt_write(idx, "usage: debinhex <file.hqx> [new name]   or   debinhex - [new name] (stdin over ssh)\r\n");
+		return;
+	}
+	if (strcmp(argv[1], "-") != 0) { cmd_debinhex_file(idx, argc, argv); return; }
+
+	if (rx_check(idx, "debinhex")) return;
+	if (argc > 2)
+	{
+		/* a path: its folder and last name */
+		FSSpec spec;
+		char leaf[32];
+		OSErr e = resolve_path(idx, argv[2], &spec);
+		if (e == noErr) { printf_s(idx, "debinhex: '%s' already exists\r\n", argv[2]); return; }
+		if (e != fnfErr) { printf_s(idx, "debinhex: bad path '%s'\r\n", argv[2]); return; }
+		{
+			int l = spec.name[0];
+			if (l > 31) l = 31;
+			memcpy(leaf, spec.name + 1, l);
+			leaf[l] = 0;
+		}
+		hqx_begin(&rxs.hqx, &rxs.dec, idx, spec.vRefNum, spec.parID, leaf);
+	}
+	else
+	{
+		/* the header's name, in the current folder */
+		struct session* s = &sessions[idx];
+		hqx_begin(&rxs.hqx, &rxs.dec, idx, s->shell_vRefNum, s->shell_dirID, NULL);
+	}
+	rxs.mode = RX_HQX;
+	rxs.bytes = 0;
+	rx_start(idx, "debinhex");
+}
+
+/* ------------------------------------------------------------------ */
 /* scp - SSH file copy (download and upload)                          */
 /* ------------------------------------------------------------------ */
 
@@ -9944,6 +10331,9 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    ssh [user@]h[:p]   open SSH tab",
 		"    sshd [start|stop]  SSH server (sshd help)",
 		"    unbin <f.bin> [n]  extract MacBinary file",
+		"    debinhex <f.hqx> [n] extract BinHex 4.0 file",
+		"    rx <file>          save stdin (over ssh) as a file",
+		"    unbin|debinhex -   unpack stdin (over ssh)",
 		"    telnet <h> [port]  open telnet tab",
 		"    wget [-n] <url>    HTTP/FTP download",
 		"    scp [-n] u@h:/p [l]  SCP download",
@@ -10020,13 +10410,13 @@ static int escape_and_append(char* line, int pos, int max, const char* src, int 
 
 static const char* shell_commands[] = {
 	"basename", "cal", "cat", "cd", "chattr", "chmod", "chown", "clear",
-	"cls", "cmp", "colors", "copy", "cp", "crc32", "cut", "date", "del",
+	"cls", "cmp", "colors", "copy", "cp", "crc32", "cut", "date", "debinhex", "del",
 	"delete", "df", "dir", "dirname", "dos2unix", "echo", "exit", "ext", "file",
 	"fixtype", "fold", "free", "ftp", "getinfo", "grep", "head", "help", "hexdump",
 	"history", "host", "hostname", "ifconfig", "info", "label", "less",
 	"ln", "ls", "mac2unix", "md", "md5sum", "mkdir", "more", "mv", "nc",
 	"nl", "open", "ping", "ps", "pwd", "quit", "rd", "readlink",
-	"realpath", "reboot", "ren", "rename", "restart", "rev", "rm", "rmdir", "rot13", "run", "scp", "seq",
+	"realpath", "reboot", "ren", "rename", "restart", "rev", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
 	"setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
 	"ssh", "sshd", "strings", "tail", "telnet", "touch", "type", "unbin", "uname",
 	"unix2dos", "unix2mac", "uptime", "wc", "wget", "which", "xxd"
@@ -10696,7 +11086,10 @@ static void shell_execute(int idx, char* line)
 	else if (strcmp(cmd, "scp") == 0)      cmd_scp(idx, argc, argv);
 	else if (strcmp(cmd, "ftp") == 0)      cmd_ftp(idx, argc, argv);
 	else if (strcmp(cmd, "sshd") == 0)     sshd_mac_command(idx, argc, argv);
+	else if (strcmp(cmd, "unbin") == 0 && argc > 1 && strcmp(argv[1], "-") == 0) cmd_unbin_stdin(idx, argc, argv);
 	else if (strcmp(cmd, "unbin") == 0)    cmd_unbin(idx, argc, argv);
+	else if (strcmp(cmd, "debinhex") == 0) cmd_debinhex(idx, argc, argv);
+	else if (strcmp(cmd, "rx") == 0)       cmd_rx(idx, argc, argv);
 	else if (strcmp(cmd, "run") == 0)      cmd_run(idx, argc, argv);
 	else if (strcmp(cmd, "restart") == 0)  cmd_power(idx, argc, argv, kAERestart);
 	else if (strcmp(cmd, "reboot") == 0)   cmd_power(idx, argc, argv, kAERestart);

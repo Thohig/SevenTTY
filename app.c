@@ -1287,6 +1287,14 @@ void close_session(int idx)
 				if (s->endpoint != kOTInvalidEndpointRef)
 					OTCancelSynchronousCalls(s->endpoint, kOTCanceledErr);
 
+				/* let the worker clean up (close and delete a half-written
+				   file) before it is stopped by force; max 2 s */
+				{
+					unsigned long until = TickCount() + 120;
+					while (s->thread_state != DONE && TickCount() < until)
+						YieldToAnyThread();
+				}
+
 				if (!session_reap_thread(idx, 0))
 					session_reap_thread(idx, 1);
 
