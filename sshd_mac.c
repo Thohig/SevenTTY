@@ -21,6 +21,7 @@
 #include <Files.h>
 #include <Events.h>
 #include <Memory.h>
+#include <Processes.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -925,8 +926,25 @@ static void print_status(int idx)
 	         S.running ? "running" : "stopped", (unsigned)cfg.port,
 	         S.conn ? (sshd_is_authenticated(S.conn) ? ", client logged in" : ", client connecting") : "");
 	out(idx, line);
-	snprintf(line, sizeof(line), "  build: %s %s\r\n", __DATE__, __TIME__);
-	out(idx, line);
+	{
+		/* which copy is running (SevenTTY-002 ...) - deploy.sh checks this */
+		ProcessSerialNumber psn;
+		ProcessInfoRec info;
+		FSSpec app;
+		char name[32];
+		memset(&info, 0, sizeof(info));
+		info.processInfoLength = sizeof(info);
+		info.processName = NULL;
+		info.processAppSpec = &app;
+		name[0] = 0;
+		if (MacGetCurrentProcess(&psn) == noErr && GetProcessInformation(&psn, &info) == noErr)
+		{
+			memcpy(name, app.name + 1, app.name[0] < 31 ? app.name[0] : 31);
+			name[app.name[0] < 31 ? app.name[0] : 31] = 0;
+		}
+		snprintf(line, sizeof(line), "  app: %s   sshd built %s %s\r\n", name, __DATE__, __TIME__);
+		out(idx, line);
+	}
 	snprintf(line, sizeof(line), "  user: %s   password: %s   keys: %d   autostart: %s\r\n",
 	         cfg.user, cfg.password[0] ? "set" : "none", cfg.nkeys, cfg.autostart ? "on" : "off");
 	out(idx, line);
