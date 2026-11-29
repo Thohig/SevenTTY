@@ -107,6 +107,7 @@ static struct
 	char user[32];
 	char password[64];
 	int autostart;
+	int hw;                 /* peek/poke/pcicfg allowed over ssh (LAN only) */
 	int nkeys;
 	uint8_t keys[MAX_KEYS][32];
 	char key_comment[MAX_KEYS][48];
@@ -302,6 +303,7 @@ static void load_config(void)
 			else if (strncmp(line, "user ", 5) == 0) { strncpy(cfg.user, line + 5, sizeof(cfg.user) - 1); }
 			else if (strncmp(line, "password ", 9) == 0) { strncpy(cfg.password, line + 9, sizeof(cfg.password) - 1); }
 			else if (strncmp(line, "autostart ", 10) == 0) cfg.autostart = atoi(line + 10);
+			else if (strncmp(line, "hw ", 3) == 0) cfg.hw = atoi(line + 3);
 			else if (strncmp(line, "log ", 4) == 0) log_enabled = atoi(line + 4);
 			else if (strncmp(line, "key ", 4) == 0 && cfg.nkeys < MAX_KEYS)
 			{
@@ -344,6 +346,7 @@ static int save_config(void)
 	p += sprintf(p, "user %s\r", cfg.user);
 	if (cfg.password[0]) p += sprintf(p, "password %s\r", cfg.password);
 	p += sprintf(p, "autostart %d\r", cfg.autostart);
+	p += sprintf(p, "hw %d\r", cfg.hw);
 	p += sprintf(p, "log %d\r", log_enabled);
 	for (i = 0; i < cfg.nkeys; i++)
 	{
@@ -375,6 +378,7 @@ static struct
 	EndpointRef listener, ep;
 	sshd_conn* conn;
 	char peer[32];
+	unsigned long peer_ip;
 
 	int session_idx;        /* SevenTTY session for this login, -1 = none */
 	int opening;            /* inside new_session(): adopt the remote tab */
@@ -677,6 +681,7 @@ static pascal void* server_thread(void* arg)
 
 		{
 			unsigned long ip = caddr.fHost;
+			S.peer_ip = ip;
 			snprintf(S.peer, sizeof(S.peer), "%lu.%lu.%lu.%lu",
 			         (ip >> 24) & 255, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
 		}
@@ -872,6 +877,32 @@ int sshd_mac_stdin(int session_idx, unsigned char* buf, size_t max)
 	if (n > 0) { sshd_consumed(S.conn, n); return (int)n; }
 	return S.stdin_eof ? -1 : 0;
 }
+
+/* peek/poke/pcicfg: always at the Mac; over ssh only when "sshd hw on"
+   was set at the Mac and the client is on a private network */
+int sshd_mac_hw_allowed(int session_idx, char* why, size_t why_len)
+{
+	unsigned long ip = S.peer_ip;
+	int lan;
+	if (!sshd_mac_is_remote(session_idx)) return 1;
+	if (!cfg.hw)
+	{
+		snprintf(why, why_len, "off over ssh; turn it on at the Mac with 'sshd hw on'");
+		return 0;
+	}
+	lan = (ip >> 24) == 10 || (ip >> 24) == 127 ||
+	      (ip >> 20) == ((172UL << 4) | 1) ||          /* 172.16.0.0/12 */
+	      (ip >> 16) == ((192UL << 8) | 168) ||        /* 192.168.0.0/16 */
+	      (ip >> 16) == ((169UL << 8) | 254);          /* 169.254.0.0/16 */
+	if (!lan)
+	{
+		snprintf(why, why_len, "only from the local network (client is %s)", S.peer);
+		return 0;
+	}
+	return 1;
+}
+
+void sshd_mac_logline(const char* msg) { sshd_log("%s", msg); }
 
 int sshd_mac_active(void) { return S.conn != NULL || S.closed_pending; }
 
@@ -1135,8 +1166,8 @@ static void print_status(int idx)
 		snprintf(line, sizeof(line), "  app: %s   sshd built %s %s\r\n", name, __DATE__, __TIME__);
 		out(idx, line);
 	}
-	snprintf(line, sizeof(line), "  user: %s   password: %s   keys: %d   autostart: %s\r\n",
-	         cfg.user, cfg.password[0] ? "set" : "none", cfg.nkeys, cfg.autostart ? "on" : "off");
+	snprintf(line, sizeof(line), "  user: %s   password: %s   keys: %d   autostart: %s   hw: %s\r\n",
+	         cfg.user, cfg.password[0] ? "set" : "none", cfg.nkeys, cfg.autostart ? "on" : "off", cfg.hw ? "on" : "off");
 	out(idx, line);
 	if (cfg.have_hostkey)
 	{
@@ -1166,6 +1197,7 @@ static void usage(int idx)
 	         "       sshd addkey ssh-ed25519 AAAA... [comment]\r\n"
 	         "       sshd keys | delkey <n>  list / remove authorized keys\r\n"
 	         "       sshd autostart on|off   start the server when SevenTTY launches\r\n"
+	         "       sshd hw on|off          allow peek/poke/pcicfg over ssh (LAN only; set at the Mac)\r\n"
 	         "       sshd seed <text>        mix extra randomness into the pool\r\n"
 	         "       sshd hostkey            show the public host key\r\n"
 	         "       sshd log [on|off]       show the end of the debug log / turn it on or off\r\n");
@@ -1232,6 +1264,16 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		cfg.autostart = strcmp(argv[2], "on") == 0;
 		save_config();
 		out(idx, cfg.autostart ? "sshd: autostart on\r\n" : "sshd: autostart off\r\n");
+	}
+	else if (strcmp(sub, "hw") == 0 && argc > 2)
+	{
+		/* only at the Mac itself: a remote user must not unlock it */
+		if (sshd_mac_is_remote(idx)) { fail(idx, "sshd: 'sshd hw' can only be changed at the Mac itself\r\n"); return; }
+		cfg.hw = strcmp(argv[2], "on") == 0;
+		save_config();
+		sshd_log("hardware access over ssh turned %s", cfg.hw ? "on" : "off");
+		out(idx, cfg.hw ? "sshd: peek/poke/pcicfg allowed over ssh from the local network\r\n"
+		               : "sshd: peek/poke/pcicfg over ssh off\r\n");
 	}
 	else if (strcmp(sub, "addkey") == 0 && argc > 3)
 	{

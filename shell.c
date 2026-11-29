@@ -36,6 +36,10 @@
 #include <Components.h>
 #include <OSA.h>
 #include <AppleScript.h>
+#include <MachineExceptions.h>
+#include <NameRegistry.h>
+#include <PCI.h>
+#include <stdarg.h>
 
 #include <mbedtls/md5.h>
 #include <mbedtls/sha1.h>
@@ -10034,6 +10038,325 @@ static void cmd_rget(int idx, int argc, char* argv[])
 }
 
 /* ------------------------------------------------------------------ */
+/* peek, poke, pcicfg - test bench access to memory and PCI           */
+/* ------------------------------------------------------------------ */
+
+/* Dangerous by nature. Allowed at the Mac itself; over ssh only after
+   "sshd hw on" at the Mac and from a private address (sshd_mac.c).
+   Every poke and config write goes to the sshd log first, flushed to
+   disk, so the last line before a crash shows what was written. */
+static int hw_gate(int idx, const char* cmd)
+{
+	char why[96];
+	if (sshd_mac_hw_allowed(idx, why, sizeof(why))) return 0;
+	printf_s(idx, "%s: %s\r\n", cmd, why);
+	return -1;
+}
+
+static void hw_log(const char* fmt, ...)
+{
+	char line[128];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	sshd_mac_logline(line);
+}
+
+/* An access exception (bad address, nothing answering on the bus) while
+   hw_guard is set skips the faulting load/store and sets hw_fault,
+   instead of crashing. The handler is installed only around one access. */
+typedef ExceptionHandlerUPP (*install_handler_fn)(ExceptionHandlerUPP);
+static install_handler_fn install_handler;
+static ExceptionHandlerUPP hw_prev_handler;
+static volatile int hw_guard, hw_fault;
+
+static OSStatus hw_exception(ExceptionInformation* ei)
+{
+	if (hw_guard &&
+	    (ei->theKind == kAccessException || ei->theKind == kUnmappedMemoryException ||
+	     ei->theKind == kExcludedMemoryException || ei->theKind == kReadOnlyMemoryException ||
+	     ei->theKind == kUnresolvablePageFaultException))
+	{
+		hw_fault = 1;
+		ei->machineState->PC.lo += 4;   /* skip the one load or store */
+		return noErr;
+	}
+	return hw_prev_handler ? hw_prev_handler(ei) : -1;
+}
+
+static int hw_begin(void)
+{
+	if (!install_handler) install_handler = (install_handler_fn)lib_symbol("InterfaceLib", "InstallExceptionHandler");
+	hw_fault = 0;
+	hw_guard = 1;
+	if (install_handler) hw_prev_handler = install_handler(hw_exception);
+	return install_handler != NULL;
+}
+
+static void hw_end(void)
+{
+	hw_guard = 0;
+	if (install_handler) install_handler(hw_prev_handler);
+}
+
+/* one access; the sync makes I/O happen in order. 0 = ok, -1 = fault */
+static int hw_read(unsigned long addr, int width, unsigned long* v)
+{
+	unsigned long r = 0;
+	hw_begin();
+	if (width == 1) r = *(volatile unsigned char*)addr;
+	else if (width == 2) r = *(volatile unsigned short*)addr;
+	else r = *(volatile unsigned long*)addr;
+	__asm__ volatile("sync" ::: "memory");
+	hw_end();
+	*v = r;
+	return hw_fault ? -1 : 0;
+}
+
+static int hw_write(unsigned long addr, int width, unsigned long v)
+{
+	hw_begin();
+	if (width == 1) *(volatile unsigned char*)addr = (unsigned char)v;
+	else if (width == 2) *(volatile unsigned short*)addr = (unsigned short)v;
+	else *(volatile unsigned long*)addr = v;
+	__asm__ volatile("sync" ::: "memory");
+	hw_end();
+	return hw_fault ? -1 : 0;
+}
+
+static int hw_width(const char* opt)
+{
+	if (strcmp(opt, "-b") == 0) return 1;
+	if (strcmp(opt, "-w") == 0) return 2;
+	if (strcmp(opt, "-l") == 0) return 4;
+	return 0;
+}
+
+/* peek <addr> [count] [-b|-w|-l]: count units (default 64 bytes / 16 words / 16 longs) */
+static void cmd_peek(int idx, int argc, char* argv[])
+{
+	unsigned long addr, count = 0, i;
+	int width = 1, argi, have_count = 0;
+	char line[96];
+	int pos = 0;
+
+	if (argc < 2) { vt_write(idx, "usage: peek <hex address> [count] [-b|-w|-l]\r\n"); return; }
+	if (hw_gate(idx, "peek")) return;
+	addr = strtoul(argv[1], NULL, 16);
+	for (argi = 2; argi < argc; argi++)
+	{
+		int w = hw_width(argv[argi]);
+		if (w) width = w;
+		else { count = strtoul(argv[argi], NULL, 0); have_count = 1; }
+	}
+	if (!have_count) count = width == 1 ? 64 : 16;
+	if (count == 0 || count * width > 4096) { vt_write(idx, "peek: count must be 1..4096 bytes\r\n"); return; }
+	if (addr % width) { vt_write(idx, "peek: address not aligned to the width\r\n"); return; }
+
+	for (i = 0; i < count; i++)
+	{
+		unsigned long v;
+		unsigned long a = addr + i * width;
+		if (pos == 0) pos = snprintf(line, sizeof(line), "%08lX:", a);
+		if (hw_read(a, width, &v))
+		{
+			if (pos > 10) { line[pos] = 0; vt_write(idx, line); vt_write(idx, "\r\n"); }
+			printf_s(idx, "peek: access fault at %08lX\r\n", a);
+			return;
+		}
+		pos += snprintf(line + pos, sizeof(line) - pos, width == 1 ? " %02lX" : width == 2 ? " %04lX" : " %08lX", v);
+		if ((i + 1) * width % 16 == 0 || i + 1 == count)
+		{
+			vt_write(idx, line);
+			vt_write(idx, "\r\n");
+			pos = 0;
+		}
+	}
+}
+
+/* poke <addr> <value> [-b|-w|-l] */
+static void cmd_poke(int idx, int argc, char* argv[])
+{
+	unsigned long addr, value;
+	int width = 1;
+	if (argc < 3 || argc > 4 || (argc == 4 && !(width = hw_width(argv[3]))))
+	{
+		vt_write(idx, "usage: poke <hex address> <value> [-b|-w|-l]\r\n");
+		return;
+	}
+	if (hw_gate(idx, "poke")) return;
+	addr = strtoul(argv[1], NULL, 16);
+	value = strtoul(argv[2], NULL, 0);
+	if (addr % width) { vt_write(idx, "poke: address not aligned to the width\r\n"); return; }
+	if (width < 4 && value >> (8 * width)) { vt_write(idx, "poke: value too large for the width\r\n"); return; }
+	hw_log("poke %08lX = %lX (%d bytes)", addr, value, width);
+	if (hw_write(addr, width, value)) { printf_s(idx, "poke: access fault at %08lX\r\n", addr); return; }
+	printf_s(idx, "%08lX <- %0*lX\r\n", addr, width * 2, value);
+}
+
+/* PCI configuration space through the Name Registry and Expansion Bus
+   Manager, both looked up at run time (no PCI on NuBus Macs). */
+typedef OSStatus (*reg_iter_create_fn)(RegEntryIter*);
+typedef OSStatus (*reg_iter_fn)(RegEntryIter*, RegEntryIterationOp, RegEntryID*, Boolean*);
+typedef OSStatus (*reg_iter_dispose_fn)(RegEntryIter*);
+typedef OSStatus (*reg_prop_get_fn)(const RegEntryID*, const RegPropertyName*, void*, RegPropertyValueSize*);
+typedef OSStatus (*reg_id_dispose_fn)(RegEntryID*);
+typedef OSStatus (*cfg_read_fn)(RegEntryIDPtr, LogicalAddress, void*);
+typedef OSStatus (*cfg_write_fn)(RegEntryIDPtr, LogicalAddress, unsigned long);
+
+static struct
+{
+	int loaded;
+	reg_iter_create_fn iter_create;
+	reg_iter_fn iter;
+	reg_iter_dispose_fn iter_dispose;
+	reg_prop_get_fn prop_get;
+	reg_id_dispose_fn id_dispose;
+	cfg_read_fn read[3];     /* byte, word, long */
+	cfg_write_fn write[3];
+} pci;
+
+static int pci_load(int idx)
+{
+	if (!pci.loaded)
+	{
+		pci.iter_create = (reg_iter_create_fn)lib_symbol("NameRegistryLib", "RegistryEntryIterateCreate");
+		pci.iter = (reg_iter_fn)lib_symbol("NameRegistryLib", "RegistryEntryIterate");
+		pci.iter_dispose = (reg_iter_dispose_fn)lib_symbol("NameRegistryLib", "RegistryEntryIterateDispose");
+		pci.prop_get = (reg_prop_get_fn)lib_symbol("NameRegistryLib", "RegistryPropertyGet");
+		pci.id_dispose = (reg_id_dispose_fn)lib_symbol("NameRegistryLib", "RegistryEntryIDDispose");
+		pci.read[0] = (cfg_read_fn)lib_symbol("PCILib", "ExpMgrConfigReadByte");
+		pci.read[1] = (cfg_read_fn)lib_symbol("PCILib", "ExpMgrConfigReadWord");
+		pci.read[2] = (cfg_read_fn)lib_symbol("PCILib", "ExpMgrConfigReadLong");
+		pci.write[0] = (cfg_write_fn)lib_symbol("PCILib", "ExpMgrConfigWriteByte");
+		pci.write[1] = (cfg_write_fn)lib_symbol("PCILib", "ExpMgrConfigWriteWord");
+		pci.write[2] = (cfg_write_fn)lib_symbol("PCILib", "ExpMgrConfigWriteLong");
+		pci.loaded = 1;
+	}
+	if (!pci.iter_create || !pci.iter || !pci.iter_dispose || !pci.prop_get || !pci.id_dispose ||
+	    !pci.read[0] || !pci.read[1] || !pci.read[2] || !pci.write[0] || !pci.write[1] || !pci.write[2])
+	{
+		vt_write(idx, "pcicfg: no PCI support here (NameRegistryLib/PCILib missing)\r\n");
+		return -1;
+	}
+	return 0;
+}
+
+static unsigned long prop_u32(const RegEntryID* e, const char* name, int* ok)
+{
+	unsigned char b[4];
+	RegPropertyValueSize n = 4;
+	*ok = pci.prop_get(e, (const RegPropertyName*)name, b, &n) == noErr && n == 4;
+	return *ok ? ((unsigned long)b[0] << 24) | ((unsigned long)b[1] << 16) | ((unsigned long)b[2] << 8) | b[3] : 0;
+}
+
+/* walk the PCI devices (entries with vendor-id); for `want` (1-based)
+   stops there and leaves its entry in *found. Prints the list if want == 0. */
+static int pci_walk(int idx, int want, RegEntryID* found)
+{
+	RegEntryIter it;
+	RegEntryID e;
+	Boolean done = false;
+	int n = 0;
+	if (pci.iter_create(&it) != noErr) return 0;
+	while (pci.iter(&it, kRegIterDescendants, &e, &done) == noErr && !done)
+	{
+		int ok_v, ok_d, ok_c, ok_r;
+		unsigned long vendor = prop_u32(&e, "vendor-id", &ok_v);
+		unsigned long device = prop_u32(&e, "device-id", &ok_d);
+		unsigned long cls = prop_u32(&e, "class-code", &ok_c);
+		unsigned long reg = 0;
+		{
+			/* "reg" holds 5 words per address range; the first word of the
+			   first range is phys.hi = bus/device/function */
+			unsigned char rb[64];
+			RegPropertyValueSize rn = sizeof(rb);
+			ok_r = pci.prop_get(&e, (const RegPropertyName*)"reg", rb, &rn) == noErr && rn >= 4;
+			if (ok_r) reg = ((unsigned long)rb[0] << 24) | ((unsigned long)rb[1] << 16) | ((unsigned long)rb[2] << 8) | rb[3];
+		}
+		if (!ok_v || !ok_d) { pci.id_dispose(&e); continue; }
+		n++;
+		if (want == n) { *found = e; break; }
+		if (want == 0)
+		{
+			char name[48];
+			RegPropertyValueSize len = sizeof(name) - 1;
+			if (pci.prop_get(&e, (const RegPropertyName*)"name", name, &len) != noErr) len = 0;
+			name[len] = 0;
+			if (ok_r)
+				printf_s(idx, "%2d  %02lX:%02lX.%lX  %04lX:%04lX  class %06lX  %s\r\n", n,
+				         (reg >> 16) & 0xFF, (reg >> 11) & 0x1F, (reg >> 8) & 7, vendor & 0xFFFF, device & 0xFFFF,
+				         ok_c ? cls & 0xFFFFFF : 0, name);
+			else
+				printf_s(idx, "%2d  ??:??.?  %04lX:%04lX  class %06lX  %s\r\n", n,
+				         vendor & 0xFFFF, device & 0xFFFF, ok_c ? cls & 0xFFFFFF : 0, name);
+		}
+		pci.id_dispose(&e);
+	}
+	pci.iter_dispose(&it);
+	return want ? (want <= n ? 1 : 0) : n;
+}
+
+/* pcicfg                         list devices
+   pcicfg <n> [offset [count]]    read config space (longs; default all 256 bytes)
+   pcicfg <n> <offset> -w <value> [-b|-w|-l]   write */
+static void cmd_pcicfg(int idx, int argc, char* argv[])
+{
+	RegEntryID dev;
+	unsigned long off = 0, count = 64, i;
+	int n;
+
+	if (hw_gate(idx, "pcicfg")) return;
+	if (pci_load(idx)) return;
+	if (argc == 1)
+	{
+		vt_write(idx, " #  bus:dev.f  vend:dev   class         name\r\n");
+		if (pci_walk(idx, 0, &dev) == 0) vt_write(idx, "pcicfg: no PCI devices found\r\n");
+		return;
+	}
+	n = atoi(argv[1]);
+	if (n <= 0 || !pci_walk(idx, n, &dev)) { printf_s(idx, "pcicfg: no device %s ('pcicfg' lists them)\r\n", argv[1]); return; }
+	if (argc >= 3) off = strtoul(argv[2], NULL, 0);
+
+	if (argc >= 5 && strcmp(argv[3], "-w") == 0)
+	{
+		unsigned long value = strtoul(argv[4], NULL, 0);
+		int width = argc == 6 ? hw_width(argv[5]) : 4;
+		int k = width == 1 ? 0 : width == 2 ? 1 : 2;
+		OSStatus e;
+		if (!width || off % width || off + width > 256 || (width < 4 && value >> (8 * width)))
+		{
+			vt_write(idx, "pcicfg: bad offset, width or value\r\n");
+			pci.id_dispose(&dev);
+			return;
+		}
+		hw_log("pcicfg %d write %02lX = %lX (%d bytes)", n, off, value, width);
+		e = pci.write[k](&dev, (LogicalAddress)off, value);
+		if (e != noErr) printf_s(idx, "pcicfg: write failed (%ld)\r\n", (long)e);
+		else printf_s(idx, "dev %d  %02lX <- %0*lX\r\n", n, off, width * 2, value);
+		pci.id_dispose(&dev);
+		return;
+	}
+
+	if (argc >= 4) count = strtoul(argv[3], NULL, 0);
+	else if (argc == 3) count = 1;
+	off &= ~3UL;
+	if (off >= 256) { vt_write(idx, "pcicfg: offset must be below 0x100\r\n"); pci.id_dispose(&dev); return; }
+	if (count == 0 || off + count * 4 > 256) count = (256 - off) / 4;
+	for (i = 0; i < count; i++)
+	{
+		UInt32 v = 0;
+		OSStatus e = pci.read[2](&dev, (LogicalAddress)(off + 4 * i), &v);
+		if (i % 4 == 0) printf_s(idx, "%02lX:", off + 4 * i);
+		if (e != noErr) printf_s(idx, " (err %ld)", (long)e);
+		else printf_s(idx, " %08lX", (unsigned long)v);
+		if (i % 4 == 3 || i + 1 == count) vt_write(idx, "\r\n");
+	}
+	pci.id_dispose(&dev);
+}
+
+/* ------------------------------------------------------------------ */
 /* scp - SSH file copy (download and upload)                          */
 /* ------------------------------------------------------------------ */
 
@@ -11408,6 +11731,9 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    gestalt [SEL ...]  Gestalt values",
 		"    rlist <f> [TYPE]   list resources",
 		"    rget <f> TYPE id   resource bytes (stdout or -o file)",
+		"    peek <addr> [n] [-b|-w|-l]  read memory (see sshd hw)",
+		"    poke <addr> <v> [-b|-w|-l]  write memory",
+		"    pcicfg [n [off [cnt]]]      PCI devices / config space",
 		"    tail -f <file>     follow a growing file",
 		"    date -s \"Y-M-D h:m\" set the clock (or @unixtime)",
 		"    unbin|debinhex -   unpack stdin (over ssh)",
@@ -11492,7 +11818,7 @@ static const char* shell_commands[] = {
 	"fixtype", "fold", "free", "ftp", "gestalt", "getinfo", "grep", "head", "help", "hexdump",
 	"history", "host", "hostname", "ifconfig", "info", "label", "less",
 	"ln", "ls", "mac2unix", "macbin", "md", "md5sum", "mkdir", "more", "mv", "nc",
-	"nl", "open", "osa", "ping", "ps", "pwd", "quit", "rd", "readlink",
+	"nl", "open", "osa", "pcicfg", "peek", "ping", "poke", "ps", "pwd", "quit", "rd", "readlink",
 	"realpath", "reboot", "ren", "rename", "restart", "rev", "rget", "rlist", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
 	"screenshot", "setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
 	"ssh", "sshd", "strings", "tail", "telnet", "touch", "tx", "type", "unbin", "uname",
@@ -12275,6 +12601,9 @@ static void shell_execute_one(int idx, char* line)
 	else if (strcmp(cmd, "gestalt") == 0)  cmd_gestalt(idx, argc, argv);
 	else if (strcmp(cmd, "rlist") == 0)    cmd_rlist(idx, argc, argv);
 	else if (strcmp(cmd, "rget") == 0)     cmd_rget(idx, argc, argv);
+	else if (strcmp(cmd, "peek") == 0)     cmd_peek(idx, argc, argv);
+	else if (strcmp(cmd, "poke") == 0)     cmd_poke(idx, argc, argv);
+	else if (strcmp(cmd, "pcicfg") == 0)   cmd_pcicfg(idx, argc, argv);
 	else if (strcmp(cmd, "macbin") == 0)   cmd_macbin(idx, argc, argv);
 	else if (strcmp(cmd, "run") == 0)      cmd_run(idx, argc, argv);
 	else if (strcmp(cmd, "quit") == 0 && argc > 1) cmd_quit_app(idx, argc, argv);

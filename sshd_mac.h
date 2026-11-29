@@ -27,5 +27,10 @@ int  sshd_mac_stdin(int session_idx, unsigned char* buf, size_t max);
    0 = sent, -1 = connection gone or stuck, -2 = not an ssh exec */
 int  sshd_mac_write_raw(int session_idx, const void* data, size_t len);
 
+/* peek/poke/pcicfg gate (see sshd_mac.c); 0 = refused, reason in why */
+int  sshd_mac_hw_allowed(int session_idx, char* why, size_t why_len);
+/* a line in the sshd debug log (flushed to disk) */
+void sshd_mac_logline(const char* msg);
+
 /* the "sshd" shell command */
 void sshd_mac_command(int session_idx, int argc, char* argv[]);
