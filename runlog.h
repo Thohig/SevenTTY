@@ -11,13 +11,14 @@
 
 /* at launch: analyse the previous run, rotate a big log, write "=== launch" */
 void runlog_init(void);
-/* at quit: "=== quit" (a run without it ended in a crash or power loss) */
+/* at quit: "=== quit <app>" (a run without it ended in a crash or power loss) */
 void runlog_quit(void);
 /* one timestamped line, flushed to disk before returning */
 void runlog_line(const char* fmt, ...);
 
 /* the previous run: 0 = quit cleanly, 1 = no quit line (crash or power
-   loss while idle), 2 = a command was still running, 3 = no earlier log */
+   loss while idle), 2 = a command was still running, 3 = no earlier log,
+   4 = no verdict: the previous copy was still running at launch */
 int runlog_prev_state(void);
 /* one line describing the previous run (no line ending) */
 const char* runlog_prev_summary(void);

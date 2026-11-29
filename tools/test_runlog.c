@@ -34,5 +34,16 @@ int main(void)
 	check("old quit only counts before launch",
 	      "09:00:05 t=5 === quit\r10:00:00 t=1 === launch B\r",
 	      1, "launch B");
+	check("named quit",
+	      "10:00:00 t=1 === launch SevenTTY-007 (built x); previous: quit\r10:00:09 t=9 === quit SevenTTY-007\r",
+	      0, "normally");
+	check("old copy quits late",
+	      "10:00:00 t=1 === launch SevenTTY-008 (built x); previous: still running\r"
+	      "10:00:02 t=3 === quit SevenTTY-007\r",
+	      1, "quit SevenTTY-007");
+	check("new copy quits too",
+	      "10:00:00 t=1 === launch SevenTTY-008 (built x)\r10:00:02 t=3 === quit SevenTTY-007\r"
+	      "10:05:00 t=9 === quit SevenTTY-008\r",
+	      0, "normally");
 	return fails != 0;
 }

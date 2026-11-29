@@ -36,12 +36,22 @@ static const char* after_stamp(const char* line)
 	return p;
 }
 
+/* the app name in "=== launch NAME ..." or "=== quit NAME" (t points at "=== ") */
+static void name_after(const char* t, int skip, char* out, int max)
+{
+	int o = 0;
+	t += skip;
+	while (*t == ' ') t++;
+	while (*t && *t != ' ' && o < max - 1) out[o++] = *t++;
+	out[o] = 0;
+}
+
 int runlog_analyze(const char* buf, long len, char* summary, int summary_max, long* tail_start)
 {
 	long open[RL_TABS];
 	long off, start = 0, last_line = -1, newest = -1;
 	int quit_seen = 0, i;
-	char line[200], text[200];
+	char line[200], text[200], app[32], who[32];
 
 	*tail_start = 0;
 	if (len <= 0)
@@ -61,6 +71,8 @@ int runlog_analyze(const char* buf, long len, char* summary, int summary_max, lo
 		while (off < len && (buf[off] == '\r' || buf[off] == '\n')) off++;
 	}
 	*tail_start = start;
+	line_at(buf, len, start, line, sizeof(line));
+	name_after(after_stamp(line), 10, app, sizeof(app));
 
 	for (i = 0; i < RL_TABS; i++) open[i] = -1;
 	for (off = start; off < len; )
@@ -71,7 +83,14 @@ int runlog_analyze(const char* buf, long len, char* summary, int summary_max, lo
 		line_at(buf, len, off, line, sizeof(line));
 		t = after_stamp(line);
 		if (*t) last_line = off;
-		if (strncmp(t, "=== quit", 8) == 0) quit_seen = 1;
+		if (strncmp(t, "=== quit", 8) == 0)
+		{
+			/* an older copy that was still running may quit after this
+			   launch: only a quit without a name (older logs) or with
+			   this run's name ends this run */
+			name_after(t, 8, who, sizeof(who));
+			if (!who[0] || strcmp(who, app) == 0) quit_seen = 1;
+		}
 		else if (strncmp(t, "BEGIN #", 7) == 0 || strncmp(t, "END #", 5) == 0)
 		{
 			int begin = t[0] == 'B';
@@ -116,6 +135,7 @@ int runlog_analyze(const char* buf, long len, char* summary, int summary_max, lo
 #include <Events.h>
 #include <DateTimeUtils.h>
 #include <LowMem.h>
+#include <Processes.h>
 
 #define RUNLOG_FILE  "SevenTTY run log"
 #define RUNLOG_OLD   "SevenTTY run log.old"
@@ -125,6 +145,44 @@ int runlog_analyze(const char* buf, long len, char* summary, int summary_max, lo
 static int prev_state = 3;
 static char prev_summary[256] = "no earlier run log";
 static char prev_tail[TAIL_MAX + 1];
+static char app_name[32];
+
+/* another running process with our signature: an older SevenTTY that has
+   not quit yet (deploy starts the new copy first) */
+static int other_copy_running(char* name, int max)
+{
+	ProcessSerialNumber me, psn;
+	ProcessInfoRec info;
+	OSType mine;
+	Str255 pname;
+	Boolean same;
+
+	if (MacGetCurrentProcess(&me) != noErr) return 0;
+	memset(&info, 0, sizeof(info));
+	info.processInfoLength = sizeof(info);
+	info.processName = pname;
+	if (GetProcessInformation(&me, &info) != noErr) return 0;
+	mine = info.processSignature;
+
+	psn.highLongOfPSN = 0;
+	psn.lowLongOfPSN = kNoProcess;
+	while (GetNextProcess(&psn) == noErr)
+	{
+		memset(&info, 0, sizeof(info));
+		info.processInfoLength = sizeof(info);
+		info.processName = pname;
+		if (GetProcessInformation(&psn, &info) != noErr) continue;
+		if (SameProcess(&psn, &me, &same) == noErr && same) continue;
+		if (info.processSignature == mine)
+		{
+			int k = pname[0] < max - 1 ? pname[0] : max - 1;
+			memcpy(name, pname + 1, k);
+			name[k] = 0;
+			return 1;
+		}
+	}
+	return 0;
+}
 
 static OSErr runlog_spec(const char* name, FSSpec* spec)
 {
@@ -207,17 +265,30 @@ void runlog_init(void)
 	}
 
 	{
-		char app[32];
 		StringPtr p = LMGetCurApName();
 		int k = p[0] < 31 ? p[0] : 31;
-		memcpy(app, p + 1, k);
-		app[k] = 0;
-		runlog_line("=== launch %s (built %s %s); previous: %s", app, __DATE__, __TIME__,
-		            prev_state == 0 ? "quit" : prev_state == 1 ? "CRASHED" : prev_state == 2 ? "CRASHED IN A COMMAND" : "none");
+		memcpy(app_name, p + 1, k);
+		app_name[k] = 0;
 	}
+
+	/* the "previous run" is not over yet when its copy is still running */
+	if (prev_state == 1 || prev_state == 2)
+	{
+		char other[32];
+		if (other_copy_running(other, sizeof(other)))
+		{
+			prev_state = 4;
+			snprintf(prev_summary, sizeof(prev_summary),
+			         "the previous run is still going (%s is running)", other);
+		}
+	}
+
+	runlog_line("=== launch %s (built %s %s); previous: %s", app_name, __DATE__, __TIME__,
+	            prev_state == 0 ? "quit" : prev_state == 1 ? "CRASHED" : prev_state == 2 ? "CRASHED IN A COMMAND" :
+	            prev_state == 4 ? "still running" : "none");
 }
 
-void runlog_quit(void) { runlog_line("=== quit"); }
+void runlog_quit(void) { runlog_line("=== quit %s", app_name); }
 
 int runlog_prev_state(void) { return prev_state; }
 const char* runlog_prev_summary(void) { return prev_summary; }

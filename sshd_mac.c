@@ -1257,7 +1257,8 @@ static void print_status(int idx)
 	         cfg.user, cfg.password[0] ? "set" : "none", cfg.nkeys, cfg.autostart ? "on" : "off", cfg.hw ? "on" : "off");
 	out(idx, line);
 	snprintf(line, sizeof(line), "  startup item: %s   last run: %s\r\n", startitem_exists() ? "on" : "off",
-	         runlog_prev_state() == 0 ? "quit normally" : runlog_prev_state() == 3 ? "no log" : "CRASHED ('lastrun')");
+	         runlog_prev_state() == 0 ? "quit normally" : runlog_prev_state() == 3 ? "no log" :
+	         runlog_prev_state() == 4 ? "old copy was running" : "CRASHED ('lastrun')");
 	out(idx, line);
 	if (cfg.have_hostkey)
 	{
