@@ -1403,28 +1403,23 @@ static void cmd_cat(int idx, int argc, char* argv[])
 
 static void cmd_mkdir(int idx, int argc, char* argv[])
 {
-	struct session* s = &sessions[idx];
+	FSSpec spec;
+	long newDirID;
+	OSErr e;
 
 	if (argc < 2)
 	{
-		vt_write(idx, "usage: mkdir <name>\r\n");
+		vt_write(idx, "usage: mkdir <name or path>\r\n");
 		return;
 	}
 
-	Str255 pname;
-	{
-		int len = strlen(argv[1]);
-		if (len > 255) len = 255;
-		pname[0] = len;
-		memcpy(pname + 1, argv[1], len);
-	}
-
-	long newDirID;
-	OSErr e = DirCreate(s->shell_vRefNum, s->shell_dirID, pname, &newDirID);
+	/* same path rules as the other commands ("a/b", "../x", "HD:x") */
+	e = resolve_path(idx, argv[1], &spec);
+	if (e == noErr) { vt_write(idx, "mkdir: already exists\r\n"); return; }
+	if (e != fnfErr) { vt_write(idx, "mkdir: parent folder not found\r\n"); return; }
+	e = FSpDirCreate(&spec, smSystemScript, &newDirID);
 	if (e != noErr)
-	{
 		vt_write(idx, "mkdir: failed to create directory\r\n");
-	}
 }
 
 /* wait for y/n + Enter, pumping events to keep UI alive */
