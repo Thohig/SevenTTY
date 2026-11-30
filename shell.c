@@ -84,6 +84,7 @@ pascal void shell_ot_timeout_notifier(void* context, OTEventCode event,
 void shell_prompt(int idx);
 static void shell_execute(int idx, char* line);
 static void shell_execute_one(int idx, char* line);
+static void shell_dispatch(int idx, int argc, char* argv[]);
 static void copy_cstr_trunc(char* dst, size_t dst_size, const char* src);
 static OSType parse_ostype(const char* s);
 static void shell_complete(int idx);
@@ -593,8 +594,10 @@ static long get_dir_id(FSSpec* spec)
 /* ------------------------------------------------------------------ */
 
 /* parse a command line into argc/argv, handling quoting and backslash escapes.
-   modifies line in-place to collapse escape sequences. */
-static int parse_args(char* line, char* argv[], int max_args)
+   modifies line in-place to collapse escape sequences.  lit (may be NULL)
+   gets 1 for an argument whose * and ? are literal: quoted, or escaped
+   as \* and \? */
+static int parse_args(char* line, char* argv[], unsigned char lit[], int max_args)
 {
 	int argc = 0;
 	char* p = line;
@@ -604,6 +607,7 @@ static int parse_args(char* line, char* argv[], int max_args)
 		/* skip whitespace */
 		while (*p == ' ' || *p == '\t') p++;
 		if (*p == '\0') break;
+		if (lit) lit[argc] = (*p == '"' || *p == '\'');
 
 		if (*p == '"')
 		{
@@ -632,6 +636,13 @@ static int parse_args(char* line, char* argv[], int max_args)
 					/* escaped space: collapse to literal space */
 					*dst++ = ' ';
 					p += 2;
+				}
+				else if (*p == '\\' && (*(p+1) == '*' || *(p+1) == '?'))
+				{
+					/* escaped wildcard: a literal * or ? in a file name */
+					*dst++ = *(p+1);
+					p += 2;
+					if (lit) lit[argc - 1] = 1;
 				}
 				else if (*p == ' ' || *p == '\t')
 				{
@@ -1602,141 +1613,58 @@ static void shell_paged_write(int idx, const char** lines, int nlines)
 	}
 }
 
+/* rm [-i] [-f] <file ...>: delete files (not folders: rmdir or trash).
+   Wildcards are expanded by the shell; "rm *" needs -f (see glob_prepare). */
 static void cmd_rm(int idx, int argc, char* argv[])
 {
 	int i;
 	int interactive = 0;
 	int start = 1;
 
-	if (argc < 2)
+	while (start < argc && argv[start][0] == '-' && argv[start][1])
 	{
-		vt_write(idx, "usage: rm [-i] <file ...>\r\n");
-		return;
-	}
-
-	if (argc >= 2 && strcmp(argv[1], "-i") == 0)
-	{
-		interactive = 1;
-		start = 2;
+		if (strcmp(argv[start], "-i") == 0) interactive = 1;
+		else if (strcmp(argv[start], "-f") == 0) ;
+		else { printf_s(idx, "rm: unknown option %s\r\n", argv[start]); return; }
+		start++;
 	}
 
 	if (start >= argc)
 	{
-		vt_write(idx, "usage: rm [-i] <file ...>\r\n");
+		vt_write(idx, "usage: rm [-i] [-f] <file ...>\r\n");
 		return;
 	}
 
 	for (i = start; i < argc; i++)
 	{
-		if (is_glob(argv[i]))
+		FSSpec spec;
+		OSErr e = resolve_path(idx, argv[i], &spec);
+		if (e != noErr)
 		{
-			/* expand glob against current directory */
-			struct session* s = &sessions[idx];
-			CInfoPBRec pb;
-			Str255 name;
-			short gi;
-			int matched = 0;
-
-			for (gi = 1; ; gi++)
-			{
-				FSSpec fspec;
-				OSErr e;
-				char name_c[256];
-				int nl;
-
-				memset(&pb, 0, sizeof(pb));
-				pb.hFileInfo.ioNamePtr = name;
-				pb.hFileInfo.ioVRefNum = s->shell_vRefNum;
-				pb.hFileInfo.ioDirID = s->shell_dirID;
-				pb.hFileInfo.ioFDirIndex = gi;
-
-				if (PBGetCatInfoSync(&pb) != noErr) break;
-
-				nl = name[0];
-				if (nl > 255) nl = 255;
-				memcpy(name_c, name + 1, nl);
-				name_c[nl] = '\0';
-
-				/* skip directories */
-				if (pb.hFileInfo.ioFlAttrib & ioDirMask) continue;
-
-				if (!glob_match(argv[i], name_c)) continue;
-
-				matched++;
-
-				if (interactive)
-				{
-					vt_write(idx, "rm: delete ");
-					vt_write(idx, name_c);
-					vt_write(idx, "? (y/n) ");
-					if (!shell_confirm(idx)) continue;
-				}
-
-				fspec.vRefNum = s->shell_vRefNum;
-				fspec.parID = s->shell_dirID;
-				fspec.name[0] = name[0];
-				memcpy(fspec.name + 1, name + 1, name[0]);
-
-				e = FSpDelete(&fspec);
-				if (e == noErr)
-				{
-					gi--; /* deleted entry shifts directory indices down */
-				}
-				else if (e == fLckdErr)
-				{
-					vt_write(idx, "rm: locked: ");
-					vt_write(idx, name_c);
-					vt_write(idx, "\r\n");
-				}
-				else if (e == fBsyErr)
-				{
-					vt_write(idx, "rm: busy: ");
-					vt_write(idx, name_c);
-					vt_write(idx, "\r\n");
-				}
-				else if (e != noErr)
-				{
-					vt_write(idx, "rm: failed: ");
-					vt_write(idx, name_c);
-					vt_write(idx, "\r\n");
-				}
-			}
-
-			if (!matched)
-			{
-				vt_write(idx, "rm: no match: ");
-				vt_write(idx, argv[i]);
-				vt_write(idx, "\r\n");
-			}
+			printf_s(idx, "rm: not found: %s\r\n", argv[i]);
+			continue;
 		}
-		else
+		if (is_directory(&spec))
 		{
-			FSSpec spec;
-			OSErr e = resolve_path(idx, argv[i], &spec);
-			if (e != noErr)
-			{
-				vt_write(idx, "rm: not found: ");
-				vt_write(idx, argv[i]);
-				vt_write(idx, "\r\n");
-				continue;
-			}
-
-			if (interactive)
-			{
-				vt_write(idx, "rm: delete ");
-				vt_write(idx, argv[i]);
-				vt_write(idx, "? (y/n) ");
-				if (!shell_confirm(idx)) continue;
-			}
-
-			e = FSpDelete(&spec);
-			if (e == fLckdErr)
-				vt_write(idx, "rm: file is locked\r\n");
-			else if (e == fBsyErr)
-				vt_write(idx, "rm: file is busy\r\n");
-			else if (e != noErr)
-				vt_write(idx, "rm: delete failed\r\n");
+			printf_s(idx, "rm: %s is a folder (use rmdir or trash)\r\n", argv[i]);
+			continue;
 		}
+
+		if (interactive)
+		{
+			vt_write(idx, "rm: delete ");
+			vt_write(idx, argv[i]);
+			vt_write(idx, "? (y/n) ");
+			if (!shell_confirm(idx)) continue;
+		}
+
+		e = FSpDelete(&spec);
+		if (e == fLckdErr)
+			printf_s(idx, "rm: locked: %s\r\n", argv[i]);
+		else if (e == fBsyErr)
+			printf_s(idx, "rm: busy: %s\r\n", argv[i]);
+		else if (e != noErr)
+			printf_s(idx, "rm: delete failed: %s (error %d)\r\n", argv[i], (int)e);
 	}
 }
 
@@ -12700,7 +12628,7 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    cp <src> <dst>     copy file (both forks)",
 		"    mv <src> <dst>     rename, or move into a folder (same disk)",
 		"    trash <path> ...   move files or folders to the Trash",
-		"    rm [-i] <file>     delete file (-i=confirm)",
+		"    rm [-i] <file>...  delete files (-i=confirm; rm * needs -f)",
 		"    mkdir [-p] <path>  create directory (-p: and missing parents)",
 		"    rmdir <dir>        remove empty directory",
 		"    touch <file>       create or update timestamp",
@@ -12710,6 +12638,8 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    which <command>    find application path",
 		"    wc [-lwc] <file>   line/word/byte count",
 		"    rot13 <file>       ROT13 encode/decode",
+		"    wildcards: * and ? match file names (cat *.txt, cp *.c Mapp,",
+		"      ls sub/*.h); quote or write \\* to keep them as they are",
 		"    dos2unix <file>    CRLF to LF (in-place)",
 		"    unix2dos <file>    LF to CRLF (in-place)",
 		"    mac2unix <file>    CR to LF (in-place)",
@@ -13694,6 +13624,276 @@ static int expand_vars(int idx, const char* in, char* out, int max)
 	return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* wildcards: * and ? in arguments                                     */
+/* ------------------------------------------------------------------ */
+
+/* Arguments with * or ? (not quoted, not escaped as \* \?) are matched
+   against the names in their folder, as Unix shells do: *.txt,
+   sub/ *.c (without the space), HD:Projekt:*.h, ../a?.bin.  Case does not matter,
+   invisible files are skipped and so are names starting with "." unless
+   the pattern does.  Wildcards work in the last part only.  A pattern
+   that matches nothing is passed on unchanged (the command then says
+   "not found").  Commands that take one file are run once per match. */
+
+#define GLOB_MAX_NAMES 512
+#define GLOB_BUF_SIZE  16384
+
+enum { GLOB_NONE, GLOB_INLINE, GLOB_EACH };
+
+struct glob_job {
+	int mode;
+	int status;            /* for a refused line */
+	char* buf; size_t used;
+	char** names; int nnames;
+	char** argv; int argc; /* GLOB_INLINE: the whole line; GLOB_EACH: argv[slot] is replaced */
+	int slot;
+	int header;            /* print "==> name <==" before each file */
+};
+
+/* arguments are not file names (addresses, URLs, AppleScript, numbers) */
+static const char* const glob_raw_cmds[] = {
+	"ftp", "scp", "wget", "ssh", "telnet", "nc", "host", "ping", "osa", "sshd",
+	"help", "?", "history", "seq", "peek", "poke", "pcicfg", "poll", "membuf",
+	"regs", "gestalt", "date", "cal", "sleep", "ticks", "expr", NULL
+};
+/* take one file: run once per match */
+static const char* const glob_each_cmds[] = {
+	"cat", "more", "less", "type", "touch", "getinfo", "info", "file", "chown",
+	"settype", "setcreator", "chmod", "chattr", "label", "md5sum", "sha1sum",
+	"sha256sum", "sha512sum", "crc32", "wc", "head", "hexdump", "strings", "nl",
+	"rev", "dos2unix", "unix2dos", "mac2unix", "unix2mac", "fold", "xxd", "cut",
+	"grep", "realpath", "macbin", "debinhex", "unbin", "tx", "open", "rmdir",
+	"cp", "copy", "mv", "ren", "rename", NULL
+};
+/* print a header per file when there are several */
+static const char* const glob_header_cmds[] = {
+	"head", "hexdump", "strings", "nl", "rev", "fold", "xxd", "cut", "grep", NULL
+};
+
+static int glob_in(const char* cmd, const char* const* list)
+{
+	for (; *list; list++) if (strcmp(cmd, *list) == 0) return 1;
+	return 0;
+}
+
+static int glob_add(struct glob_job* g, const char* a, const char* b)
+{
+	size_t la = strlen(a), lb = b ? strlen(b) : 0;
+	if (g->nnames >= GLOB_MAX_NAMES || g->used + la + lb + 1 > GLOB_BUF_SIZE) return -1;
+	g->names[g->nnames++] = g->buf + g->used;
+	memcpy(g->buf + g->used, a, la);
+	if (lb) memcpy(g->buf + g->used + la, b, lb);
+	g->used += la + lb;
+	g->buf[g->used++] = '\0';
+	return 0;
+}
+
+/* the part after the last / or : */
+static const char* glob_last_part(const char* arg)
+{
+	const char* p = arg;
+	const char* q;
+	for (q = arg; *q; q++) if (*q == '/' || *q == ':') p = q + 1;
+	return p;
+}
+
+/* add the matches of one pattern; the number added, or -1 when full */
+static int glob_expand(int idx, const char* arg, struct glob_job* g)
+{
+	struct session* s = &sessions[idx];
+	const char* pat = glob_last_part(arg);
+	char dir[256];
+	short vref = s->shell_vRefNum;
+	long dirid = s->shell_dirID;
+	short index;
+	int found = 0;
+	size_t dl = (size_t)(pat - arg);
+
+	if (!is_glob(pat) || dl >= sizeof(dir)) return 0;
+	memcpy(dir, arg, dl);
+	dir[dl] = '\0';
+	if (is_glob(dir)) return 0;   /* wildcards in folder names: not supported */
+	if (dl > 0)
+	{
+		char d2[256];
+		FSSpec spec;
+		strcpy(d2, dir);
+		if (d2[dl - 1] == '/') d2[dl - 1] = '\0';   /* "sub/" -> "sub", "/" -> here */
+		if (d2[0])
+		{
+			if (resolve_path_alias(idx, d2, &spec) != noErr || !is_directory(&spec)) return 0;
+			vref = spec.vRefNum;
+			dirid = get_dir_id(&spec);
+		}
+	}
+
+	for (index = 1; ; index++)
+	{
+		CInfoPBRec pb;
+		Str255 name;
+		char nc[256];
+		int invis;
+
+		memset(&pb, 0, sizeof(pb));
+		name[0] = 0;
+		pb.hFileInfo.ioNamePtr = name;
+		pb.hFileInfo.ioVRefNum = vref;
+		pb.hFileInfo.ioDirID = dirid;
+		pb.hFileInfo.ioFDirIndex = index;
+		if (PBGetCatInfoSync(&pb) != noErr) break;
+		memcpy(nc, name + 1, name[0]);
+		nc[name[0]] = '\0';
+		if (pb.hFileInfo.ioFlAttrib & ioDirMask)
+			invis = (pb.dirInfo.ioDrUsrWds.frFlags & kIsInvisible) != 0;
+		else
+			invis = (pb.hFileInfo.ioFlFndrInfo.fdFlags & kIsInvisible) != 0;
+		if (invis) continue;
+		if (nc[0] == '.' && pat[0] != '.') continue;
+		if (!glob_match(pat, nc)) continue;
+		if (glob_add(g, dir, nc)) return -1;
+		found++;
+	}
+	return found;
+}
+
+static void glob_free(struct glob_job* g)
+{
+	if (g->buf) free(g->buf);
+	if (g->names) free(g->names);
+	if (g->argv) free(g->argv);
+	g->buf = NULL; g->names = NULL; g->argv = NULL;
+}
+
+/* 0: go ahead (g->mode says how), -1: the line was refused (message printed) */
+static int glob_prepare(int idx, int argc, char* argv[], const unsigned char lit[], struct glob_job* g)
+{
+	const char* cmd = argv[0];
+	int i, nglob = 0, all_star = 0, force = 0, is_rm;
+	int start[MAX_ARGS], count[MAX_ARGS];
+
+	memset(g, 0, sizeof(*g));
+	g->status = 1;
+	if (glob_in(cmd, glob_raw_cmds)) return 0;
+	for (i = 1; i < argc; i++)
+		if (!lit[i] && is_glob(argv[i])) nglob++;
+	if (nglob == 0) return 0;
+
+	g->buf = (char*)malloc(GLOB_BUF_SIZE);
+	g->names = (char**)malloc(GLOB_MAX_NAMES * sizeof(char*));
+	g->argv = (char**)malloc((MAX_ARGS + GLOB_MAX_NAMES + 1) * sizeof(char*));
+	if (!g->buf || !g->names || !g->argv)
+	{
+		printf_s(idx, "%s: not enough memory for wildcards\r\n", cmd);
+		glob_free(g);
+		return -1;
+	}
+
+	is_rm = strcmp(cmd, "rm") == 0 || strcmp(cmd, "del") == 0 || strcmp(cmd, "delete") == 0;
+	for (i = 1; i < argc; i++)
+	{
+		count[i] = 0;
+		start[i] = g->nnames;
+		if (strcmp(argv[i], "-f") == 0) force = 1;
+		if (lit[i] || !is_glob(argv[i])) continue;
+		{
+			const char* lp = glob_last_part(argv[i]);
+			int n = glob_expand(idx, argv[i], g);
+			if (n < 0)
+			{
+				printf_s(idx, "%s: too many matches for %s (at most %d)\r\n", cmd, argv[i], GLOB_MAX_NAMES);
+				glob_free(g);
+				return -1;
+			}
+			if (n > 0 && lp[0] && strspn(lp, "*") == strlen(lp)) all_star += n;
+			if (n == 0 && glob_add(g, argv[i], NULL)) { glob_free(g); return -1; }   /* unchanged */
+			count[i] = g->nnames - start[i];
+		}
+	}
+
+	/* "rm *" empties a folder: only with -f */
+	if (is_rm && all_star && !force)
+	{
+		printf_s(idx, "%s: '*' matches all %d items here; use '%s -f ...' if you mean it\r\n",
+		         cmd, all_star, cmd);
+		glob_free(g);
+		return -1;
+	}
+
+	if (glob_in(cmd, glob_each_cmds))
+	{
+		int n = 0, total = 0;
+		g->slot = -1;
+		for (i = 0; i < argc; i++)
+		{
+			if (i > 0 && !lit[i] && is_glob(argv[i]))
+			{
+				total += count[i];
+				if (g->slot < 0) { g->slot = n; g->argv[n++] = NULL; }
+				continue;
+			}
+			g->argv[n++] = argv[i];
+		}
+		g->argc = n;
+		g->argv[n] = NULL;
+		/* the matches, in order; keep only those (drop the ranges' gaps) */
+		{
+			int k = 0, j;
+			for (i = 1; i < argc; i++)
+				for (j = 0; j < count[i]; j++) g->names[k++] = g->names[start[i] + j];
+			g->nnames = k;
+		}
+		if (total > 1 && (strcmp(cmd, "cp") == 0 || strcmp(cmd, "copy") == 0 || strcmp(cmd, "mv") == 0 ||
+		                  strcmp(cmd, "ren") == 0 || strcmp(cmd, "rename") == 0))
+		{
+			FSSpec dspec;
+			const char* last = argv[argc - 1];
+			if (g->slot == g->argc - 1 || resolve_path(idx, last, &dspec) != noErr || !is_directory(&dspec))
+			{
+				printf_s(idx, "%s: %d files: the last argument must be a folder\r\n", cmd, total);
+				glob_free(g);
+				return -1;
+			}
+		}
+		g->header = total > 1 && glob_in(cmd, glob_header_cmds);
+		g->mode = GLOB_EACH;
+		return 0;
+	}
+
+	{
+		int n = 0, j;
+		for (i = 0; i < argc; i++)
+		{
+			if (i > 0 && !lit[i] && is_glob(argv[i]))
+			{
+				for (j = 0; j < count[i]; j++) g->argv[n++] = g->names[start[i] + j];
+				continue;
+			}
+			g->argv[n++] = argv[i];
+		}
+		g->argv[n] = NULL;
+		g->argc = n;
+		g->mode = GLOB_INLINE;
+	}
+	return 0;
+}
+
+/* GLOB_EACH: once per match; the status is the worst one */
+static void glob_run_each(int idx, struct glob_job* g)
+{
+	int k, worst = 0, st_now;
+	for (k = 0; k < g->nnames; k++)
+	{
+		g->argv[g->slot] = g->names[k];
+		if (g->header) printf_s(idx, "%s==> %s <==\r\n", k ? "\r\n" : "", g->names[k]);
+		shell_dispatch(idx, g->argc, g->argv);
+		st_now = shell_get_status(idx);
+		if (st_now > worst) worst = st_now;
+		if (sessions[idx].worker_mode != WORKER_NONE) break;   /* went async: stop here */
+	}
+	shell_set_status(idx, worst);
+}
+
 static void shell_execute_one(int idx, char* line)
 {
 	char line_copy[256];
@@ -13708,7 +13908,9 @@ static void shell_execute_one(int idx, char* line)
 	}
 
 	char* argv[MAX_ARGS];
-	int argc = parse_args(line_copy, argv, MAX_ARGS);
+	unsigned char lit[MAX_ARGS];
+	int argc = parse_args(line_copy, argv, lit, MAX_ARGS);
+	struct glob_job gj;
 
 	if (argc == 0) return;
 	st_begin(idx, argv[0]);
@@ -13732,6 +13934,14 @@ static void shell_execute_one(int idx, char* line)
 		}
 	}
 
+	/* wildcards are expanded before the redirect creates its file,
+	   so "cat *.txt > all.txt" does not read all.txt */
+	if (glob_prepare(idx, argc, argv, lit, &gj) < 0)
+	{
+		shell_set_status(idx, gj.status);
+		return;
+	}
+
 	if (redir_file != NULL)
 	{
 		struct session* s = &sessions[idx];
@@ -13740,6 +13950,19 @@ static void shell_execute_one(int idx, char* line)
 		s->redir_quiet = 1;
 	}
 
+	if (gj.mode == GLOB_EACH) glob_run_each(idx, &gj);
+	else if (gj.mode == GLOB_INLINE) shell_dispatch(idx, gj.argc, gj.argv);
+	else shell_dispatch(idx, argc, argv);
+	glob_free(&gj);
+
+	/* close redirect unless nc took over (it runs async) */
+	if (sessions[idx].worker_mode != WORKER_NC)
+		redir_close(idx);
+}
+
+/* run one command (argv[0]) with its arguments */
+static void shell_dispatch(int idx, int argc, char* argv[])
+{
 	char* cmd = argv[0];
 
 	if      (strcmp(cmd, "ls") == 0)         cmd_ls(idx, argc, argv);
@@ -13894,9 +14117,6 @@ static void shell_execute_one(int idx, char* line)
 		}
 	}
 
-	/* close redirect unless nc took over (it runs async) */
-	if (sessions[idx].worker_mode != WORKER_NC)
-		redir_close(idx);
 }
 
 /* ------------------------------------------------------------------ */
