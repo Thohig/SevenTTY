@@ -241,6 +241,11 @@ static int send_packet(sshd_conn *c, const uint8_t *payload, size_t plen)
 	return 0;
 }
 
+/* RFC 4253 7.1: between our KEXINIT and our NEWKEYS only kex messages may
+   be sent.  Output the platform produces meanwhile (channel data, window
+   adjust, exit, keepalive) waits and goes out in kex_resume(). */
+static int kex_hold(const sshd_conn *c) { return c->in_kex && !c->kex_replied; }
+
 static int send_simple(sshd_conn *c, uint8_t type)
 {
 	return send_packet(c, &type, 1);
@@ -346,6 +351,15 @@ static void derive(sshd_conn *c, const uint8_t *kmp, size_t kmp_len, const uint8
 	sha256_final(&h, out + 32);
 }
 
+static int flush_outq(sshd_conn *c);
+
+/* send what kex_hold() kept back: a due WINDOW_ADJUST, queued data, a pending exit */
+static int kex_resume(sshd_conn *c)
+{
+	if (c->app_window && c->local_consumed >= c->app_window / 2 && sshd_consumed(c, 0) < 0) return -1;
+	return flush_outq(c);
+}
+
 static int handle_ecdh_init(sshd_conn *c, const uint8_t *p, size_t n)
 {
 	rbuf r; size_t qc_len; const uint8_t *qc;
@@ -401,7 +415,7 @@ static int handle_ecdh_init(sshd_conn *c, const uint8_t *p, size_t n)
 	c->enc_out = 1;
 	if (c->strict) c->seq_out = 0;
 	logf_(c, "key exchange done%s", c->strict ? " (strict)" : "");
-	return 0;
+	return kex_resume(c);
 }
 
 /* ------------------------------------------------------------------ */
@@ -440,26 +454,26 @@ static int handle_userauth(sshd_conn *c, const uint8_t *p, size_t n)
 		crypto_wipe(pass, sizeof(pass));
 		c->auth_tries++;
 	} else if (str_eq(m, ml, "publickey") && c->cb.auth_pubkey) {
-		uint8_t has_sig; size_t al, bl, kl, tl; const uint8_t *alg, *blob, *k;
+		uint8_t has_sig; size_t al, bl, kl, tl; const uint8_t *alg, *blob, *k, *kt;
 		rbuf br;
 		has_sig = r_u8(&r);
 		alg = r_str(&r, &al); blob = r_str(&r, &bl);
 		if (r.err) return protocol_error(c, "bad publickey request");
 		if (!str_eq(alg, al, "ssh-ed25519")) return send_auth_failure(c);
 		r_init(&br, blob, bl);
-		r_str(&br, &tl); k = r_str(&br, &kl);
-		if (br.err || kl != 32) return send_auth_failure(c);
+		kt = r_str(&br, &tl); k = r_str(&br, &kl);
+		if (br.err || !str_eq(kt, tl, "ssh-ed25519") || kl != 32) return send_auth_failure(c);
 		if (!c->cb.auth_pubkey(c->cb.ctx, c->user, k)) { c->auth_tries++; return send_auth_failure(c); }
 		if (!has_sig) {
 			wbuf w; w_init(&w, c->pay, sizeof(c->pay));
 			w_u8(&w, MSG_USERAUTH_PK_OK); w_str(&w, alg, al); w_str(&w, blob, bl);
 			return send_packet(c, c->pay, w.len);
 		} else {
-			size_t sbl, stl, sgl; const uint8_t *sb, *sg; rbuf sr; wbuf w;
+			size_t sbl, stl, sgl; const uint8_t *sb, *st, *sg; rbuf sr; wbuf w;
 			sb = r_str(&r, &sbl);
 			if (r.err) return protocol_error(c, "bad signature");
-			r_init(&sr, sb, sbl); r_str(&sr, &stl); sg = r_str(&sr, &sgl);
-			if (sr.err || sgl != 64) return send_auth_failure(c);
+			r_init(&sr, sb, sbl); st = r_str(&sr, &stl); sg = r_str(&sr, &sgl);
+			if (sr.err || !str_eq(st, stl, "ssh-ed25519") || sgl != 64) return send_auth_failure(c);
 			/* signed data: string session_id + request up to (excluding) the signature */
 			w_init(&w, c->pkt, sizeof(c->pkt));
 			w_str(&w, c->session_id, 32);
@@ -489,6 +503,7 @@ fail:
 
 static int flush_outq(sshd_conn *c)
 {
+	if (kex_hold(c)) return 0;
 	while (c->chan_open && !c->chan_close_sent && c->outq_len > 0 && c->remote_window > 0) {
 		wbuf w; size_t n = c->outq_len;
 		if (n > c->remote_window) n = c->remote_window;
@@ -626,9 +641,13 @@ static int handle_packet(sshd_conn *c, const uint8_t *p, size_t n, uint32_t seq)
 	case MSG_KEX_ECDH_INIT:
 		return handle_ecdh_init(c, p, n);
 	case MSG_NEWKEYS:
-		if (!c->enc_out) return protocol_error(c, "NEWKEYS before kex reply");
+		/* only after our ECDH_REPLY in the kex now running, also on rekeys */
+		if (!c->in_kex || !c->kex_replied) return protocol_error(c, "NEWKEYS before kex reply");
 		memcpy(c->key_in, c->next_in, 64); crypto_wipe(c->next_in, 64);
 		c->enc_in = 1; c->in_kex = 0; c->first_kex_done = 1;
+		/* strict kex: reset after every NEWKEYS, for the whole connection.
+		   seq_in was already counted up for this packet. */
+		if (c->strict) c->seq_in = 0;
 		return 0;
 	case MSG_SERVICE_REQUEST: {
 		rbuf r; size_t l; const uint8_t *s; wbuf w;
@@ -747,10 +766,7 @@ static int process_input(sshd_conn *c)
 			if (padlen + 1 > len) return protocol_error(c, "bad padding");
 			c->seq_in++;
 			{
-				int was_enc = c->enc_in;
 				int rc = handle_packet(c, c->inbuf + 5, len - 1 - padlen, seq);
-				/* strict kex: reset receive sequence number after NEWKEYS */
-				if (!was_enc && c->enc_in && c->strict) c->seq_in = 0;
 				memmove(c->inbuf, c->inbuf + need, c->inlen - need);
 				c->inlen -= need;
 				if (rc < 0) return rc;
@@ -813,7 +829,7 @@ int sshd_consumed(sshd_conn *c, size_t n)
 	wbuf w;
 	if (!c->app_window || !c->chan_open || c->chan_close_sent || c->state == ST_CLOSED) return 0;
 	c->local_consumed += (uint32_t)n;
-	if (c->local_consumed < c->app_window / 2) return 0;
+	if (c->local_consumed < c->app_window / 2 || kex_hold(c)) return 0;
 	w_init(&w, c->pay, sizeof(c->pay));
 	w_u8(&w, MSG_CHANNEL_WINDOW_ADJUST); w_u32(&w, c->chan_remote); w_u32(&w, c->local_consumed);
 	c->local_consumed = 0;
@@ -841,7 +857,7 @@ int sshd_exit(sshd_conn *c, uint32_t status)
 {
 	wbuf w;
 	if (!c->chan_open || c->chan_close_sent) return 0;
-	if (c->outq_len > 0) {           /* finish sending output first */
+	if (c->outq_len > 0 || kex_hold(c)) {   /* finish output / kex first */
 		c->exit_pending = 1; c->exit_status = status;
 		return flush_outq(c);
 	}
@@ -864,7 +880,7 @@ int sshd_exit(sshd_conn *c, uint32_t status)
 int sshd_keepalive(sshd_conn *c)
 {
 	wbuf w;
-	if (c->state != ST_PACKETS || !c->authed) return 0;
+	if (c->state != ST_PACKETS || !c->authed || kex_hold(c)) return 0;
 	w_init(&w, c->pay, sizeof(c->pay));
 	w_u8(&w, MSG_GLOBAL_REQUEST); w_cstr(&w, "keepalive@openssh.com"); w_u8(&w, 1);
 	return send_packet(c, c->pay, w.len);

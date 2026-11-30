@@ -3,6 +3,13 @@
 SSH client, local shell, and terminal emulator for classic Mac OS 7/8/9.
 Fork of [ssheven](https://github.com/cy384/ssheven) by cy384. GitHub: LXXero/SevenTTY
 
+**This checkout is the `sshd-server` branch** (private remote `backup` =
+Thohig/SevenTTY-sshd; `origin` = LXXero upstream). It adds an SSH *server*
+(`sshd` command) and a test-bench shell. It lives inside `~/code/system9ssh`,
+whose README.md is the main documentation (deploy, first install, UTM, the
+G4); read that first. The sections below marked upstream describe the
+original client.
+
 ## Build Environment
 
 ### Retro68 Cross-Compiler
@@ -40,7 +47,20 @@ cmake --build . --parallel $(nproc)
 
 Build outputs: `SevenTTY.bin` (MacBinary), `SevenTTY.dsk` (HFS disk image), `SevenTTY.APPL` (raw application)
 
-### Deploy to QEMU Emulator
+### Deploy (this fork)
+
+From `~/code/system9ssh` (PPC builds only, Mac OS 9.2.1 in UTM or the G4):
+
+```bash
+./deploy.sh                    # build next SevenTTY-NNN.bin, serve on :8000
+./deploy.sh --install [--utm]  # build and install over ssh into the running SevenTTY
+./deploy.sh --first [--utm]    # first install on a new Mac (setup block, see README)
+./app.sh apps/<name> --utm     # build/run a separate Retro68 app (also `mac9`)
+```
+
+Never give anyone a `--first` build: it carries your public key and turns on sshd.
+
+### Deploy to QEMU Emulator (upstream, not used here)
 
 ```bash
 hmount ~/git/quadra800/full-os8.1.hda
@@ -64,11 +84,15 @@ Do NOT modify files inside these submodule directories.
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `app.c` | ~2800 | Main event loop, window/session management, menus, preferences, connection, key batching |
+| `app.c` | ~3200 | Main event loop, window/session management, menus, preferences, connection, key batching |
 | `app.h` | ~270 | All shared types: `struct session` (incl. `thread_id`), `struct window_context`, `struct console_metrics`, `struct preferences` |
 | `console.c` | ~1900 | Terminal drawing (color + fast mode), symbol font, 256-color/RGB, font metrics, scrollback, cursor, mouse selection, tab bar |
 | `console.h` | ~42 | Console function prototypes (incl. `output_callback`) |
-| `shell.c` | ~10400 | Local shell: 30+ commands (ls, cd, cat, cp, mv, rm, mkdir, ps, free, df, etc.), tab completion, history, FTP client, wget/scp file transfer |
+| `shell.c` | ~14700 | Local shell: many commands (ls, cd, cat, cp, mv, rm, mkdir, ps, free, df, etc.), wildcards, `;`/`&&`/`\|\|` lists, tab completion, history, FTP client, wget/scp file transfer, test-bench commands (peek/poke, pcicfg, rlist, osa, ...) |
+| `sshd_mac.c` | ~1750 | sshd on Mac OS: Open Transport listener, server thread, session tab, `sshd` command, prefs/keys, setup block (`--first`) |
+| `sshd-core/sshd.c` | ~900 | Portable SSH-2 server engine, no OS calls (see below) |
+| `runlog.c` | ~300 | Run log with BEGIN/END lines and crash analysis (`lastrun`) |
+| `macbinary.c`, `binhex.c`, `rsrcfork.c` | ~100-220 | MacBinary, BinHex 4.0 and resource fork parsers (host tests in `tools/test_*.c`) |
 | `shell.h` | ~12 | Shell function prototypes |
 | `telnet.c` | ~985 | Telnet and raw TCP (nc): OT connection, telnet IAC negotiation, read threads, inline nc |
 | `telnet.h` | ~17 | Telnet/nc function prototypes (incl. `tcp_output_callback`) |
@@ -86,7 +110,35 @@ Do NOT modify files inside these submodule directories.
 | `tools/generate_unicode_table.py` | ~370 | Generates `unicode.h` translation table |
 | `tools/itermcolors2sttheme.py` | ~36 | Converts iTerm2 color schemes to `.sttheme` format |
 
-## Architecture
+## sshd Architecture (this fork)
+
+- **`sshd-core/`**: the SSH engine. No sockets, threads or OS calls: the
+  platform feeds bytes in (`sshd_feed`) and gets bytes out through callbacks.
+  curve25519-sha256 with strict kex (required), ssh-ed25519, chacha20-poly1305,
+  password and ed25519 keys. Crypto: Monocypher + own SHA-256. Engine calls
+  never yield.
+- **Server thread** (`sshd_mac.c`): a cooperative Thread Manager thread that
+  only moves bytes between Open Transport and the engine and queues requests.
+- **Main thread**: all shell work happens in `sshd_mac_idle()`, called from
+  the event loop in `app.c`. A login opens a local shell tab; its output is
+  mirrored to the client.
+- Rekeying: between our KEXINIT and our NEWKEYS the engine holds channel
+  output (`kex_hold`) and sends it in `kex_resume`.
+- Debug log: `Preferences:SevenTTY sshd log`, flushed per line.
+
+Host tests (run from `sshd-core/`, see `sshd-core/README.md`):
+
+```bash
+cc -g -fsanitize=address,undefined -o /tmp/test_hardening test_hardening.c sshd.c sha256.c monocypher.c monocypher-ed25519.c && /tmp/test_hardening
+cc -g -O1 -fsanitize=address,undefined -o /tmp/fuzz_sshd fuzz_sshd.c sshd.c sha256.c monocypher.c monocypher-ed25519.c && /tmp/fuzz_sshd 200000
+cc -O2 -o /tmp/test_sshd test_linux.c sshd.c sha256.c monocypher.c monocypher-ed25519.c   # OpenSSH test server, 127.0.0.1:2222
+```
+
+Port 2222 is UTM's port forward on the MacBook; change the port in a copy of
+`test_linux.c` when UTM is running. The test server writes `hostkey.seed` in
+the current folder. Check rekeying with `ssh -o RekeyLimit=16K ... sink`.
+
+## Architecture (upstream client)
 
 ### Multi-Window / Multi-Session
 
