@@ -19,3 +19,12 @@ Hardening checks and the mutation fuzzer (host, with sanitizers):
     /tmp/test_hardening
     cc -g -O1 -fsanitize=address,undefined -o /tmp/fuzz_sshd fuzz_sshd.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
     /tmp/fuzz_sshd 200000
+
+`test_hardening` also checks rekeying (three rekeys in a row, output held
+between KEXINIT and NEWKEYS). Against OpenSSH, force frequent rekeys:
+
+    head -c 3000000 /dev/zero | ssh -p 2222 -o RekeyLimit=16K mac@127.0.0.1 sink
+
+The test server prints `sink <bytes> <sha256>` when everything arrived. It
+writes `hostkey.seed` in the current folder. On the MacBook port 2222 is
+UTM's port forward: change the port in a copy of `test_linux.c` while UTM runs.
