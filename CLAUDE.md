@@ -122,6 +122,13 @@ Do NOT modify files inside these submodule directories.
 - **Main thread**: all shell work happens in `sshd_mac_idle()`, called from
   the event loop in `app.c`. A login opens a local shell tab; its output is
   mirrored to the client.
+- One login at a time. `serve_connection()` runs on the listener's thread, so
+  its loop calls `busy_poll()`: a second caller waits up to 5 s (`BUSY_WAIT`)
+  for the live login to end and is then served by `server_thread`; otherwise
+  it is accepted on a spare endpoint and gets an unencrypted SSH DISCONNECT 12
+  ("busy: ..."). Without this the caller sat in the OT queue with no banner
+  until the client timed out (fixed in 244abec). Rejecting at once broke
+  `deploy.sh`'s quick reconnect, hence the wait.
 - Rekeying: between our KEXINIT and our NEWKEYS the engine holds channel
   output (`kex_hold`) and sends it in `kex_resume`.
 - Debug log: `Preferences:SevenTTY sshd log`, flushed per line.
