@@ -556,6 +556,10 @@ static int handle_channel_request(sshd_conn *c, const uint8_t *p, size_t n)
 	} else if (str_eq(t, tl, "exec")) {
 		size_t cl; const uint8_t *cmd; char cb[512];
 		cmd = r_str(&r, &cl);
+		if (cl >= sizeof(cb)) {   /* never run a cut-off command */
+			logf_(c, "exec command too long (at most 511 bytes)", NULL);
+			cl = 0; r.err = 1;
+		}
 		str_copy(cb, sizeof(cb), cmd, cl);
 		ok = !r.err && !c->chan_started && c->cb.on_exec && c->cb.on_exec(c->cb.ctx, cb);
 		if (ok) c->chan_started = 1;

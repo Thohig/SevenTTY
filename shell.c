@@ -78,7 +78,9 @@ pascal void shell_ot_timeout_notifier(void* context, OTEventCode event,
 }
 
 /* max arguments for a command */
-#define MAX_ARGS 32
+#define MAX_ARGS 64
+/* longest command line, also over ssh (sshd-core and sshd_mac.c use 512 too) */
+#define SHELL_LINE_MAX 512
 
 /* forward declarations */
 void shell_prompt(int idx);
@@ -658,6 +660,8 @@ static int parse_args(char* line, char* argv[], unsigned char lit[], int max_arg
 		}
 	}
 
+	while (*p == ' ' || *p == '\t') p++;
+	if (*p) return -1;   /* more than max_args */
 	return argc;
 }
 
@@ -13342,7 +13346,7 @@ static void redir_close(int idx)
 static struct
 {
 	int active;
-	char buf[512];
+	char buf[SHELL_LINE_MAX];
 	int pos;
 	char op;            /* operator before the next command: ';', '&', '|' */
 } chain[MAX_SESSIONS];
@@ -13512,7 +13516,7 @@ static void cmd_src(int idx, int argc, char* argv[])
 static void shell_chain_step(int idx)
 {
 	struct session* s = &sessions[idx];
-	char seg[256];
+	char seg[SHELL_LINE_MAX];   /* as big as chain.buf: a part always fits */
 	while (chain[idx].active && s->in_use)
 	{
 		char before, after;
@@ -13554,6 +13558,14 @@ static void shell_execute(int idx, char* line)
 	if (idx < 0 || idx >= MAX_SESSIONS) return;
 	if (script[idx].active) script_abort(idx);
 	rl_end(idx);
+	if (strlen(line) >= sizeof(chain[idx].buf))
+	{
+		/* never run a cut-off line (a shortened path could name another file) */
+		printf_s(idx, "line too long (%d characters, at most %d)\r\n",
+		         (int)strlen(line), (int)sizeof(chain[idx].buf) - 1);
+		shell_set_status(idx, 2);
+		return;
+	}
 	for (p = line; *p == ' ' || *p == '\t'; p++) ;
 	if (*p) rl_begin(idx, line);
 	copy_cstr_trunc(chain[idx].buf, sizeof(chain[idx].buf), line);
@@ -13614,14 +13626,22 @@ static int expand_vars(int idx, const char* in, char* out, int max)
 					return -1;
 				}
 			}
-			for (k = 0; val[k] && o < max - 1; k++) out[o++] = val[k];
+			for (k = 0; val[k]; k++)
+			{
+				if (o >= max - 1) goto too_long;
+				out[o++] = val[k];
+			}
 			continue;
 		}
-		if (o < max - 1) out[o++] = c;
+		if (o >= max - 1) goto too_long;
+		out[o++] = c;
 		in++;
 	}
 	out[o] = 0;
 	return 0;
+too_long:
+	printf_s(idx, "command too long (at most %d characters)\r\n", max - 1);
+	return -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -13896,7 +13916,7 @@ static void glob_run_each(int idx, struct glob_job* g)
 
 static void shell_execute_one(int idx, char* line)
 {
-	char line_copy[256];
+	char line_copy[SHELL_LINE_MAX];
 	char* redir_file = NULL;
 	int redir_append = 0;
 	int i;
@@ -13912,6 +13932,12 @@ static void shell_execute_one(int idx, char* line)
 	int argc = parse_args(line_copy, argv, lit, MAX_ARGS);
 	struct glob_job gj;
 
+	if (argc < 0)
+	{
+		printf_s(idx, "too many arguments (at most %d)\r\n", MAX_ARGS);
+		shell_set_status(idx, 2);
+		return;
+	}
 	if (argc == 0) return;
 	st_begin(idx, argv[0]);
 
@@ -14645,7 +14671,9 @@ void shell_write(int session_idx, const char* str) { vt_write(session_idx, str);
 
 void shell_run_command(int session_idx, const char* line)
 {
-	char buf[256];
+	/* the ssh command line (S.exec_cmd, at most 511); shell_execute
+	   refuses a longer one instead of cutting it */
+	char buf[SHELL_LINE_MAX + 1];
 	strncpy(buf, line, sizeof(buf) - 1);
 	buf[sizeof(buf) - 1] = '\0';
 	shell_execute(session_idx, buf);
