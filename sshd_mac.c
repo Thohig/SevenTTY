@@ -1003,6 +1003,16 @@ int sshd_mac_is_remote(int session_idx)
 	return session_idx >= 0 && session_idx == S.session_idx;
 }
 
+/* no more keys can come for this session: the client disconnected (the
+   server thread clears S.conn), an ssh exec's stdin has ended, or the
+   session is no longer the ssh one */
+int sshd_mac_no_keys(int session_idx)
+{
+	if (session_idx < 0 || session_idx != S.session_idx) return 1;
+	if (S.rx_len > 0) return 0;
+	return S.conn == NULL || (S.exec_mode && S.stdin_eof);
+}
+
 /* move buffered shell output into the SSH channel */
 static void flush_output(void)
 {

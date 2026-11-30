@@ -1484,6 +1484,12 @@ static void cmd_mkdir(int idx, int argc, char* argv[])
 
 /* wait for y/n + Enter, pumping events to keep UI alive */
 /* for ssh-server sessions: fetch a key typed by the remote client */
+/* a remote session whose client is gone: key-waiting loops must give up */
+static int shell_remote_gone(int idx)
+{
+	return sessions[idx].remote && sshd_mac_no_keys(idx);
+}
+
 static int shell_remote_event(int idx, EventRecord* evt)
 {
 	int k;
@@ -1503,6 +1509,7 @@ static int shell_confirm(int idx)
 
 	while (1)
 	{
+		if (shell_remote_gone(idx)) return 0;  /* client gone: answer no */
 		if (shell_remote_event(idx, &evt) || WaitNextEvent(everyEvent, &evt, 10, NULL))
 		{
 			if (evt.what == keyDown)
@@ -1564,6 +1571,7 @@ static int shell_more_prompt(int idx)
 	vt_write(idx, "\033[7m--more--\033[0m");
 	while (1)
 	{
+		if (shell_remote_gone(idx)) return 1;  /* client gone: stop paging */
 		if (shell_remote_event(idx, &evt) || WaitNextEvent(everyEvent, &evt, 10, NULL))
 		{
 			if (evt.what == keyDown)
@@ -1599,6 +1607,8 @@ static void shell_paged_write(int idx, const char** lines, int nlines)
 	int page_size = wc ? wc->size_y - 2 : 22; /* leave room for prompt */
 	int line_count = 0;
 	int i;
+	/* ssh exec ("ssh mac help | grep x") has no terminal to page on */
+	int paged = sessions[idx].remote != 2;
 
 	for (i = 0; i < nlines; i++)
 	{
@@ -1606,7 +1616,7 @@ static void shell_paged_write(int idx, const char** lines, int nlines)
 		vt_write(idx, "\r\n");
 		line_count++;
 
-		if (line_count >= page_size && i + 1 < nlines)
+		if (paged && line_count >= page_size && i + 1 < nlines)
 		{
 			if (shell_more_prompt(idx))
 				return; /* user pressed q */
