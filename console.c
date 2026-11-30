@@ -1753,6 +1753,13 @@ void printf_s(int session_idx, const char* str, ...)
 
 int bell(void* user)
 {
+	int idx = (int)(intptr_t)user;
+
+	/* ssh-server sessions mirror their output into the local vterm, so a
+	   BEL byte from a remote command (e.g. cat of a binary file) would
+	   beep on the Mac; the remote client rings its own bell instead */
+	if (idx >= 0 && idx < MAX_SESSIONS && sessions[idx].remote) return 1;
+
 	SysBeep(30);
 
 	return 1;
