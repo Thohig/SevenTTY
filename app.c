@@ -1193,13 +1193,13 @@ int new_session(struct window_context* wc, enum SESSION_TYPE type)
 	memset(sessions[idx].scrollback, 0,
 		SCROLLBACK_LINES * SCROLLBACK_COLS * sizeof(struct sb_cell));
 
-	/* allocate shell history (8KB) for local sessions only */
+	/* allocate shell history (16KB) for local sessions only */
 	if (type == SESSION_LOCAL)
 	{
-		sessions[idx].shell_history = (char (*)[256])
-			NewPtr(SHELL_HISTORY_SIZE * 256);
+		sessions[idx].shell_history = (char (*)[SHELL_LINE_MAX])
+			NewPtr(SHELL_HISTORY_SIZE * SHELL_LINE_MAX);
 		if (sessions[idx].shell_history != NULL)
-			memset(sessions[idx].shell_history, 0, SHELL_HISTORY_SIZE * 256);
+			memset(sessions[idx].shell_history, 0, SHELL_HISTORY_SIZE * SHELL_LINE_MAX);
 	}
 
 	add_session_to_window(wc, idx);

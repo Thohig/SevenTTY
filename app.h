@@ -17,6 +17,9 @@
 
 #define COLOR_FROM_THEME -1
 
+/* longest shell command line, typed or over ssh (sshd-core and sshd_mac.c use 512 too) */
+#define SHELL_LINE_MAX 512
+
 #include <libssh2.h>
 
 #include <vterm.h>
@@ -94,16 +97,16 @@ struct session
 	// local shell state (SESSION_LOCAL only)
 	short shell_vRefNum;
 	long shell_dirID;
-	char shell_line[256]; // line buffer
+	char shell_line[SHELL_LINE_MAX]; // line buffer
 	int shell_line_len;
 	int shell_cursor_pos; // cursor position within line buffer
 
 	// command history
 	#define SHELL_HISTORY_SIZE 32
-	char (*shell_history)[256]; /* malloc'd for SESSION_LOCAL only */
+	char (*shell_history)[SHELL_LINE_MAX]; /* malloc'd for SESSION_LOCAL only */
 	int shell_history_count; // total entries stored
 	int shell_history_pos;   // current browse position (-1 = editing new line)
-	char shell_saved_line[256]; // saved line when browsing history
+	char shell_saved_line[SHELL_LINE_MAX]; // saved line when browsing history
 	int shell_saved_len;
 	char wget_url[512]; // last/active wget URL for local wget worker
 	unsigned char wget_no_progress; // wget -n disables live progress redraw

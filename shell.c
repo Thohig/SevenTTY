@@ -79,8 +79,6 @@ pascal void shell_ot_timeout_notifier(void* context, OTEventCode event,
 
 /* max arguments for a command */
 #define MAX_ARGS 64
-/* longest command line, also over ssh (sshd-core and sshd_mac.c use 512 too) */
-#define SHELL_LINE_MAX 512
 
 /* forward declarations */
 void shell_prompt(int idx);
@@ -14320,7 +14318,7 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 				return;
 			}
 			/* buffer printable characters */
-			if (s->shell_line_len < 254 && c >= 32)
+			if (s->shell_line_len < (int)sizeof(s->shell_line) - 2 && c >= 32)
 			{
 				s->shell_line[s->shell_line_len++] = c;
 				s->shell_line[s->shell_line_len] = '\0';
@@ -14597,8 +14595,8 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 			if (s->shell_history != NULL)
 			{
 				int hi = s->shell_history_count % SHELL_HISTORY_SIZE;
-				strncpy(s->shell_history[hi], s->shell_line, 255);
-				s->shell_history[hi][255] = '\0';
+				strncpy(s->shell_history[hi], s->shell_line, SHELL_LINE_MAX - 1);
+				s->shell_history[hi][SHELL_LINE_MAX - 1] = '\0';
 				s->shell_history_count++;
 			}
 
