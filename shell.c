@@ -11117,9 +11117,14 @@ struct pcidev
 static int pci_next(RegEntryIter* it, struct pcidev* d)
 {
 	Boolean done = false;
-	while (pci.iter(it, kRegIterDescendants, &d->e, &done) == noErr && !done)
+	/* the first call descends from the root; later calls must continue the
+	   walk (kRegIterDescendants every time would only dive down the first
+	   branch and never reach the PCI nodes) */
+	RegEntryIterationOp rel = d->n == 0 ? kRegIterDescendants : kRegIterContinue;
+	while (pci.iter(it, rel, &d->e, &done) == noErr && !done)
 	{
 		int ok_v, ok_d, ok_c;
+		rel = kRegIterContinue;
 		unsigned char rb[64];
 		RegPropertyValueSize rn = sizeof(rb), sz = 0, len = sizeof(d->name) - 1;
 		d->vendor = prop_u32(&d->e, "vendor-id", &ok_v);
@@ -11363,6 +11368,84 @@ static void cmd_pcicfg(int idx, int argc, char* argv[])
 	              "       pcicfg write [-b|-h|-w] <dev> <hex offset> <hex value>\r\n"
 	              "       <dev> = number from the list, vendor:device or bus:dev.fn\r\n");
 	shell_set_status(idx, 2);
+}
+
+/* vramdump [-b BASE] -o OFFSET -n LENGTH -: raw bytes of a graphics card's
+   frame buffer to stdout over ssh, also outside the visible screen (back
+   buffers, textures). Only reads. BASE must be the pixel memory of a
+   screen device (screeninfo; default the main screen), and the range must
+   lie inside the PCI memory range that holds it (assigned-addresses +
+   AAPL,address), so registers such as the Gamma bridge are never touched.
+   At most 16 MB per call. Behind "sshd hw on" like peek. */
+#define VRAMDUMP_MAX (16UL * 1024 * 1024)
+static void cmd_vramdump(int idx, int argc, char* argv[])
+{
+	unsigned long base = 0, off = 0, len = 0, lo = 0, hi = 0, done;
+	int have_b = 0, have_o = 0, have_n = 0, stdout_ok = 0, i, found = 0;
+	GDHandle gd;
+	struct pcidev d;
+	RegEntryIter it;
+
+	for (i = 1; i < argc; i++)
+	{
+		if (strcmp(argv[i], "-") == 0 && i == argc - 1) stdout_ok = 1;
+		else if (i + 1 < argc && strcmp(argv[i], "-b") == 0) { if (parse_hex(argv[++i], &base)) break; have_b = 1; }
+		else if (i + 1 < argc && strcmp(argv[i], "-o") == 0) { if (parse_hex(argv[++i], &off)) break; have_o = 1; }
+		else if (i + 1 < argc && strcmp(argv[i], "-n") == 0) { if (parse_hex(argv[++i], &len)) break; have_n = 1; }
+		else break;
+	}
+	if (i < argc || !stdout_ok || !have_o || !have_n || len == 0)
+	{
+		vt_write(idx, "usage: vramdump [-b base] -o offset -n length -   (hex; over ssh; see screeninfo)\r\n");
+		return;
+	}
+	if (len > VRAMDUMP_MAX) { vt_write(idx, "vramdump: at most 0x1000000 bytes (16 MB) per call\r\n"); shell_set_status(idx, 1); return; }
+	if (hw_gate(idx, "vramdump")) return;
+
+	/* the base must be where a screen device's pixels start */
+	if (!have_b)
+	{
+		gd = GetMainDevice();
+		if (!gd || !(**gd).gdPMap) { vt_write(idx, "vramdump: no main screen\r\n"); shell_set_status(idx, 1); return; }
+		base = (unsigned long)(**(**gd).gdPMap).baseAddr;
+	}
+	for (gd = GetDeviceList(); gd; gd = GetNextDevice(gd))
+		if ((**gd).gdPMap && (unsigned long)(**(**gd).gdPMap).baseAddr == base) break;
+	if (!gd) { printf_s(idx, "vramdump: 0x%08lX is not the pixel base of a screen (see screeninfo)\r\n", base); shell_set_status(idx, 1); return; }
+
+	/* the PCI memory range (CPU side) that holds the base */
+	if (pci_load(idx)) return;
+	d.n = 0;
+	if (pci.iter_create(&it) != noErr) { vt_write(idx, "vramdump: cannot read the Name Registry\r\n"); shell_set_status(idx, 1); return; }
+	while (!found && pci_next(&it, &d))
+	{
+		unsigned char aa[16 * 20], al[16 * 4];
+		RegPropertyValueSize naa = sizeof(aa), nal = sizeof(al);
+		int k;
+		if (pci.prop_get(&d.e, (const RegPropertyName*)"assigned-addresses", aa, &naa) != noErr) naa = 0;
+		if (pci.prop_get(&d.e, (const RegPropertyName*)"AAPL,address", al, &nal) != noErr) nal = 0;
+		for (k = 0; k < (int)(naa / 20) && k < (int)(nal / 4); k++)
+		{
+			unsigned long sp = (be32(aa + k * 20) >> 24) & 3, size = be32(aa + k * 20 + 16), cpu = be32(al + k * 4);
+			if (sp == 2 && size && base >= cpu && base - cpu < size) { lo = cpu; hi = cpu + (size - 1); found = 1; break; }
+		}
+		pci.id_dispose(&d.e);
+	}
+	pci.iter_dispose(&it);
+	if (!found) { printf_s(idx, "vramdump: no PCI memory range holds 0x%08lX; refused\r\n", base); shell_set_status(idx, 1); return; }
+	if (off > hi - base || len - 1 > hi - base - off)
+	{
+		printf_s(idx, "vramdump: 0x%08lX+0x%lX+0x%lX goes past the range 0x%08lX-0x%08lX; refused\r\n", base, off, len, lo, hi);
+		shell_set_status(idx, 1);
+		return;
+	}
+	if (sshd_mac_write_raw(idx, (const void*)base, 0) == -2) { vt_write(idx, "vramdump: writes to stdout, only over ssh\r\n"); return; }
+	for (done = 0; done < len; )
+	{
+		unsigned long n = len - done > 0x10000UL ? 0x10000UL : len - done;
+		if (sshd_mac_write_raw(idx, (const void*)(base + off + done), (size_t)n) != 0) { shell_set_status(idx, 1); return; }
+		done += n;
+	}
 }
 
 /* ---- lastrun: how the previous run of SevenTTY ended ---- */
@@ -12796,6 +12879,7 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    poll [-le] [-t ms] [-ne] <addr> <mask> <value>  wait for bits",
 		"    membuf alloc [-n name] <size> | info | free | fill",
 		"    pcicfg [list] | find v:d | info | read | write | dump",
+		"    vramdump [-b B] -o O -n N -  frame buffer bytes (hw on; inside the card's PCI range)",
 		"    regs [-a] <file>   named registers (peek GCommandStatus)",
 		"    src [-e] <file>    run a file of commands, logged per line",
 		"    lastrun [-n N]     how the previous run ended (crash?)",
@@ -12888,7 +12972,7 @@ static const char* shell_commands[] = {
 	"realpath", "reboot", "regs", "ren", "rename", "restart", "rev", "rget", "rlist", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
 	"screeninfo", "screenshot", "setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
 	"source", "src", "ssh", "sshd", "strings", "tail", "telnet", "ticks", "touch", "trash", "tx", "type", "unbin", "uname",
-	"unix2dos", "unix2mac", "uptime", "wc", "wget", "which", "xxd"
+	"unix2dos", "unix2mac", "uptime", "vramdump", "wc", "wget", "which", "xxd"
 };
 #define NUM_SHELL_COMMANDS (sizeof(shell_commands) / sizeof(shell_commands[0]))
 
@@ -13764,7 +13848,7 @@ struct glob_job {
 /* arguments are not file names (addresses, URLs, AppleScript, numbers) */
 static const char* const glob_raw_cmds[] = {
 	"ftp", "scp", "wget", "ssh", "telnet", "nc", "host", "ping", "osa", "sshd",
-	"help", "?", "history", "seq", "peek", "poke", "pcicfg", "poll", "membuf",
+	"help", "?", "history", "seq", "peek", "poke", "pcicfg", "poll", "membuf", "vramdump",
 	"regs", "gestalt", "date", "cal", "sleep", "ticks", "expr", NULL
 };
 /* take one file: run once per match */
@@ -14181,6 +14265,7 @@ static void shell_dispatch(int idx, int argc, char* argv[])
 	else if (strcmp(cmd, "peek") == 0)     cmd_peek(idx, argc, argv);
 	else if (strcmp(cmd, "poke") == 0)     cmd_poke(idx, argc, argv);
 	else if (strcmp(cmd, "pcicfg") == 0)   cmd_pcicfg(idx, argc, argv);
+	else if (strcmp(cmd, "vramdump") == 0) cmd_vramdump(idx, argc, argv);
 	else if (strcmp(cmd, "poll") == 0)     cmd_poll(idx, argc, argv);
 	else if (strcmp(cmd, "membuf") == 0)   cmd_membuf(idx, argc, argv);
 	else if (strcmp(cmd, "regs") == 0)     cmd_regs(idx, argc, argv);
