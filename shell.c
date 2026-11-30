@@ -23,6 +23,7 @@
 #include <Files.h>
 #include <Folders.h>
 #include <Devices.h>
+#include <Video.h>
 #include <Gestalt.h>
 #include <DateTimeUtils.h>
 #include <MacMemory.h>
@@ -9714,6 +9715,8 @@ static void put_le32(unsigned char* p, unsigned long v)
 	p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
 }
 
+static void cmd_screenshot_raw(int idx, int argc, char* argv[]);
+
 static void cmd_screenshot(int idx, int argc, char* argv[])
 {
 	static unsigned char row[3 * 2048 + 4];
@@ -9728,7 +9731,8 @@ static void cmd_screenshot(int idx, int argc, char* argv[])
 	FSSpec spec;
 	OSErr e;
 
-	if (argc != 2) { vt_write(idx, "usage: screenshot <file.bmp> | screenshot -   (BMP to stdout over ssh)\r\n"); return; }
+	if (argc >= 2 && strcmp(argv[1], "-raw") == 0) { cmd_screenshot_raw(idx, argc, argv); return; }
+	if (argc != 2) { vt_write(idx, "usage: screenshot <file.bmp> | screenshot -   (BMP to stdout over ssh) | screenshot -raw [-n N] -\r\n"); return; }
 	to_stdout = strcmp(argv[1], "-") == 0;
 
 	pm = (**gd).gdPMap;
@@ -9831,6 +9835,82 @@ static void cmd_screenshot(int idx, int argc, char* argv[])
 		printf_s(idx, "%s: %dx%d, %d-bit screen\r\n", argv[1], w, h, depth);
 	}
 	else if (e != noErr) shell_set_status(idx, 1);
+}
+
+/* the n-th screen device (0 = first in the device list), NULL if none */
+static GDHandle screen_device(int n)
+{
+	GDHandle gd = GetDeviceList();
+	while (gd && n-- > 0) gd = GetNextDevice(gd);
+	return gd;
+}
+
+/* screeninfo [-d]: every screen device as QuickDraw sees it (read only).
+   -d also asks each video driver for its current mode (cscGetCurMode),
+   the same status call the Monitors control panel makes. */
+static void cmd_screeninfo(int idx, int argc, char* argv[])
+{
+	int drv = argc == 2 && strcmp(argv[1], "-d") == 0;
+	GDHandle gd, main_gd = GetMainDevice();
+	int n = 0;
+	if (argc > 2 || (argc == 2 && !drv)) { vt_write(idx, "usage: screeninfo [-d]\r\n"); return; }
+	for (gd = GetDeviceList(); gd; gd = GetNextDevice(gd), n++)
+	{
+		PixMapHandle pm = (**gd).gdPMap;
+		CTabHandle ct;
+		Rect r = (**gd).gdRect;
+		const char* type = (**gd).gdType == 0 ? "clut" : (**gd).gdType == 1 ? "fixed" : (**gd).gdType == 2 ? "direct" : "?";
+		printf_s(idx, "%d%s rect %d,%d,%d,%d  ref %d  mode 0x%lX  type %s  flags 0x%04X\r\n",
+		         n, gd == main_gd ? " main" : "", r.left, r.top, r.right, r.bottom,
+		         (**gd).gdRefNum, (unsigned long)(**gd).gdMode, type, (unsigned short)(**gd).gdFlags);
+		if (!pm) continue;
+		ct = (**pm).pmTable;
+		printf_s(idx, "  base 0x%08lX  rowBytes %u  depth %d  cmp %dx%d  pixelType %d  bounds %d,%d,%d,%d  ctab %d entries seed %ld\r\n",
+		         (unsigned long)(**pm).baseAddr, (unsigned)((**pm).rowBytes & 0x3FFF), (**pm).pixelSize,
+		         (**pm).cmpCount, (**pm).cmpSize, (**pm).pixelType,
+		         (**pm).bounds.left, (**pm).bounds.top, (**pm).bounds.right, (**pm).bounds.bottom,
+		         ct ? (**ct).ctSize + 1 : 0, ct ? (long)(**ct).ctSeed : 0L);
+		if (drv && (**gd).gdRefNum != 0)
+		{
+			CntrlParam pb;
+			VDSwitchInfoRec sw;
+			OSErr e;
+			memset(&pb, 0, sizeof(pb));
+			memset(&sw, 0, sizeof(sw));
+			pb.ioCRefNum = (**gd).gdRefNum;
+			pb.csCode = cscGetCurMode;
+			*(Ptr*)&pb.csParam[0] = (Ptr)&sw;
+			e = PBStatusSync((ParmBlkPtr)&pb);
+			if (e == noErr)
+				printf_s(idx, "  driver: mode 0x%X  displayMode %lu  page %ld  base 0x%08lX\r\n",
+				         (unsigned)sw.csMode, (unsigned long)sw.csData, (long)sw.csPage, (unsigned long)sw.csBaseAddr);
+			else
+				printf_s(idx, "  driver: cscGetCurMode error %d\r\n", e);
+		}
+	}
+}
+
+/* screenshot -raw [-n N] -: the screen device's pixel memory byte for byte
+   (rowBytes x height, as QuickDraw describes it) to stdout over ssh */
+static void cmd_screenshot_raw(int idx, int argc, char* argv[])
+{
+	int devn = -1, y, h;
+	GDHandle gd;
+	PixMapHandle pm;
+	long rowbytes;
+	Ptr base;
+	if (argc == 3 && strcmp(argv[2], "-") == 0) ;
+	else if (argc == 5 && strcmp(argv[2], "-n") == 0 && strcmp(argv[4], "-") == 0) devn = atoi(argv[3]);
+	else { vt_write(idx, "usage: screenshot -raw [-n device] -   (see screeninfo)\r\n"); return; }
+	gd = devn < 0 ? GetMainDevice() : screen_device(devn);
+	if (!gd || !(**gd).gdPMap) { vt_write(idx, "screenshot: no such screen device\r\n"); shell_set_status(idx, 1); return; }
+	pm = (**gd).gdPMap;
+	rowbytes = (**pm).rowBytes & 0x3FFF;
+	h = (**pm).bounds.bottom - (**pm).bounds.top;
+	base = (**pm).baseAddr;
+	if (sshd_mac_write_raw(idx, base, 0) == -2) { vt_write(idx, "screenshot: -raw writes to stdout, only over ssh\r\n"); return; }
+	for (y = 0; y < h; y++)
+		if (sshd_mac_write_raw(idx, base + (long)y * rowbytes, (size_t)rowbytes) != 0) { shell_set_status(idx, 1); return; }
 }
 
 /* ------------------------------------------------------------------ */
@@ -12705,6 +12785,8 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    macbin <file>      MacBinary to stdout (over ssh)",
 		"    osa <script>|-f f|- run AppleScript",
 		"    screenshot <f.bmp>|- main screen as BMP",
+		"    screenshot -raw [-n N] -  screen memory as is (over ssh)",
+		"    screeninfo [-d]    screen devices: base, rowBytes, depth (-d: driver mode)",
 		"    gestalt [SEL ...]  Gestalt values",
 		"    rlist <f> [TYPE]   list resources",
 		"    rget <f> TYPE id   resource bytes (stdout or -o file)",
@@ -12804,7 +12886,7 @@ static const char* shell_commands[] = {
 	"ln", "ls", "mac2unix", "macbin", "md", "md5sum", "membuf", "mkdir", "more", "mv", "nc",
 	"nl", "open", "osa", "pcicfg", "peek", "ping", "poke", "poll", "ps", "pwd", "quit", "rd", "readlink",
 	"realpath", "reboot", "regs", "ren", "rename", "restart", "rev", "rget", "rlist", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
-	"screenshot", "setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
+	"screeninfo", "screenshot", "setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
 	"source", "src", "ssh", "sshd", "strings", "tail", "telnet", "ticks", "touch", "trash", "tx", "type", "unbin", "uname",
 	"unix2dos", "unix2mac", "uptime", "wc", "wget", "which", "xxd"
 };
@@ -14092,6 +14174,7 @@ static void shell_dispatch(int idx, int argc, char* argv[])
 	else if (strcmp(cmd, "tx") == 0)       cmd_tx(idx, argc, argv);
 	else if (strcmp(cmd, "osa") == 0)      cmd_osa(idx, argc, argv);
 	else if (strcmp(cmd, "screenshot") == 0) cmd_screenshot(idx, argc, argv);
+	else if (strcmp(cmd, "screeninfo") == 0) cmd_screeninfo(idx, argc, argv);
 	else if (strcmp(cmd, "gestalt") == 0)  cmd_gestalt(idx, argc, argv);
 	else if (strcmp(cmd, "rlist") == 0)    cmd_rlist(idx, argc, argv);
 	else if (strcmp(cmd, "rget") == 0)     cmd_rget(idx, argc, argv);
