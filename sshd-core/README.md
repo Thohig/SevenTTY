@@ -12,3 +12,10 @@ Test on Linux against OpenSSH:
     gcc -O2 -o test_sshd test_linux.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
     ./test_sshd            # listens on 127.0.0.1:2222, user mac / password os9
     ssh -p 2222 mac@127.0.0.1
+
+Hardening checks and the mutation fuzzer (host, with sanitizers):
+
+    cc -g -fsanitize=address,undefined -o /tmp/test_hardening test_hardening.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
+    /tmp/test_hardening
+    cc -g -O1 -fsanitize=address,undefined -o /tmp/fuzz_sshd fuzz_sshd.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
+    /tmp/fuzz_sshd 200000

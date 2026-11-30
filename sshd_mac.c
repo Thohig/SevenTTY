@@ -569,7 +569,12 @@ static void serve_connection(void)
 	S.tx_head = S.tx_len = S.rx_head = S.rx_len = S.tout_len = 0;
 	S.esc_state = 0; S.utf8_need = 0;
 	S.stdin_eof = 0;
-	S.conn = sshd_new(&cbs, cfg.hostkey);
+	{
+		/* with the password off, "password" is not even offered */
+		sshd_callbacks cb = cbs;
+		if (!cfg.password[0]) cb.auth_password = NULL;
+		S.conn = sshd_new(&cb, cfg.hostkey);
+	}
 	if (!S.conn) { set_error("out of memory"); return; }
 	/* the client may never have more in flight than S.rx can hold;
 	   sshd_mac_getkey() re-opens the window as the shell eats bytes */

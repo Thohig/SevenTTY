@@ -50,6 +50,7 @@ struct sshd_conn {
 	int     first_kex_done;   /* first NEWKEYS received */
 	int     strict;
 	int     ignore_next;      /* wrong first_kex_packet_follows guess */
+	int     kex_replied;      /* ECDH_INIT answered in this kex */
 
 	int     enc_in, enc_out;
 	uint8_t key_in[64], key_out[64];
@@ -60,7 +61,7 @@ struct sshd_conn {
 	uint8_t pkt[MAX_PKT + 64];      /* outgoing packet scratch */
 	uint8_t pay[LOCAL_MAXPKT + 512]; /* outgoing payload scratch */
 
-	int  authed; int auth_tries;
+	int  authed; int auth_tries; int auth_reqs;
 	char user[64];
 
 	int      chan_open, chan_started, chan_eof_sent, chan_close_sent;
@@ -149,8 +150,11 @@ static int namelist_first(const uint8_t *list, size_t len, const char *name)
 static void logf_(sshd_conn *c, const char *fmt, const char *arg)
 {
 	char buf[200];
+	char *q;
 	if (!c->cb.log) return;
 	snprintf(buf, sizeof(buf), fmt, arg ? arg : "");
+	/* no control characters from the peer in the log (fake log lines) */
+	for (q = buf; *q; q++) if ((unsigned char)*q < 0x20 || *q == 0x7f) *q = '?';
 	c->cb.log(c->cb.ctx, buf);
 }
 
@@ -287,6 +291,7 @@ static int send_kexinit(sshd_conn *c)
 	w_u32(&w, 0);
 	c->i_s_len = w.len;
 	c->in_kex = 1;
+	c->kex_replied = 0;
 	return send_packet(c, c->i_s, c->i_s_len);
 }
 
@@ -313,8 +318,12 @@ static int handle_kexinit(sshd_conn *c, const uint8_t *p, size_t n)
 	if (!namelist_has(s[6], l[6], "none") || !namelist_has(s[7], l[7], "none"))
 		return protocol_error(c, "no common compression");
 
-	if (!c->first_kex_done && namelist_has(s[0], l[0], "kex-strict-c-v00@openssh.com"))
+	/* strict kex is required (Terrapin, CVE-2023-48795); OpenSSH >= 9.6 has it */
+	if (!c->first_kex_done) {
+		if (!namelist_has(s[0], l[0], "kex-strict-c-v00@openssh.com"))
+			return protocol_error(c, "client lacks strict kex (Terrapin protection); update ssh");
 		c->strict = 1;
+	}
 	if (follows) {
 		int kex_ok = namelist_first(s[0], l[0], "curve25519-sha256") ||
 		             namelist_first(s[0], l[0], "curve25519-sha256@libssh.org");
@@ -344,6 +353,9 @@ static int handle_ecdh_init(sshd_conn *c, const uint8_t *p, size_t n)
 	size_t kmp_len, ks_len; sha256_ctx h; wbuf w; int i, nz = 0;
 
 	if (!c->in_kex) return protocol_error(c, "ECDH_INIT outside kex");
+	/* one x25519 + ed25519 signature per key exchange, not one per packet */
+	if (c->kex_replied) return protocol_error(c, "second ECDH_INIT in one kex");
+	c->kex_replied = 1;
 	r_init(&r, p, n); r_u8(&r);
 	qc = r_str(&r, &qc_len);
 	if (r.err || qc_len != 32) return protocol_error(c, "bad ECDH_INIT");
@@ -414,8 +426,10 @@ static int handle_userauth(sshd_conn *c, const uint8_t *p, size_t n)
 	r_init(&r, p, n); r_u8(&r);
 	u = r_str(&r, &ul); svc = r_str(&r, &sl); m = r_str(&r, &ml);
 	if (r.err) return protocol_error(c, "bad USERAUTH_REQUEST");
-	if (!str_eq(svc, sl, "ssh-connection")) return send_auth_failure(c);
+	c->auth_reqs++;
 	str_copy(c->user, sizeof(c->user), u, ul);
+	{ char *q; for (q = c->user; *q; q++) if ((unsigned char)*q < 0x20 || *q == 0x7f) *q = '?'; }
+	if (!str_eq(svc, sl, "ssh-connection")) { c->auth_tries++; goto fail; }
 
 	if (str_eq(m, ml, "password") && c->cb.auth_password) {
 		size_t pl; const uint8_t *pw; char pass[128];
@@ -453,13 +467,18 @@ static int handle_userauth(sshd_conn *c, const uint8_t *p, size_t n)
 			ok = !w.err && crypto_ed25519_check(sg, k, c->pkt, w.len) == 0;
 			c->auth_tries++;
 		}
-	} /* "none" and unknown methods just get the failure list */
+	} else if (!str_eq(m, ml, "none") || c->auth_reqs > 1) {
+		/* unknown or disabled methods count; only a first "none"
+		   (how clients ask for the method list) is free, as in OpenSSH */
+		c->auth_tries++;
+	}
 
 	if (ok) {
 		c->authed = 1;
 		logf_(c, "user '%s' authenticated", c->user);
 		return send_simple(c, MSG_USERAUTH_SUCCESS);
 	}
+fail:
 	if (c->auth_tries >= MAX_AUTH_TRIES) return protocol_error(c, "too many authentication failures");
 	return send_auth_failure(c);
 }
