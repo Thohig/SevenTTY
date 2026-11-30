@@ -552,6 +552,137 @@ static void close_ep(EndpointRef* ep)
 #define ALIVE_INTERVAL  (60L * 60)
 #define ALIVE_MAX       3
 
+/* A second caller while a login is live.  serve_connection() runs on the
+   listener's thread, so without this the call would sit in Open
+   Transport's queue with no banner until the client timed out.  The
+   caller waits BUSY_WAIT for that login to end (a quick reconnect after
+   an exec meets the old connection still closing); after that accept it
+   on a spare endpoint, send a version line and an unencrypted SSH
+   DISCONNECT ("too many connections"), which OpenSSH prints as
+   "Received disconnect ... busy ...", and drop it when the client has
+   closed (max 3 s).  Only one such endpoint at a time; further callers
+   meanwhile get a plain reject. */
+static EndpointRef busy_ep = kOTInvalidEndpointRef;
+static long busy_since;
+
+static void busy_close(void)
+{
+	if (busy_ep != kOTInvalidEndpointRef)
+	{
+		OTCloseProvider(busy_ep);
+		busy_ep = kOTInvalidEndpointRef;
+	}
+}
+
+/* finish the busy endpoint: read and drop what the client sends until it
+   closes, or give up after 3 s */
+static void busy_finish(void)
+{
+	static uint8_t junk[512];
+	int n;
+	if (busy_ep == kOTInvalidEndpointRef) return;
+	for (n = 0; n < 8; n++)
+	{
+		OTFlags f = 0;
+		OTResult r = OTRcv(busy_ep, junk, sizeof(junk), &f);
+		if (r > 0) continue;
+		if (r == kOTLookErr)
+		{
+			OTResult ev = OTLook(busy_ep);
+			if (ev == T_ORDREL) OTRcvOrderlyDisconnect(busy_ep);
+			else if (ev == T_DISCONNECT) OTRcvDisconnect(busy_ep, NULL);
+			else break;
+			busy_close();
+			return;
+		}
+		if (r != kOTNoDataErr && r != 0) { busy_close(); return; }
+		break;
+	}
+	if (TickCount() - busy_since > 180) busy_close();
+}
+
+/* a caller taken off the listener queue while a login was live; it waits
+   up to BUSY_WAIT for that login to end (server_thread then serves it)
+   and is turned away with a message after that */
+#define BUSY_WAIT 300   /* ticks */
+static int pend;
+static long pend_since;
+static TCall pend_call;
+static InetAddress pend_addr;
+
+static void busy_poll(void)
+{
+	static const char version[] = "SSH-2.0-SevenTTYd_busy\r\n";
+	static const char why[] = "busy: another ssh login is open on this Mac (one at a time)";
+	uint8_t pkt[128];
+	OSStatus err;
+	size_t wl = sizeof(why) - 1, payload = 1 + 4 + 4 + wl + 4, pad, plen, i;
+
+	busy_finish();
+
+	if (!pend)
+	{
+		memset(&pend_call, 0, sizeof(pend_call));
+		pend_call.addr.buf = (UInt8*)&pend_addr;
+		pend_call.addr.maxlen = sizeof(pend_addr);
+		err = OTListen(S.listener, &pend_call);
+		if (err == kOTLookErr)
+		{
+			if (OTLook(S.listener) == T_DISCONNECT) OTRcvDisconnect(S.listener, NULL);
+			return;
+		}
+		if (err != noErr) return;
+		pend = 1;
+		pend_since = TickCount();
+		return;
+	}
+	if (OTLook(S.listener) == T_DISCONNECT)
+	{
+		/* a queued caller gave up; if it was the waiting one, forget it */
+		TDiscon d;
+		memset(&d, 0, sizeof(d));
+		if (OTRcvDisconnect(S.listener, &d) == noErr && d.sequence == pend_call.sequence) pend = 0;
+		return;
+	}
+	if (TickCount() - pend_since < BUSY_WAIT) return;
+	pend = 0;
+
+	{
+		unsigned long ip = pend_addr.fHost;
+		sshd_log("busy: rejected a connection from %lu.%lu.%lu.%lu (logged in: %s)",
+		         (ip >> 24) & 255, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255, S.peer);
+	}
+	if (busy_ep != kOTInvalidEndpointRef) { OTSndDisconnect(S.listener, &pend_call); return; }
+
+	busy_ep = OTOpenEndpoint(OTCreateConfiguration(kTCPName), 0, NULL, &err);
+	if (err != noErr) { busy_ep = kOTInvalidEndpointRef; OTSndDisconnect(S.listener, &pend_call); return; }
+	OTSetBlocking(S.listener);
+	err = OTAccept(S.listener, busy_ep, &pend_call);
+	OTSetNonBlocking(S.listener);
+	if (err != noErr) { busy_close(); return; }
+	OTSetNonBlocking(busy_ep);
+	busy_since = TickCount();
+
+	/* binary packet without encryption or MAC: length, padding length,
+	   payload, padding to a multiple of 8 (at least 4 bytes) */
+	pad = 8 - (4 + 1 + payload) % 8;
+	if (pad < 4) pad += 8;
+	plen = 1 + payload + pad;
+	i = 0;
+	pkt[i++] = 0; pkt[i++] = 0; pkt[i++] = (uint8_t)(plen >> 8); pkt[i++] = (uint8_t)plen;
+	pkt[i++] = (uint8_t)pad;
+	pkt[i++] = 1;                                   /* SSH_MSG_DISCONNECT */
+	pkt[i++] = 0; pkt[i++] = 0; pkt[i++] = 0; pkt[i++] = 12; /* too many connections */
+	pkt[i++] = 0; pkt[i++] = 0; pkt[i++] = 0; pkt[i++] = (uint8_t)wl;
+	memcpy(pkt + i, why, wl); i += wl;
+	pkt[i++] = 0; pkt[i++] = 0; pkt[i++] = 0; pkt[i++] = 0; /* language */
+	memset(pkt + i, 0, pad); i += pad;
+
+	OTSnd(busy_ep, (void*)version, sizeof(version) - 1, 0);
+	OTSnd(busy_ep, pkt, i, 0);
+	OTSndOrderlyDisconnect(busy_ep);
+}
+
 static void serve_connection(void)
 {
 	static const sshd_callbacks cbs = {
@@ -660,6 +791,7 @@ static void serve_connection(void)
 			}
 		}
 
+		busy_poll();
 		YieldToAnyThread();
 	}
 
@@ -725,7 +857,17 @@ static pascal void* server_thread(void* arg)
 		call.addr.buf = (UInt8*)&caddr;
 		call.addr.maxlen = sizeof(caddr);
 
-		lerr = OTListen(S.listener, &call);
+		busy_finish();
+		if (pend)
+		{
+			/* a caller that came while the previous login was live */
+			pend = 0;
+			call = pend_call;
+			caddr = pend_addr;
+			call.addr.buf = (UInt8*)&caddr;
+			lerr = noErr;
+		}
+		else lerr = OTListen(S.listener, &call);
 		if (lerr == kOTNoDataErr) { YieldToAnyThread(); continue; }
 		if (lerr == kOTLookErr)
 		{
@@ -785,6 +927,7 @@ static pascal void* server_thread(void* arg)
 	}
 
 out:
+	busy_close();
 	close_ep(&S.listener);
 	sshd_log("server thread exits");
 	S.running = 0;
