@@ -19,6 +19,7 @@
 #include "net.h"
 #include "telnet.h"
 #include "runlog.h"
+#include "input.h"
 
 #include <Files.h>
 #include <Folders.h>
@@ -10574,7 +10575,7 @@ static void cmd_poke(int idx, int argc, char* argv[])
 
 /* ---- poll and sleep: a worker thread, so sshd and the other tabs keep running ---- */
 
-enum { WAIT_SLEEP, WAIT_POLL };
+enum { WAIT_SLEEP, WAIT_POLL, WAIT_INPUT };
 static struct
 {
 	int kind;
@@ -10594,13 +10595,19 @@ static void* hw_wait_thread(void* arg)
 	{
 		el = ms_now() - t0;
 		if (s->thread_command == EXIT || !s->in_use) { status = 130; break; }
+		if (hwwait[idx].kind == WAIT_INPUT && !input_running()) { input_finish(); status = 0; break; }
 		if (hwwait[idx].kind == WAIT_POLL)
 		{
 			if (hw_read(hwwait[idx].addr, hwwait[idx].width, hwwait[idx].le, &v)) { status = 1; break; }
 			reads++;
 			if (((v & hwwait[idx].mask) == hwwait[idx].value) != hwwait[idx].ne) { status = 0; break; }
 		}
-		if (el >= hwwait[idx].ms) { status = hwwait[idx].kind == WAIT_POLL ? 124 : 0; break; }
+		if (el >= hwwait[idx].ms)
+		{
+			if (hwwait[idx].kind == WAIT_INPUT) { input_shutdown(); status = 124; break; }
+			status = hwwait[idx].kind == WAIT_POLL ? 124 : 0;
+			break;
+		}
 		YieldToAnyThread();
 	}
 
@@ -10649,6 +10656,173 @@ static void start_hw_wait(int idx, const char* cmd)
 	s->thread_id = tid;
 	s->worker_mode = WORKER_WAIT;
 }
+
+/* ---- mouse, click, drag, key, type: synthetic input (input.c) ---- */
+
+/* x y as screen coordinates on the main screen (as in screenshot) */
+static int input_xy(int idx, const char* cmd, const char* a, const char* b, short* h, short* v)
+{
+	char *e1, *e2;
+	long x = strtol(a, &e1, 10), y = strtol(b, &e2, 10);
+	Rect r = (**GetMainDevice()).gdRect;
+	if (*a == 0 || *e1 || *b == 0 || *e2) { printf_s(idx, "%s: '%s %s' is not x y\r\n", cmd, a, b); return -1; }
+	if (x < r.left || x >= r.right || y < r.top || y >= r.bottom)
+	{
+		printf_s(idx, "%s: %ld %ld is outside the screen (%d x %d)\r\n", cmd, x, y,
+		         r.right - r.left, r.bottom - r.top);
+		return -1;
+	}
+	*h = (short)x; *v = (short)y;
+	return 0;
+}
+
+static int input_mods(int idx, const char* cmd, int argc, char* argv[], int from, unsigned short* mods)
+{
+	int i;
+	*mods = 0;
+	for (i = from; i < argc; i++)
+	{
+		unsigned short b = input_mod_bit(argv[i]);
+		if (b == 0) { printf_s(idx, "%s: unknown modifier '%s' (cmd, shift, opt, ctrl)\r\n", cmd, argv[i]); return -1; }
+		*mods |= b;
+	}
+	return 0;
+}
+
+/* start the script and wait in a worker until it has run */
+static void input_go(int idx, const char* cmd, unsigned long timeout_ms)
+{
+	int r = input_start();
+	if (r == -1) { printf_s(idx, "%s: another input script is running\r\n", cmd); shell_set_status(idx, 1); return; }
+	if (r == -2) { printf_s(idx, "%s: no Time Manager task\r\n", cmd); shell_set_status(idx, 1); return; }
+	hwwait[idx].kind = WAIT_INPUT;
+	hwwait[idx].ms = timeout_ms;
+	start_hw_wait(idx, cmd);
+}
+
+static int input_ready(int idx, const char* cmd)
+{
+	if (worker_free(idx, cmd)) return -1;
+	if (input_running()) { printf_s(idx, "%s: another input script is running\r\n", cmd); shell_set_status(idx, 1); return -1; }
+	input_finish();
+	input_clear();
+	return 0;
+}
+
+/* mouse: position and button; mouse x y: move the pointer */
+static void cmd_mouse(int idx, int argc, char* argv[])
+{
+	short h, v;
+	int down;
+	if (argc == 1)
+	{
+		input_where(&h, &v, &down);
+		printf_s(idx, "%d %d %s\r\n", h, v, down ? "down" : "up");
+		return;
+	}
+	if (argc != 3) { vt_write(idx, "usage: mouse [x y]\r\n"); return; }
+	if (input_xy(idx, "mouse", argv[1], argv[2], &h, &v)) { shell_set_status(idx, 1); return; }
+	if (input_ready(idx, "mouse")) return;
+	input_move(h, v, 50);
+	input_go(idx, "mouse", 2000);
+}
+
+/* click [-d] x y [cmd|shift|opt|ctrl ...] */
+static void cmd_click(int idx, int argc, char* argv[])
+{
+	short h, v;
+	unsigned short mods;
+	int a = 1, dbl = 0;
+	if (argc > 1 && strcmp(argv[1], "-d") == 0) { dbl = 1; a = 2; }
+	if (argc < a + 2) { vt_write(idx, "usage: click [-d] x y [cmd|shift|opt|ctrl ...]\r\n"); return; }
+	if (input_xy(idx, "click", argv[a], argv[a + 1], &h, &v)) { shell_set_status(idx, 1); return; }
+	if (input_mods(idx, "click", argc, argv, a + 2, &mods)) { shell_set_status(idx, 1); return; }
+	if (input_ready(idx, "click")) return;
+	input_move(h, v, 50);            /* a few ticks for the cursor task */
+	input_button(1, mods, 80);
+	input_button(0, mods, dbl ? 80 : 50);
+	if (dbl)
+	{
+		input_button(1, mods, 80);
+		input_button(0, mods, 50);
+	}
+	input_go(idx, "click", 5000);
+}
+
+/* drag x1 y1 x2 y2 [-h ms] [mods]: press at the first point, move in steps,
+   wait (default 150 ms, at most 5 s), release at the second */
+static void cmd_drag(int idx, int argc, char* argv[])
+{
+	short h1, v1, h2, v2;
+	unsigned short mods;
+	int i, n, dx, dy, a = 5;
+	long hold = 150;
+	if (argc < 5) { vt_write(idx, "usage: drag x1 y1 x2 y2 [-h ms] [cmd|shift|opt|ctrl ...]\r\n"); return; }
+	if (input_xy(idx, "drag", argv[1], argv[2], &h1, &v1)) { shell_set_status(idx, 1); return; }
+	if (input_xy(idx, "drag", argv[3], argv[4], &h2, &v2)) { shell_set_status(idx, 1); return; }
+	if (argc > 6 && strcmp(argv[5], "-h") == 0)
+	{
+		hold = atol(argv[6]);
+		if (hold < 20 || hold > 5000) { vt_write(idx, "drag: -h is 20..5000 ms\r\n"); shell_set_status(idx, 1); return; }
+		a = 7;
+	}
+	if (input_mods(idx, "drag", argc, argv, a, &mods)) { shell_set_status(idx, 1); return; }
+	if (input_ready(idx, "drag")) return;
+	dx = h2 - h1; dy = v2 - v1;
+	n = (abs(dx) > abs(dy) ? abs(dx) : abs(dy)) / 8;
+	if (n < 4) n = 4;
+	if (n > 60) n = 60;
+	input_move(h1, v1, 50);
+	input_button(1, mods, 150);
+	for (i = 1; i <= n; i++)
+		input_move((short)(h1 + (long)dx * i / n), (short)(v1 + (long)dy * i / n), 20);
+	input_move(h2, v2, (short)hold); /* let menus and controls see the last spot */
+	input_button(0, mods, 50);
+	input_go(idx, "drag", 10000);
+}
+
+/* key -t <text>: the words joined by spaces, one keyDown each */
+static void cmd_typetext(int idx, int argc, char* argv[])
+{
+	unsigned char vk;
+	unsigned short mods;
+	int i, n = 0;
+	const char* p;
+	if (argc < 3) { vt_write(idx, "usage: key -t <text>\r\n"); return; }
+	for (i = 2; i < argc; i++) n += (int)strlen(argv[i]) + 1;
+	if (n > 500) { vt_write(idx, "key: at most 500 characters at a time\r\n"); shell_set_status(idx, 1); return; }
+	if (input_ready(idx, "key")) return;
+	for (i = 2; i < argc; i++)
+	{
+		if (i > 2) input_key(' ', 0x31, 0, 30);
+		for (p = argv[i]; *p; p++)
+		{
+			input_char_key((unsigned char)*p, &vk, &mods);
+			input_key((unsigned char)*p, vk, mods, 30);
+		}
+	}
+	input_go(idx, "key", 30000);
+}
+
+/* key <name> ...: return, tab, esc, up, cmd-q, cmd-shift-s, a ... */
+static void cmd_key(int idx, int argc, char* argv[])
+{
+	unsigned char ch, vk;
+	unsigned short mods;
+	int i;
+	if (argc > 1 && strcmp(argv[1], "-t") == 0) { cmd_typetext(idx, argc, argv); return; }
+	if (argc < 2) { vt_write(idx, "usage: key <key> ... | key -t <text>  (return enter tab space esc delete fwddel left right up down home end pgup pgdn, a letter; prefixes cmd- shift- opt- ctrl-)\r\n"); return; }
+	for (i = 1; i < argc; i++)
+		if (input_parse_key(argv[i], &ch, &vk, &mods)) { printf_s(idx, "key: unknown key '%s'\r\n", argv[i]); shell_set_status(idx, 1); return; }
+	if (input_ready(idx, "key")) return;
+	for (i = 1; i < argc; i++)
+	{
+		input_parse_key(argv[i], &ch, &vk, &mods);
+		input_key(ch, vk, mods, 60);
+	}
+	input_go(idx, "key", 10000);
+}
+
 
 /* poll [-le|-be] [-b|-h|-w] [-t ms] [-ne] <addr> <mask> <value>
    reads until (read & mask) == value (-ne: != value) or the time is up.
@@ -10860,6 +11034,7 @@ static void membuf_release(int i)
 void shell_hw_shutdown(void)
 {
 	int i;
+	input_shutdown();
 	for (i = 0; i < MAX_MEMBUF; i++)
 		if (membufs[i].h || membufs[i].p)
 		{
@@ -12876,6 +13051,11 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    osa <script>|-f f|- run AppleScript",
 		"    screenshot <f.bmp>|- main screen as BMP",
 		"    screenshot -raw [-n N] -  screen memory as is (over ssh)",
+		"    mouse [x y]        show or move the mouse pointer",
+		"    click [-d] x y [mods]  click (-d double) with cmd/shift/opt/ctrl",
+		"    drag x1 y1 x2 y2 [-h ms] [mods]  press, move, hold, release",
+		"    key <k> ...        keys: return, tab, esc, up, cmd-q, a ...",
+		"    key -t <text>      type text (ASCII, US layout)",
 		"    screeninfo [-d]    screen devices: base, rowBytes, depth (-d: driver mode)",
 		"    gestalt [SEL ...]  Gestalt values",
 		"    rlist <f> [TYPE]   list resources",
@@ -12969,12 +13149,12 @@ static int escape_and_append(char* line, int pos, int max, const char* src, int 
 }
 
 static const char* shell_commands[] = {
-	"basename", "cal", "cat", "cd", "chattr", "chmod", "chown", "clear",
+	"basename", "cal", "cat", "cd", "chattr", "chmod", "chown", "clear", "click",
 	"cls", "cmp", "colors", "copy", "cp", "crc32", "cut", "date", "debinhex", "del",
-	"delete", "df", "dir", "dirname", "dos2unix", "echo", "exit", "ext", "file",
+	"delete", "df", "dir", "dirname", "dos2unix", "drag", "echo", "exit", "ext", "file",
 	"fixtype", "fold", "free", "ftp", "gestalt", "getinfo", "grep", "head", "help", "hexdump",
-	"history", "host", "hostname", "ifconfig", "info", "label", "lastrun", "less",
-	"ln", "ls", "mac2unix", "macbin", "md", "md5sum", "membuf", "mkdir", "more", "mv", "nc",
+	"history", "host", "hostname", "ifconfig", "info", "label", "key", "lastrun", "less",
+	"ln", "ls", "mac2unix", "macbin", "md", "md5sum", "membuf", "mkdir", "more", "mouse", "mv", "nc",
 	"nl", "open", "osa", "pcicfg", "peek", "ping", "poke", "poll", "ps", "pwd", "quit", "rd", "readlink",
 	"realpath", "reboot", "regs", "ren", "rename", "restart", "rev", "rget", "rlist", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
 	"screeninfo", "screenshot", "setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
@@ -13856,7 +14036,8 @@ struct glob_job {
 static const char* const glob_raw_cmds[] = {
 	"ftp", "scp", "wget", "ssh", "telnet", "nc", "host", "ping", "osa", "sshd",
 	"help", "?", "history", "seq", "peek", "poke", "pcicfg", "poll", "membuf", "vramdump",
-	"regs", "gestalt", "date", "cal", "sleep", "ticks", "expr", NULL
+	"regs", "gestalt", "date", "cal", "sleep", "ticks", "expr",
+	"mouse", "click", "drag", "key", NULL
 };
 /* take one file: run once per match */
 static const char* const glob_each_cmds[] = {
@@ -14266,6 +14447,10 @@ static void shell_dispatch(int idx, int argc, char* argv[])
 	else if (strcmp(cmd, "osa") == 0)      cmd_osa(idx, argc, argv);
 	else if (strcmp(cmd, "screenshot") == 0) cmd_screenshot(idx, argc, argv);
 	else if (strcmp(cmd, "screeninfo") == 0) cmd_screeninfo(idx, argc, argv);
+	else if (strcmp(cmd, "mouse") == 0)    cmd_mouse(idx, argc, argv);
+	else if (strcmp(cmd, "click") == 0)    cmd_click(idx, argc, argv);
+	else if (strcmp(cmd, "drag") == 0)     cmd_drag(idx, argc, argv);
+	else if (strcmp(cmd, "key") == 0)      cmd_key(idx, argc, argv);
 	else if (strcmp(cmd, "gestalt") == 0)  cmd_gestalt(idx, argc, argv);
 	else if (strcmp(cmd, "rlist") == 0)    cmd_rlist(idx, argc, argv);
 	else if (strcmp(cmd, "rget") == 0)     cmd_rget(idx, argc, argv);
