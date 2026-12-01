@@ -7,7 +7,8 @@ Fork of [ssheven](https://github.com/cy384/ssheven) by cy384. GitHub: LXXero/Sev
 Thohig/SevenTTY-sshd; `origin` = LXXero upstream). It adds an SSH *server*
 (`sshd` command) and a test-bench shell. It lives inside `~/code/system9ssh`,
 whose README.md is the main documentation (deploy, first install, UTM, the
-G4); read that first. The sections below marked upstream describe the
+G4); read that first. This file holds the code architecture only: usage goes
+in system9ssh's README, graphics card findings in `~/code/jeronimo`. The sections below marked upstream describe the
 original client.
 
 ## Build Environment
