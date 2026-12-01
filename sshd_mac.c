@@ -1851,50 +1851,27 @@ int sshd_mac_stdin(int session_idx, unsigned char* buf, size_t max)
 	return S.stdin_eof ? -1 : 0;
 }
 
-/* "sshd hw relay on [min]" at the Mac: reading hardware commands are
-   allowed through the relay until this tick (0 = off). Kept in RAM only,
-   so a restart turns it off. */
-static unsigned long hw_relay_until;
-#define HW_RELAY_DEFAULT_MIN 60
-#define HW_RELAY_MAX_MIN     480
-
-/* minutes left of "sshd hw relay", 0 when off or expired */
-static long hw_relay_left(void)
-{
-	long left;
-	if (!hw_relay_until) return 0;
-	left = (long)(hw_relay_until - TickCount());
-	if (left <= 0) { hw_relay_until = 0; return 0; }
-	return (left + 3599) / 3600;
-}
-
-/* peek/poke/pcicfg: always at the Mac; over ssh only when "sshd hw on"
-   was set at the Mac and the client is on a private network. Through the
-   relay only reading commands (write = 0), and only while "sshd hw relay"
-   set at the Mac has not run out. */
+/* Hardware commands over ssh. Reads (peek, poll, pcicfg reads, vramdump)
+   are always allowed, at the Mac, from the LAN and through the relay: a
+   key holder can run any program anyway, so a gate only guards against
+   mistakes, and those are writes. Writes (poke, membuf, pcicfg write)
+   over ssh need "sshd hw on", set at the Mac, and a private address;
+   never through the relay. */
 int sshd_mac_hw_allowed(int session_idx, int write, char* why, size_t why_len)
 {
 	unsigned long ip = S.peer_ip;
 	int lan;
 	if (!sshd_mac_is_remote(session_idx)) return 1;
+	if (!write) return 1;
 	if (!cfg.hw)
 	{
-		snprintf(why, why_len, "off over ssh; turn it on at the Mac with 'sshd hw on'");
+		snprintf(why, why_len, "writes over ssh are off; turn them on at the Mac with 'sshd hw on'");
 		return 0;
 	}
 	if (S.via_relay)
 	{
-		if (write)
-		{
-			snprintf(why, why_len, "writes only from the local network, never through the relay");
-			return 0;
-		}
-		if (!hw_relay_left())
-		{
-			snprintf(why, why_len, "reads through the relay are off; at the Mac: 'sshd hw relay on'");
-			return 0;
-		}
-		return 1;
+		snprintf(why, why_len, "writes only from the local network, never through the relay");
+		return 0;
 	}
 	lan = (ip >> 24) == 10 || (ip >> 24) == 127 ||
 	      (ip >> 20) == ((172UL << 4) | 1) ||          /* 172.16.0.0/12 */
@@ -2744,11 +2721,6 @@ static void print_status(int idx)
 	snprintf(line, sizeof(line), "  user: %s   password: %s   keys: %d   autostart: %s   hw: %s\r\n",
 	         cfg.user, cfg.password[0] ? "set" : "none", cfg.nkeys, cfg.autostart ? "on" : "off", cfg.hw ? "on" : "off");
 	out(idx, line);
-	if (cfg.hw && hw_relay_left())
-	{
-		snprintf(line, sizeof(line), "  hw relay: reads allowed through the relay, %ld min left\r\n", hw_relay_left());
-		out(idx, line);
-	}
 	snprintf(line, sizeof(line), "  startup item: %s   last run: %s\r\n", startitem_exists() ? "on" : "off",
 	         runlog_prev_state() == 0 ? "quit normally" : runlog_prev_state() == 3 ? "no log" :
 	         runlog_prev_state() == 4 ? "old copy was running" : "CRASHED ('lastrun')");
@@ -2798,8 +2770,7 @@ static void usage(int idx)
 	         "       sshd addkey ssh-ed25519 AAAA... [comment]\r\n"
 	         "       sshd keys | delkey <n>  list / remove authorized keys\r\n"
 	         "       sshd autostart on|off   start the server when SevenTTY launches\r\n"
-	         "       sshd hw on|off          allow peek/poke/poll/membuf/pcicfg over ssh (LAN only; set at the Mac)\r\n"
-	         "       sshd hw relay on [min]|off  also allow reads (peek/poll/pcicfg/vramdump) through the relay ('on' at the Mac)\r\n"
+	         "       sshd hw on|off          allow writes (poke/membuf/pcicfg write) over ssh (LAN only; set at the Mac)\r\n"
 	         "       sshd startitem on|off   alias in Startup Items: start SevenTTY at boot\r\n"
 	         "       sshd relay <ip> <port> <secret>   also serve through a relay server\r\n"
 	         "       sshd relay on | off [-f] | forget   use the saved relay / pause it / delete it\r\n"
@@ -2946,57 +2917,21 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		save_config();
 		out(idx, cfg.autostart ? "sshd: autostart on\r\n" : "sshd: autostart off\r\n");
 	}
-	else if (strcmp(sub, "hw") == 0 && argc > 3 && strcmp(argv[2], "relay") == 0)
+	else if (strcmp(sub, "hw") == 0 && argc > 2 && strcmp(argv[2], "relay") == 0)
 	{
-		/* sshd hw relay on [minutes] | off: reading hardware commands
-		   through the relay for a while. "on" only at the Mac ("off" from
-		   anywhere), never saved. */
-		long min = HW_RELAY_DEFAULT_MIN;
-		char line[160];
-		if (strcmp(argv[3], "on") == 0)
-		{
-			if (sshd_mac_is_remote(idx)) { fail(idx, "sshd: 'sshd hw relay on' can only be given at the Mac itself\r\n"); return; }
-			if (!cfg.hw) { fail(idx, "sshd: turn on 'sshd hw on' first\r\n"); return; }
-			if (argc > 4)
-			{
-				char* end;
-				min = strtol(argv[4], &end, 10);
-				if (*end || min < 1 || min > HW_RELAY_MAX_MIN)
-				{
-					fail(idx, "usage: sshd hw relay on [minutes, 1-480] | off\r\n");
-					return;
-				}
-			}
-			hw_relay_until = TickCount() + (unsigned long)min * 3600UL;
-			if (!hw_relay_until) hw_relay_until = 1;
-			sshd_log("hardware reads through the relay on for %ld min", min);
-			runlog_line("sshd hw relay on %ld (at the Mac)", min);
-			actk(K_WARN, "hardware reads through the relay allowed for %ld min (set at the Mac)", min);
-			snprintf(line, sizeof(line), "sshd: peek/poll/pcicfg reads/vramdump allowed through the relay for %ld min "
-			         "(writes stay local; off after restart)\r\n", min);
-			out(idx, line);
-		}
-		else if (strcmp(argv[3], "off") == 0)
-		{
-			hw_relay_until = 0;
-			sshd_log("hardware reads through the relay off");
-			runlog_line("sshd hw relay off (at the Mac)");
-			actk(K_INFO, "hardware reads through the relay off%s", sshd_mac_is_remote(idx) ? " (over ssh)" : "");
-			out(idx, "sshd: hardware commands through the relay off\r\n");
-		}
-		else fail(idx, "usage: sshd hw relay on [minutes, 1-480] | off\r\n");
+		/* removed: reads are always allowed now */
+		out(idx, "sshd: 'sshd hw relay' is no longer needed; hardware reads are always allowed\r\n");
 	}
 	else if (strcmp(sub, "hw") == 0 && argc > 2)
 	{
 		/* only at the Mac itself: a remote user must not unlock it */
 		if (sshd_mac_is_remote(idx)) { fail(idx, "sshd: 'sshd hw' can only be changed at the Mac itself\r\n"); return; }
 		cfg.hw = strcmp(argv[2], "on") == 0;
-		if (!cfg.hw) hw_relay_until = 0;
 		save_config();
 		sshd_log("hardware access over ssh turned %s", cfg.hw ? "on" : "off");
 		runlog_line("sshd hw %s (at the Mac)", cfg.hw ? "on" : "off");
-		out(idx, cfg.hw ? "sshd: peek/poke/poll/membuf/pcicfg allowed over ssh from the local network (kept after restart)\r\n"
-		               : "sshd: hardware commands over ssh off\r\n");
+		out(idx, cfg.hw ? "sshd: hardware writes (poke/membuf/pcicfg write) allowed over ssh from the local network (kept after restart)\r\n"
+		               : "sshd: hardware writes over ssh off (reads stay allowed)\r\n");
 	}
 	else if (strcmp(sub, "addkey") == 0 && argc > 3)
 	{

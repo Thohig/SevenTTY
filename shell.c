@@ -10247,9 +10247,9 @@ static void cmd_rget(int idx, int argc, char* argv[])
 /* test bench: peek, poke, poll, sleep, ticks, regs, membuf, pcicfg   */
 /* ------------------------------------------------------------------ */
 
-/* Dangerous by nature. Allowed at the Mac itself; over ssh only after
-   "sshd hw on" at the Mac and from a private address (sshd_mac.c);
-   through the relay only reads, after "sshd hw relay on" at the Mac.
+/* Dangerous by nature. Reads are allowed everywhere, also over ssh and
+   through the relay; writes over ssh only after "sshd hw on" at the Mac
+   and from a private address, never through the relay (sshd_mac.c).
    Every write, every config space access and every read outside RAM
    goes to the run log first, flushed to disk, so the last line before
    a hang shows what was being done. Addresses, values, masks and
@@ -11558,7 +11558,7 @@ static void cmd_pcicfg(int idx, int argc, char* argv[])
    screen device (screeninfo; default the main screen), and the range must
    lie inside the PCI memory range that holds it (assigned-addresses +
    AAPL,address), so registers such as the Gamma bridge are never touched.
-   At most 16 MB per call. Behind "sshd hw on" like peek. */
+   At most 16 MB per call. A read, so allowed over ssh like peek. */
 #define VRAMDUMP_MAX (16UL * 1024 * 1024)
 static void cmd_vramdump(int idx, int argc, char* argv[])
 {
@@ -13060,13 +13060,13 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    gestalt [SEL ...]  Gestalt values",
 		"    rlist <f> [TYPE]   list resources",
 		"    rget <f> TYPE id   resource bytes (stdout or -o file)",
-		"  test bench (over ssh: 'sshd hw on' at the Mac; numbers are hex):",
+		"  test bench (writes over ssh: 'sshd hw on' at the Mac; numbers are hex):",
 		"    peek [-le] [-b|-h|-w] [-n N] <addr|name>   read",
 		"    poke [-le] [-b|-h|-w] <addr|name> <value>  write",
 		"    poll [-le] [-t ms] [-ne] <addr> <mask> <value>  wait for bits",
 		"    membuf alloc [-n name] <size> | info | free | fill",
 		"    pcicfg [list] | find v:d | info | read | write | dump",
-		"    vramdump [-b B] -o O -n N -  frame buffer bytes (hw on; inside the card's PCI range)",
+		"    vramdump [-b B] -o O -n N -  frame buffer bytes (inside the card's PCI range)",
 		"    regs [-a] <file>   named registers (peek GCommandStatus)",
 		"    src [-e] <file>    run a file of commands, logged per line",
 		"    lastrun [-n N]     how the previous run ended (crash?)",
