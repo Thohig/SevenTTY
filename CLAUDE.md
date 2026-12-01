@@ -134,7 +134,9 @@ Do NOT modify files inside these submodule directories.
   in `relay_poll()` called from the listener loop and from
   `serve_connection()`. Handshake: HMAC-SHA256 of the relay's challenge line;
   then "." keepalives both ways, and "G"/"g" hands the link over as a plain
-  ssh connection (`S.via_relay`: no password auth, hw commands refused).
+  ssh connection (`S.via_relay`: no password auth, hw commands refused
+  except reads while `sshd hw relay on [min]`, given at the Mac, lasts;
+  `hw_relay_until` in RAM only; `sshd_mac_hw_allowed(idx, write, ...)`).
   IPv4 only (no DNS). One Mac per relay secret.
   `sshd relay off` keeps address and secret (saved as a `relay-off` line,
   which older versions ignore); `on` resumes, `forget` deletes. Through the

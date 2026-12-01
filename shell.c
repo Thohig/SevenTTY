@@ -10247,18 +10247,23 @@ static void cmd_rget(int idx, int argc, char* argv[])
 /* ------------------------------------------------------------------ */
 
 /* Dangerous by nature. Allowed at the Mac itself; over ssh only after
-   "sshd hw on" at the Mac and from a private address (sshd_mac.c).
+   "sshd hw on" at the Mac and from a private address (sshd_mac.c);
+   through the relay only reads, after "sshd hw relay on" at the Mac.
    Every write, every config space access and every read outside RAM
    goes to the run log first, flushed to disk, so the last line before
    a hang shows what was being done. Addresses, values, masks and
    offsets are hex ("0x" optional); counts and times are decimal. */
-static int hw_gate(int idx, const char* cmd)
+static int hw_gate_rw(int idx, const char* cmd, int write)
 {
 	char why[96];
-	if (sshd_mac_hw_allowed(idx, why, sizeof(why))) return 0;
+	if (sshd_mac_hw_allowed(idx, write, why, sizeof(why))) return 0;
 	printf_s(idx, "%s: %s\r\n", cmd, why);
 	return -1;
 }
+
+/* writes (poke, membuf, pcicfg write) never go through the relay */
+static int hw_gate(int idx, const char* cmd) { return hw_gate_rw(idx, cmd, 1); }
+static int hw_gate_read(int idx, const char* cmd) { return hw_gate_rw(idx, cmd, 0); }
 
 /* hex, "0x" optional, at most 8 digits; 0 = ok */
 static int parse_hex(const char* s, unsigned long* v)
@@ -10505,7 +10510,7 @@ static void cmd_peek(int idx, int argc, char* argv[])
 		vt_write(idx, "usage: peek [-le|-be] [-b|-h|-w] [-n count] <hex address|name>\r\n");
 		return;
 	}
-	if (hw_gate(idx, "peek")) return;
+	if (hw_gate_read(idx, "peek")) return;
 	if (hw_addr(idx, "peek", pos[0], &addr, &r)) return;
 	hw_defaults(&o, r, &width, &le);
 	if (o.n >= 0) count = (unsigned long)o.n;
@@ -10662,7 +10667,7 @@ static void cmd_poll(int idx, int argc, char* argv[])
 		vt_write(idx, "usage: poll [-le|-be] [-b|-h|-w] [-t ms] [-ne] <hex address|name> <hex mask> <hex value>\r\n");
 		return;
 	}
-	if (hw_gate(idx, "poll")) return;
+	if (hw_gate_read(idx, "poll")) return;
 	if (hw_addr(idx, "poll", pos[0], &addr, &r)) return;
 	if (parse_hex(pos[1], &mask) || parse_hex(pos[2], &value)) { vt_write(idx, "poll: mask and value are hex\r\n"); return; }
 	hw_defaults(&o, r, &width, &le);
@@ -11252,7 +11257,7 @@ static void cmd_pcicfg(int idx, int argc, char* argv[])
 	RegEntryIter it;
 	char label[40];
 
-	if (hw_gate(idx, "pcicfg")) return;
+	if (hw_gate_rw(idx, "pcicfg", strcmp(sub, "write") == 0)) return;
 	if (pci_load(idx)) return;
 
 	if (strcmp(sub, "list") == 0 || strcmp(sub, "find") == 0)
@@ -11402,7 +11407,7 @@ static void cmd_vramdump(int idx, int argc, char* argv[])
 		return;
 	}
 	if (len > VRAMDUMP_MAX) { vt_write(idx, "vramdump: at most 0x1000000 bytes (16 MB) per call\r\n"); shell_set_status(idx, 1); return; }
-	if (hw_gate(idx, "vramdump")) return;
+	if (hw_gate_read(idx, "vramdump")) return;
 
 	/* the base must be where a screen device's pixels start */
 	if (!have_b)
