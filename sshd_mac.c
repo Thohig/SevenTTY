@@ -444,6 +444,7 @@ static struct
 	char act_name[32];      /* exec: the command name */
 	int prev_sid;           /* the window's active tab before the ssh tab opened */
 	int act_shell;          /* a shell login is open: log its logout */
+	int act_quiet;          /* this exec was "sshd note": no line of its own */
 	int took_over;          /* port 22 was busy at start: an older copy handed over */
 } S = {
 	.tid = kNoThreadID,
@@ -726,27 +727,167 @@ static void busy_poll(void)
 /* activity tab: what sshd does, one timestamped line per event        */
 /* ------------------------------------------------------------------ */
 
-/* Lines are queued (the server thread produces some of them) and
-   written into a tab of their own by sshd_mac_idle() on the main thread. */
-#define ACT_QUEUE 16
-#define ACT_WIDTH 100
-static struct { char q[ACT_QUEUE][ACT_WIDTH]; int n; int tab; int front; } A = { .tab = -1 };
+/* Lines are queued (the server thread produces some of them).  On the
+   main thread sshd_mac_idle() appends them to Preferences:SevenTTY
+   activity, a text file that keeps the history across launches, and
+   writes them into a tab of their own, colored by kind.  A new tab shows
+   today's lines from the file first.
 
-static void act(const char* fmt, ...)
+   File line: "2026-12-01 10:12:42 +* text": the kind (' ' info, '+' ok,
+   '~' warning, '!' failure) and '*' for a note from "sshd note" (bold). */
+#define ACT_FILE  "SevenTTY activity"
+#define ACT_MAX   (128L * 1024)   /* at launch: keep the last ACT_KEEP when larger */
+#define ACT_KEEP  (64L * 1024)
+#define ACT_QUEUE 24
+#define ACT_WIDTH 200
+#define ACT_SHOW  150             /* at most this many of today's lines in a new tab */
+
+enum { K_INFO = ' ', K_OK = '+', K_WARN = '~', K_FAIL = '!' };
+
+static struct
+{
+	char q[ACT_QUEUE][ACT_WIDTH];   /* "2026-12-01 10:12:42 +* text" */
+	int n;
+	int tab;
+	int front;
+} A = { .tab = -1 };
+
+static void act_add(int kind, int note, const char* text)
 {
 	unsigned long secs;
 	DateTimeRec d;
-	va_list ap;
-	char* line;
-	int n;
 	if (A.n >= ACT_QUEUE) return;
-	line = A.q[A.n++];
 	GetDateTime(&secs);
 	SecondsToDate(secs, &d);
-	n = snprintf(line, ACT_WIDTH, "%02d:%02d:%02d  ", d.hour, d.minute, d.second);
+	snprintf(A.q[A.n++], ACT_WIDTH, "%04d-%02d-%02d %02d:%02d:%02d %c%c %s", d.year, d.month, d.day,
+	         d.hour, d.minute, d.second, kind, note ? '*' : ' ', text);
+}
+
+static void actk(int kind, const char* fmt, ...)
+{
+	char text[ACT_WIDTH];
+	va_list ap;
 	va_start(ap, fmt);
-	vsnprintf(line + n, ACT_WIDTH - n, fmt, ap);
+	vsnprintf(text, sizeof(text), fmt, ap);
 	va_end(ap);
+	act_add(kind, 0, text);
+}
+
+static void act_today(char out[11])
+{
+	unsigned long secs;
+	DateTimeRec d;
+	GetDateTime(&secs);
+	SecondsToDate(secs, &d);
+	snprintf(out, 11, "%04d-%02d-%02d", d.year, d.month, d.day);
+}
+
+/* one stored line -> terminal: time, colored by kind; full = with date */
+static void act_write_line(int idx, const char* line, int full)
+{
+	char out[ACT_WIDTH + 32];
+	const char* color = "";
+	size_t len = strlen(line);
+	int kind, note;
+	if (len < 23) return;
+	kind = line[20]; note = line[21] == '*';
+	if (kind == K_OK) color = "\033[32m";
+	else if (kind == K_WARN) color = "\033[33m";
+	else if (kind == K_FAIL) color = "\033[31m";
+	snprintf(out, sizeof(out), "%s%s%.*s  %s\033[0m\r\n", color, note ? "\033[1m" : "",
+	         full ? 19 : 8, full ? line : line + 11, line + 23);
+	shell_write(idx, out);
+}
+
+/* at launch: keep the file from growing without end */
+static void act_trim(void)
+{
+	FSSpec spec; short ref; long eof, n;
+	char* buf;
+	if (pref_spec(ACT_FILE, &spec) != noErr || FSpOpenDF(&spec, fsRdWrPerm, &ref) != noErr) return;
+	if (GetEOF(ref, &eof) == noErr && eof > ACT_MAX && (buf = NewPtr(ACT_KEEP)) != NULL)
+	{
+		long skip = 0;
+		n = ACT_KEEP;
+		SetFPos(ref, fsFromStart, eof - ACT_KEEP);
+		if (FSRead(ref, &n, buf) == noErr || n > 0)
+		{
+			while (skip < n && buf[skip] != '\r') skip++;   /* from the next whole line */
+			if (skip < n) skip++;
+			n -= skip;
+			SetFPos(ref, fsFromStart, 0);
+			FSWrite(ref, &n, buf + skip);
+			SetEOF(ref, n);
+		}
+		DisposePtr(buf);
+	}
+	FSClose(ref);
+	FlushVol(NULL, spec.vRefNum);
+}
+
+static void act_append(void)
+{
+	FSSpec spec; short ref; long eof, n; OSErr err;
+	int i;
+	err = pref_spec(ACT_FILE, &spec);
+	if (err != noErr && err != fnfErr) return;
+	if (err == fnfErr) FSpCreate(&spec, 'ttxt', 'TEXT', smSystemScript);
+	if (FSpOpenDF(&spec, fsRdWrPerm, &ref) != noErr) return;
+	if (GetEOF(ref, &eof) == noErr) SetFPos(ref, fsFromStart, eof);
+	for (i = 0; i < A.n; i++)
+	{
+		n = strlen(A.q[i]);
+		FSWrite(ref, &n, A.q[i]);
+		n = 1;
+		FSWrite(ref, &n, "\r");
+	}
+	FSClose(ref);
+	FlushVol(NULL, spec.vRefNum);
+}
+
+/* print the stored lines of one day ("YYYY-MM-DD"), the last max of them;
+   returns how many there were */
+static int act_print_day(int idx, const char* day, int max, int full)
+{
+	FSSpec spec; short ref; long eof, n, start;
+	char* buf;
+	char* p;
+	int total = 0, skip;
+	if (pref_spec(ACT_FILE, &spec) != noErr || FSpOpenDF(&spec, fsRdPerm, &ref) != noErr) return 0;
+	GetEOF(ref, &eof);
+	n = eof > ACT_MAX ? ACT_MAX : eof;
+	start = eof - n;
+	buf = NewPtr(n + 1);
+	if (!buf) { FSClose(ref); return 0; }
+	SetFPos(ref, fsFromStart, start);
+	if (FSRead(ref, &n, buf) != noErr && n <= 0) n = 0;
+	FSClose(ref);
+	buf[n] = 0;
+	/* count first, then print the last max */
+	for (p = buf; *p; )
+	{
+		char* e = p;
+		while (*e && *e != '\r') e++;
+		if (e - p >= 23 && strncmp(p, day, 10) == 0) total++;
+		p = *e ? e + 1 : e;
+	}
+	skip = total > max ? total - max : 0;
+	for (p = buf; *p; )
+	{
+		char* e = p;
+		char c;
+		while (*e && *e != '\r') e++;
+		c = *e; *e = 0;
+		if (e - p >= 23 && strncmp(p, day, 10) == 0)
+		{
+			if (skip > 0) skip--;
+			else act_write_line(idx, p, full);
+		}
+		*e = c;
+		p = c ? e + 1 : e;
+	}
+	DisposePtr(buf);
+	return total;
 }
 
 static int pick_window(void);
@@ -767,11 +908,14 @@ static void act_flush(void)
 {
 	int i;
 	if (A.n == 0) return;
+	act_append();
 	if (A.tab < 0 || !sessions[A.tab].in_use || !sessions[A.tab].log_only)
 	{
-		/* (re)open the tab, then give the window back its active tab */
+		/* (re)open the tab with today's lines (the queue is in the file
+		   now), then give the window back its active tab */
 		int wid = pick_window();
 		int prev;
+		char day[11];
 		struct window_context* wc;
 		A.tab = -1;
 		if (wid < 0) { A.n = 0; return; }
@@ -783,13 +927,12 @@ static void act_flush(void)
 		if (A.tab < 0) { A.n = 0; return; }
 		snprintf(sessions[A.tab].tab_label, sizeof(sessions[A.tab].tab_label), "sshd activity");
 		shell_write(A.tab, "\033[?25l");   /* no cursor: nothing is typed here */
+		act_today(day);
+		act_print_day(A.tab, day, ACT_SHOW, 0);
 		if (prev >= 0 && sessions[prev].in_use && !A.front) act_show(wc, prev);
 	}
-	for (i = 0; i < A.n; i++)
-	{
-		shell_write(A.tab, A.q[i]);
-		shell_write(A.tab, "\r\n");
-	}
+	else
+		for (i = 0; i < A.n; i++) act_write_line(A.tab, A.q[i], 0);
 	A.n = 0;
 	/* through the relay: show the tab, unless someone is typing at the Mac
 	   (a key in the last minute) or a remote shell tab is open */
@@ -878,7 +1021,7 @@ static void relay_drop(const char* why)
 	relay_close();
 	sshd_log("relay: %s (next try in %ld s)", why, R.backoff / 60);
 	snprintf(R.status, sizeof(R.status), "%s", why);
-	if (R.up) { act("relay lost (%s), reconnecting", why); R.up = 0; }
+	if (R.up) { actk(K_WARN, "relay lost (%s), reconnecting", why); R.up = 0; }
 	R.state = RELAY_ACTIVE ? R_IDLE : R_OFF;
 	R.next_try = TickCount() + R.backoff;
 	R.backoff *= 2;
@@ -935,7 +1078,7 @@ static void relay_poll(void)
 	if (R.reset && R.state != R_SERVING)
 	{
 		R.reset = 0;
-		if (R.up && !RELAY_ACTIVE) act("relay turned off");
+		if (R.up && !RELAY_ACTIVE) actk(K_WARN, "relay turned off");
 		R.up = 0;
 		relay_close();
 		R.state = RELAY_ACTIVE ? R_IDLE : R_OFF;
@@ -1015,7 +1158,7 @@ static void relay_poll(void)
 			snprintf(R.status, sizeof(R.status), "connected, waiting for a client");
 			sshd_log("relay: connected to %lu.%lu.%lu.%lu:%u", cfg.relay_ip >> 24, (cfg.relay_ip >> 16) & 255,
 			         (cfg.relay_ip >> 8) & 255, cfg.relay_ip & 255, (unsigned)cfg.relay_port);
-			if (!R.up) act("relay connected (%lu.%lu.%lu.%lu:%u), waiting for logins", cfg.relay_ip >> 24,
+			if (!R.up) actk(K_OK, "relay connected (%lu.%lu.%lu.%lu:%u), waiting for logins", cfg.relay_ip >> 24,
 			               (cfg.relay_ip >> 16) & 255, (cfg.relay_ip >> 8) & 255, cfg.relay_ip & 255,
 			               (unsigned)cfg.relay_port);
 			R.up = 1;
@@ -1191,7 +1334,7 @@ static pascal void* server_thread(void* arg)
 	OTSetNonBlocking(S.listener);
 	S.last_error[0] = 0;
 	sshd_log("listening on port %u", (unsigned)cfg.port);
-	act("sshd listening on port %u%s", (unsigned)cfg.port, RELAY_ACTIVE ? ", connecting to the relay" : "");
+	actk(K_INFO, "sshd listening on port %u%s", (unsigned)cfg.port, RELAY_ACTIVE ? ", connecting to the relay" : "");
 	R.state = RELAY_ACTIVE ? R_IDLE : R_OFF;
 	R.reset = 0;
 	R.next_try = TickCount();
@@ -1249,7 +1392,7 @@ static pascal void* server_thread(void* arg)
 		if (S.session_idx >= 0 || S.closed_pending)
 		{
 			sshd_log("busy: rejected a second connection");
-			act("%s: turned away, another login is open", via ? "relay" : "a client");
+			actk(K_WARN, "%s: turned away, another login is open", via ? "relay" : "a client");
 			if (via) relay_drop("busy, relay client turned away");
 			else OTSndDisconnect(S.listener, &call);
 			continue;
@@ -1312,7 +1455,7 @@ static pascal void* server_thread(void* arg)
 out:
 	busy_close();
 	relay_close();
-	if (R.up) act("server stopped, relay disconnected");
+	if (R.up) actk(K_WARN, "server stopped, relay disconnected");
 	R.up = 0;
 	R.state = R_OFF;
 	snprintf(R.status, sizeof(R.status), "server stopped");
@@ -1655,7 +1798,7 @@ static void open_remote_session(int exec_mode)
 	windows[wid].needs_redraw = 1;
 	snprintf(S.act_src, sizeof(S.act_src), "%s", S.via_relay ? "relay" : S.peer);
 	S.act_name[0] = 0;
-	if (!exec_mode) { act("%s: login, shell", S.act_src); S.act_shell = 1; }
+	if (!exec_mode) { actk(K_INFO, "%s: login, shell", S.act_src); S.act_shell = 1; }
 	if (S.via_relay) A.front = 1;
 }
 
@@ -1798,7 +1941,7 @@ static void standby_begin(long secs)
 {
 	sshd_log("handover: server stopped; the new copy has %ld s to take over", secs);
 	runlog_line("sshd handover: waiting %ld s for the new copy", secs);
-	act("handover: server stopped, a newer copy has %ld s to take over", secs);
+	actk(K_INFO, "handover: server stopped, a newer copy has %ld s to take over", secs);
 	server_stop();
 	SB.on = 1;
 	SB.until = TickCount() + secs * 60;
@@ -1819,7 +1962,7 @@ static void handover_poll(void)
 		if (n)
 		{
 			sshd_log("handover: took over; asked %d older cop%s to quit", n, n == 1 ? "y" : "ies");
-			act("handover: took over from the older copy");
+			actk(K_OK, "handover: took over from the older copy");
 		}
 	}
 
@@ -1832,7 +1975,7 @@ static void handover_poll(void)
 		int n = other_copies(1);
 		sshd_log("handover: no new copy took over; asked %d other cop%s to quit", n, n == 1 ? "y" : "ies");
 		runlog_line("sshd handover: the new copy did not take over, taking the server back");
-		act("handover: no newer copy took over, taking the server back");
+		actk(K_FAIL, "handover: no newer copy took over, taking the server back");
 		SB.quit_at = now;
 		return;
 	}
@@ -1920,7 +2063,9 @@ void sshd_mac_idle(void)
 		{
 			S.exec_status = shell_get_status(sid);
 			sshd_log("exec finished, status %d", S.exec_status);
-			act("%s: %s, status %d", S.act_src, S.act_name, S.exec_status);
+			if (!S.act_quiet)
+				actk(K_INFO, "%s: %s, status %d", S.act_src, S.act_name, S.exec_status);
+			S.act_quiet = 0;
 			sshd_exit(S.conn, (uint32_t)S.exec_status);
 			S.session_idx = -1;
 			close_session(sid);
@@ -1949,7 +2094,7 @@ void sshd_mac_idle(void)
 		{
 			char d[24];
 			act_duration(d, sizeof(d), TickCount() - S.login_t0);
-			act("%s: logout after %s", S.act_src, d);
+			actk(K_INFO, "%s: logout after %s", S.act_src, d);
 			S.act_shell = 0;
 			if (strcmp(S.act_src, "relay") == 0) A.front = 1;
 		}
@@ -2268,6 +2413,7 @@ void sshd_mac_init(void)
 
 	load_config();
 	log_trim();
+	act_trim();
 	if (apply_setup()) hello_sid = active_session_global();
 	/* a new version (SevenTTY-NNN) takes over the startup item */
 	if (startitem_exists())
@@ -2364,6 +2510,8 @@ static void usage(int idx)
 {
 	out(idx, "usage: sshd start | stop | status\r\n"
 	         "       sshd quit               quit SevenTTY (over ssh: after logout)\r\n"
+	         "       sshd note [-ok|-warn|-fail] <text>   a line of its own in the activity tab\r\n"
+	         "       sshd activity [YYYY-MM-DD]          what sshd did that day (default today)\r\n"
 	         "       sshd handover [s]       stop the server (over ssh: after logout) and let a newer\r\n"
 	         "                               copy take over; take it back if none does in s (120)\r\n"
 	         "       sshd password <pw>      set login password (\"sshd password -\" disables)\r\n"
@@ -2415,6 +2563,43 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			out(idx, "sshd: SevenTTY quits when this ssh connection closes\r\n");
 		}
 		else exit_requested = 1;
+	}
+	else if (strcmp(sub, "note") == 0 && argc > 2)
+	{
+		/* a line of its own in the activity tab, for scripts: what was done */
+		char text[ACT_WIDTH];
+		int i = 2, kind = K_INFO;
+		if (strcmp(argv[2], "-ok") == 0) { kind = K_OK; i++; }
+		else if (strcmp(argv[2], "-fail") == 0) { kind = K_FAIL; i++; }
+		else if (strcmp(argv[2], "-warn") == 0) { kind = K_WARN; i++; }
+		if (i >= argc) { fail(idx, "sshd: note needs a text\r\n"); return; }
+		text[0] = 0;
+		for (; i < argc; i++)
+		{
+			if (text[0]) strncat(text, " ", sizeof(text) - strlen(text) - 1);
+			strncat(text, argv[i], sizeof(text) - strlen(text) - 1);
+		}
+		act_add(kind, 1, text);
+		if (sshd_mac_is_remote(idx)) S.act_quiet = 1;
+	}
+	else if (strcmp(sub, "activity") == 0)
+	{
+		/* the stored activity of one day: today, or YYYY-MM-DD */
+		char day[11];
+		if (argc > 2)
+		{
+			if (strlen(argv[2]) != 10 || argv[2][4] != '-' || argv[2][7] != '-')
+			{ fail(idx, "sshd: activity [YYYY-MM-DD]\r\n"); return; }
+			strcpy(day, argv[2]);
+		}
+		else act_today(day);
+		act_flush();   /* lines still queued go to the file first */
+		if (act_print_day(idx, day, 100000, 0) == 0)
+		{
+			char m[48];
+			snprintf(m, sizeof(m), "sshd: no activity on %s\r\n", day);
+			out(idx, m);
+		}
 	}
 	else if (strcmp(sub, "handover") == 0)
 	{

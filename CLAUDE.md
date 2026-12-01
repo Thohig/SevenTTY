@@ -145,8 +145,12 @@ Do NOT modify files inside these submodule directories.
   quit once it is reachable (relay link up if one is on). If nobody takes
   over within s (120) the old copy quits the others and restarts its server
   and startup item (`handover_poll`, called first in `sshd_mac_idle`).
-- On screen: `act()` queues timestamped lines (any thread) and
-  `act_flush()` writes them into the "sshd activity" tab, a SESSION_LOCAL
+- On screen: `actk(kind, ...)` / `act_add()` queue timestamped lines (any
+  thread) and `act_flush()` appends them to `Preferences:SevenTTY activity`
+  (text, `YYYY-MM-DD HH:MM:SS K* text`, trimmed at launch) and writes them,
+  colored by kind, into the "sshd activity" tab; a new tab first shows
+  today's lines from the file. `sshd note` (scripts) adds bold lines and
+  silences its own exec line; `sshd activity [date]` prints a day. The tab is a SESSION_LOCAL
   tab with `log_only` set (no banner or prompt, `shell_input` ignores it).
   Relay logins bring it to the front unless a key was typed at the Mac in
   the last minute (`shell_last_local_key`); ssh tabs return the window to
