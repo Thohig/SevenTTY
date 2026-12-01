@@ -10,7 +10,8 @@ struct EventRecord;
 void sshd_mac_init(void);                       /* at launch: load prefs, autostart */
 void sshd_mac_shutdown(void);                   /* at quit */
 void sshd_mac_idle(void);                       /* call often from the main thread */
-const char* sshd_mac_title_status(void);        /* "" or e.g. "relay connected", for window titles */
+const char* sshd_mac_title_status(void);
+void sshd_mac_local_key(int session_idx);         /* a key typed at the Mac itself, before it is handled */        /* "" or e.g. "relay connected", for window titles */
 int  sshd_mac_active(void);                     /* a client is connected: poll fast */
 int  sshd_mac_running(void);                    /* the server is listening */
 void sshd_mac_entropy(const void* data, size_t len); /* mix in events, timings */

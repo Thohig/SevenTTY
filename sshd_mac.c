@@ -455,6 +455,7 @@ static struct
 };
 
 static int in_dispatch;
+static struct { int on; long until; long quit_at; } SB;   /* handover standby ("sshd handover") */
 static void flush_output(void);
 static int hello_pending;          /* first install: report to deploy.sh */
 static void send_hello(void);
@@ -752,15 +753,89 @@ static struct
 	int front;
 } A = { .tab = -1 };
 
-static void act_add(int kind, int note, const char* text)
+static void act_add_at(unsigned long secs, int kind, int note, const char* text)
 {
-	unsigned long secs;
 	DateTimeRec d;
 	if (A.n >= ACT_QUEUE) return;
-	GetDateTime(&secs);
 	SecondsToDate(secs, &d);
 	snprintf(A.q[A.n++], ACT_WIDTH, "%04d-%02d-%02d %02d:%02d:%02d %c%c %s", d.year, d.month, d.day,
 	         d.hour, d.minute, d.second, kind, note ? '*' : ' ', text);
+}
+
+/* runs of commands from one source become one line ("relay: 7 commands
+   (sshd, ps, cd, unbin, open), all status 0"): a script's ten logins are
+   one step.  A run ends after GROUP_GAP without a command, or when any
+   other line comes. */
+#define GROUP_GAP (10L * 60)
+static struct
+{
+	int count, nonzero;
+	char src[24];
+	char names[80];
+	unsigned long first;    /* GetDateTime of the first command */
+	long last;              /* TickCount of the last */
+	int last_status;
+} G;
+
+static void group_flush(void)
+{
+	char text[ACT_WIDTH];
+	if (G.count == 0) return;
+	if (G.count == 1)
+		snprintf(text, sizeof(text), "%s: %s, status %d", G.src, G.names, G.last_status);
+	else if (G.nonzero == 0)
+		snprintf(text, sizeof(text), "%s: %d commands (%s), all status 0", G.src, G.count, G.names);
+	else
+		snprintf(text, sizeof(text), "%s: %d commands (%s), %d with status not 0", G.src, G.count, G.names, G.nonzero);
+	G.count = 0;
+	act_add_at(G.first, K_INFO, 0, text);
+}
+
+static int A_remote_seen;   /* remote work since the last local key (see sshd_mac_local_key) */
+
+static void act_exec(const char* src, const char* name, int status)
+{
+	if (G.count > 0 && (strcmp(G.src, src) != 0 || TickCount() - G.last > GROUP_GAP)) group_flush();
+	if (G.count == 0)
+	{
+		GetDateTime(&G.first);
+		snprintf(G.src, sizeof(G.src), "%s", src);
+		G.names[0] = 0;
+		G.nonzero = 0;
+	}
+	/* each name once, in order */
+	{
+		char key[40];
+		size_t len = strlen(G.names);
+		int seen = 0;
+		const char* p = G.names;
+		size_t nl = strlen(name);
+		while (*p)
+		{
+			if (strncmp(p, name, nl) == 0 && (p[nl] == ',' || p[nl] == 0)) { seen = 1; break; }
+			while (*p && *p != ',') p++;
+			if (*p == ',') p += 2;   /* ", " */
+		}
+		if (!seen)
+		{
+			snprintf(key, sizeof(key), "%s%s", len ? ", " : "", name);
+			if (len + strlen(key) < sizeof(G.names) - 4) strcat(G.names, key);
+			else if (len < sizeof(G.names) - 4 && strcmp(G.names + len - 3, "...") != 0) strcat(G.names, "...");
+		}
+	}
+	G.count++;
+	if (status) G.nonzero++;
+	G.last_status = status;
+	G.last = TickCount();
+	A_remote_seen = 1;
+}
+
+static void act_add(int kind, int note, const char* text)
+{
+	unsigned long secs;
+	group_flush();
+	GetDateTime(&secs);
+	act_add_at(secs, kind, note, text);
 }
 
 static void actk(int kind, const char* fmt, ...)
@@ -890,6 +965,133 @@ static int act_print_day(int idx, const char* day, int max, int full)
 	return total;
 }
 
+static void act_join(char* out, size_t outn, const char* part)
+{
+	if (strlen(out) + strlen(part) + 3 >= outn) return;
+	if (out[0]) strcat(out, ", ");
+	strcat(out, part);
+}
+
+/* "HH:MM:SS" at p -> seconds of the day */
+static long act_tod(const char* p)
+{
+	return ((p[0] - '0') * 10 + (p[1] - '0')) * 3600L + ((p[3] - '0') * 10 + (p[4] - '0')) * 60L +
+	       (p[6] - '0') * 10 + (p[7] - '0');
+}
+
+/* "6.0 s", "4 min 12 s", "1 h 3 min" -> seconds */
+static long act_parse_duration(const char* p)
+{
+	long a = atol(p), b = 0;
+	const char* q = p;
+	while (*q && *q != ' ') q++;
+	while (*q == ' ') q++;
+	if (strncmp(q, "min", 3) == 0) { q += 3; while (*q == ' ') q++; b = atol(q); return a * 60 + b; }
+	if (*q == 'h') { q++; while (*q == ' ') q++; b = atol(q); return a * 3600 + b * 60; }
+	return a;
+}
+
+static void act_fmt_minutes(char* out, size_t n, long secs)
+{
+	if (secs < 60) snprintf(out, n, "%ld s", secs);
+	else if (secs < 3600) snprintf(out, n, "%ld min", (secs + 30) / 60);
+	else snprintf(out, n, "%ld h %ld min", secs / 3600, (secs % 3600) / 60);
+}
+
+/* What happened on day (YYYY-MM-DD) from since_tod (seconds of the day)
+   on: installs, test rounds, shell logins, commands, relay outages.
+   remote_only: leave out the relay's own state.  "" when nothing. */
+static void act_summary(const char* day, long since_tod, int remote_only, char* out, size_t outn)
+{
+	FSSpec spec; short ref; long eof, n;
+	char* buf;
+	char* p;
+	int installs = 0, inst_fail = 0, tests = 0, test_fail = 0, logins = 0, cmds = 0, outages = 0, notes = 0;
+	long login_secs = 0, down_secs = 0, lost_at = -1;
+	char part[64];
+
+	out[0] = 0;
+	if (pref_spec(ACT_FILE, &spec) != noErr || FSpOpenDF(&spec, fsRdPerm, &ref) != noErr) return;
+	GetEOF(ref, &eof);
+	n = eof > ACT_MAX ? ACT_MAX : eof;
+	buf = NewPtr(n + 1);
+	if (!buf) { FSClose(ref); return; }
+	SetFPos(ref, fsFromStart, eof - n);
+	if (FSRead(ref, &n, buf) != noErr && n <= 0) n = 0;
+	FSClose(ref);
+	buf[n] = 0;
+
+	for (p = buf; *p; )
+	{
+		char* e = p;
+		char c;
+		while (*e && *e != '\r') e++;
+		c = *e; *e = 0;
+		if (e - p >= 23 && strncmp(p, day, 10) == 0 && act_tod(p + 11) >= since_tod)
+		{
+			const char* t = p + 23;
+			int kind = p[20], note = p[21] == '*';
+			const char* colon = strstr(t, ": ");
+			if (note && strncmp(t, "installed ", 10) == 0) installs++;
+			else if (note && strncmp(t, "install of ", 11) == 0) inst_fail++;
+			else if (note && strncmp(t, "test round: ", 12) == 0) { tests++; if (kind == K_FAIL) test_fail++; }
+			else if (note) notes++;
+			else if (strstr(t, ": login, shell")) logins++;
+			else if (colon && strncmp(colon, ": logout after ", 15) == 0) login_secs += act_parse_duration(colon + 15);
+			else if (colon && strstr(colon, " commands (") && atoi(colon + 2) > 0) cmds += atoi(colon + 2);
+			else if (colon && strstr(colon, ", status ")) cmds++;
+			else if (strncmp(t, "relay lost", 10) == 0) { outages++; lost_at = act_tod(p + 11); }
+			else if (strncmp(t, "relay connected", 15) == 0 && lost_at >= 0)
+			{ down_secs += act_tod(p + 11) - lost_at; lost_at = -1; }
+		}
+		*e = c;
+		p = c ? e + 1 : e;
+	}
+	DisposePtr(buf);
+
+	if (installs || inst_fail)
+	{
+		if (inst_fail) snprintf(part, sizeof(part), "%d install%s (%d failed)", installs + inst_fail,
+		                        installs + inst_fail == 1 ? "" : "s", inst_fail);
+		else snprintf(part, sizeof(part), "%d install%s", installs, installs == 1 ? "" : "s");
+		act_join(out, outn, part);
+	}
+	if (tests)
+	{
+		if (test_fail) snprintf(part, sizeof(part), "%d test round%s (%d failed)", tests, tests == 1 ? "" : "s", test_fail);
+		else snprintf(part, sizeof(part), "%d test round%s", tests, tests == 1 ? "" : "s");
+		act_join(out, outn, part);
+	}
+	if (logins)
+	{
+		char d[24];
+		act_fmt_minutes(d, sizeof(d), login_secs);
+		snprintf(part, sizeof(part), "%d shell login%s (%s)", logins, logins == 1 ? "" : "s", d);
+		act_join(out, outn, part);
+	}
+	if (cmds)
+	{
+		snprintf(part, sizeof(part), "%d command%s", cmds, cmds == 1 ? "" : "s");
+		act_join(out, outn, part);
+	}
+	if (notes)
+	{
+		snprintf(part, sizeof(part), "%d note%s", notes, notes == 1 ? "" : "s");
+		act_join(out, outn, part);
+	}
+	if (outages && !remote_only)
+	{
+		char d[24];
+		if (lost_at >= 0) snprintf(part, sizeof(part), "relay down %d time%s, down now", outages, outages == 1 ? "" : "s");
+		else
+		{
+			act_fmt_minutes(d, sizeof(d), down_secs);
+			snprintf(part, sizeof(part), "relay down %d time%s (%s)", outages, outages == 1 ? "" : "s", d);
+		}
+		act_join(out, outn, part);
+	}
+}
+
 static int pick_window(void);
 
 /* make a tab the window's active one and redraw it all */
@@ -929,6 +1131,12 @@ static void act_flush(void)
 		shell_write(A.tab, "\033[?25l");   /* no cursor: nothing is typed here */
 		act_today(day);
 		act_print_day(A.tab, day, ACT_SHOW, 0);
+		{
+			char sum[ACT_WIDTH], line[ACT_WIDTH + 32];
+			act_summary(day, 0, 0, sum, sizeof(sum));
+			snprintf(line, sizeof(line), "\033[36m--- today so far: %s ---\033[0m\r\n", sum[0] ? sum : "nothing yet");
+			shell_write(A.tab, line);
+		}
 		if (prev >= 0 && sessions[prev].in_use && !A.front) act_show(wc, prev);
 	}
 	else
@@ -1455,7 +1663,7 @@ static pascal void* server_thread(void* arg)
 out:
 	busy_close();
 	relay_close();
-	if (R.up) actk(K_WARN, "server stopped, relay disconnected");
+	if (R.up) actk(SB.on ? K_INFO : K_WARN, "server stopped, relay disconnected");
 	R.up = 0;
 	R.state = R_OFF;
 	snprintf(R.status, sizeof(R.status), "server stopped");
@@ -1799,6 +2007,7 @@ static void open_remote_session(int exec_mode)
 	snprintf(S.act_src, sizeof(S.act_src), "%s", S.via_relay ? "relay" : S.peer);
 	S.act_name[0] = 0;
 	if (!exec_mode) { actk(K_INFO, "%s: login, shell", S.act_src); S.act_shell = 1; }
+	A_remote_seen = 1;
 	if (S.via_relay) A.front = 1;
 }
 
@@ -1807,9 +2016,43 @@ static void open_remote_session(int exec_mode)
 /* ------------------------------------------------------------------ */
 
 static char title_status[48];
-static struct { int on; long until; long quit_at; } SB;   /* handover standby, see below */
 
 const char* sshd_mac_title_status(void) { return title_status; }
+
+/* The first key typed at the Mac after remote work: a line above the
+   prompt with what happened since the last local key (or today), so whoever
+   sits at the Mac sees it.  Only at an empty prompt, so nothing being typed
+   is disturbed; otherwise it waits for the next empty prompt. */
+static long away_since_tod;    /* seconds of the day of the last local key, 0 = midnight */
+static char away_day[11];
+
+void sshd_mac_local_key(int idx)
+{
+	unsigned long secs;
+	DateTimeRec d;
+	char day[11];
+	GetDateTime(&secs);
+	SecondsToDate(secs, &d);
+	act_today(day);
+	if (strcmp(day, away_day) != 0) { strcpy(away_day, day); away_since_tod = 0; }
+	if (A_remote_seen)
+	{
+		char sum[ACT_WIDTH], line[ACT_WIDTH + 64];
+		if (sessions[idx].shell_line_len != 0 || sessions[idx].worker_mode != WORKER_NONE) return;
+		group_flush();
+		act_flush();
+		act_summary(day, away_since_tod, 1, sum, sizeof(sum));
+		A_remote_seen = 0;
+		if (sum[0])
+		{
+			snprintf(line, sizeof(line), "\r\033[K\033[36m[since %02ld:%02ld over ssh: %s. See the sshd activity tab.]\033[0m\r\n",
+			         away_since_tod / 3600, (away_since_tod / 60) % 60, sum);
+			shell_write(idx, line);
+			shell_prompt(idx);
+		}
+	}
+	away_since_tod = d.hour * 3600L + d.minute * 60L + d.second;
+}
 
 /* 16x16 'SICN': a mast with radio waves, blinks in the menu bar (by the
    application menu) while someone uses the Mac through the relay */
@@ -1942,8 +2185,8 @@ static void standby_begin(long secs)
 	sshd_log("handover: server stopped; the new copy has %ld s to take over", secs);
 	runlog_line("sshd handover: waiting %ld s for the new copy", secs);
 	actk(K_INFO, "handover: server stopped, a newer copy has %ld s to take over", secs);
+	SB.on = 1;                 /* before the stop: its relay line is no warning */
 	server_stop();
-	SB.on = 1;
 	SB.until = TickCount() + secs * 60;
 	SB.quit_at = 0;
 }
@@ -1991,6 +2234,7 @@ void sshd_mac_idle(void)
 	int idx;
 
 	handover_poll();
+	if (G.count && TickCount() - G.last > GROUP_GAP) group_flush();
 	act_flush();
 	status_poll();
 	idx = S.session_idx;
@@ -2063,8 +2307,7 @@ void sshd_mac_idle(void)
 		{
 			S.exec_status = shell_get_status(sid);
 			sshd_log("exec finished, status %d", S.exec_status);
-			if (!S.act_quiet)
-				actk(K_INFO, "%s: %s, status %d", S.act_src, S.act_name, S.exec_status);
+			if (!S.act_quiet) act_exec(S.act_src, S.act_name, S.exec_status);
 			S.act_quiet = 0;
 			sshd_exit(S.conn, (uint32_t)S.exec_status);
 			S.session_idx = -1;
@@ -2430,6 +2673,8 @@ void sshd_mac_shutdown(void)
 {
 	sshd_log("SevenTTY quitting");
 	server_stop();
+	group_flush();
+	if (A.n) { act_append(); A.n = 0; }
 	if (nm_on) { NMRemove(&nm); nm_on = 0; }
 	if (pool_samples > 0) save_seed();
 }
@@ -2511,7 +2756,7 @@ static void usage(int idx)
 	out(idx, "usage: sshd start | stop | status\r\n"
 	         "       sshd quit               quit SevenTTY (over ssh: after logout)\r\n"
 	         "       sshd note [-ok|-warn|-fail] <text>   a line of its own in the activity tab\r\n"
-	         "       sshd activity [YYYY-MM-DD]          what sshd did that day (default today)\r\n"
+	         "       sshd activity [summary] [YYYY-MM-DD]   what sshd did that day (default today)\r\n"
 	         "       sshd handover [s]       stop the server (over ssh: after logout) and let a newer\r\n"
 	         "                               copy take over; take it back if none does in s (120)\r\n"
 	         "       sshd password <pw>      set login password (\"sshd password -\" disables)\r\n"
@@ -2580,21 +2825,31 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			strncat(text, argv[i], sizeof(text) - strlen(text) - 1);
 		}
 		act_add(kind, 1, text);
-		if (sshd_mac_is_remote(idx)) S.act_quiet = 1;
+		if (sshd_mac_is_remote(idx)) { S.act_quiet = 1; A_remote_seen = 1; }
 	}
 	else if (strcmp(sub, "activity") == 0)
 	{
 		/* the stored activity of one day: today, or YYYY-MM-DD */
 		char day[11];
-		if (argc > 2)
+		int summary = argc > 2 && strcmp(argv[2], "summary") == 0;
+		const char* d = argc > 2 + summary ? argv[2 + summary] : NULL;
+		if (d)
 		{
-			if (strlen(argv[2]) != 10 || argv[2][4] != '-' || argv[2][7] != '-')
-			{ fail(idx, "sshd: activity [YYYY-MM-DD]\r\n"); return; }
-			strcpy(day, argv[2]);
+			if (strlen(d) != 10 || d[4] != '-' || d[7] != '-')
+			{ fail(idx, "sshd: activity [summary] [YYYY-MM-DD]\r\n"); return; }
+			strcpy(day, d);
 		}
 		else act_today(day);
+		group_flush();
 		act_flush();   /* lines still queued go to the file first */
-		if (act_print_day(idx, day, 100000, 0) == 0)
+		if (summary)
+		{
+			char sum[ACT_WIDTH], line[ACT_WIDTH + 32];
+			act_summary(day, 0, 0, sum, sizeof(sum));
+			snprintf(line, sizeof(line), "%s: %s\r\n", day, sum[0] ? sum : "nothing");
+			out(idx, line);
+		}
+		else if (act_print_day(idx, day, 100000, 0) == 0)
 		{
 			char m[48];
 			snprintf(m, sizeof(m), "sshd: no activity on %s\r\n", day);

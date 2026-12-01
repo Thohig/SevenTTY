@@ -14442,7 +14442,11 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 	struct session* s = &sessions[session_idx];
 
 	if (s->log_only) return;   /* the sshd activity tab takes no input */
-	if (!s->remote) g_last_local_key = TickCount();
+	if (!s->remote)
+	{
+		sshd_mac_local_key(session_idx);
+		g_last_local_key = TickCount();
+	}
 
 	/* nc inline mode: worker_mode is WORKER_NC when nc_inline_connect succeeded */
 	if (s->worker_mode == WORKER_NC)

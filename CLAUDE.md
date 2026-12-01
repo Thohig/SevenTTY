@@ -150,7 +150,11 @@ Do NOT modify files inside these submodule directories.
   (text, `YYYY-MM-DD HH:MM:SS K* text`, trimmed at launch) and writes them,
   colored by kind, into the "sshd activity" tab; a new tab first shows
   today's lines from the file. `sshd note` (scripts) adds bold lines and
-  silences its own exec line; `sshd activity [date]` prints a day. The tab is a SESSION_LOCAL
+  silences its own exec line; `sshd activity [summary] [date]` prints a
+  day or counts it (`act_summary`, which parses the file). Exec lines are
+  grouped per source until 10 s pass (`act_exec`/`group_flush`). The first
+  local key after remote work prints a summary above an empty prompt
+  (`sshd_mac_local_key`, called from `shell_input`). The tab is a SESSION_LOCAL
   tab with `log_only` set (no banner or prompt, `shell_input` ignores it).
   Relay logins bring it to the front unless a key was typed at the Mac in
   the last minute (`shell_last_local_key`); ssh tabs return the window to
