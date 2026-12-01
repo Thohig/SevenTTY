@@ -89,7 +89,7 @@ Do NOT modify files inside these submodule directories.
 | `console.c` | ~1900 | Terminal drawing (color + fast mode), symbol font, 256-color/RGB, font metrics, scrollback, cursor, mouse selection, tab bar |
 | `console.h` | ~42 | Console function prototypes (incl. `output_callback`) |
 | `shell.c` | ~14700 | Local shell: many commands (ls, cd, cat, cp, mv, rm, mkdir, ps, free, df, etc.), wildcards, `;`/`&&`/`\|\|` lists, tab completion, history, FTP client, wget/scp file transfer, test-bench commands (peek/poke, pcicfg, rlist, osa, ...) |
-| `sshd_mac.c` | ~1750 | sshd on Mac OS: Open Transport listener, server thread, session tab, `sshd` command, prefs/keys, setup block (`--first`) |
+| `sshd_mac.c` | ~3000 | sshd on Mac OS: Open Transport listener, server thread, session tab, `sshd` command, prefs/keys, setup block (`--first`), relay link, handover, activity tab |
 | `sshd-core/sshd.c` | ~900 | Portable SSH-2 server engine, no OS calls (see below) |
 | `runlog.c` | ~300 | Run log with BEGIN/END lines and crash analysis (`lastrun`) |
 | `macbinary.c`, `binhex.c`, `rsrcfork.c` | ~100-220 | MacBinary, BinHex 4.0 and resource fork parsers (host tests in `tools/test_*.c`) |
