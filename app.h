@@ -171,6 +171,9 @@ struct session
 
 	// sshd: 0 = local, 1 = remote ssh shell, 2 = remote ssh exec (no banner/prompt)
 	int remote;
+
+	// sshd activity tab: shows lines, no prompt, ignores typing
+	int log_only;
 };
 
 extern struct session sessions[MAX_SESSIONS];

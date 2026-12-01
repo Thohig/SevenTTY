@@ -23,6 +23,7 @@
 #include <Memory.h>
 #include <Processes.h>
 #include <AppleEvents.h>
+#include <Notification.h>
 #include <DateTimeUtils.h>
 #include <Aliases.h>
 #include <Resources.h>
@@ -36,6 +37,7 @@
 #include "app.h"
 #include "shell.h"
 #include "sshd_mac.h"
+#include "console.h"
 #include "runlog.h"
 #include "sshd-core/sshd.h"
 #include "sshd-core/sha256.h"
@@ -437,12 +439,18 @@ static struct
 	int quit_after;         /* "sshd quit": leave SevenTTY when the client is gone */
 	int via_relay;          /* this login came through sshd relay */
 	long handover_after;    /* "sshd handover": stand by this many s after logout */
+	long login_t0;          /* activity tab: when the current connection came in */
+	char act_src[24];       /* "relay" or the client's address */
+	char act_name[32];      /* exec: the command name */
+	int prev_sid;           /* the window's active tab before the ssh tab opened */
+	int act_shell;          /* a shell login is open: log its logout */
 	int took_over;          /* port 22 was busy at start: an older copy handed over */
 } S = {
 	.tid = kNoThreadID,
 	.listener = kOTInvalidEndpointRef,
 	.ep = kOTInvalidEndpointRef,
 	.session_idx = -1,
+	.prev_sid = -1,
 };
 
 static int in_dispatch;
@@ -715,6 +723,95 @@ static void busy_poll(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* activity tab: what sshd does, one timestamped line per event        */
+/* ------------------------------------------------------------------ */
+
+/* Lines are queued (the server thread produces some of them) and
+   written into a tab of their own by sshd_mac_idle() on the main thread. */
+#define ACT_QUEUE 16
+#define ACT_WIDTH 100
+static struct { char q[ACT_QUEUE][ACT_WIDTH]; int n; int tab; int front; } A = { .tab = -1 };
+
+static void act(const char* fmt, ...)
+{
+	unsigned long secs;
+	DateTimeRec d;
+	va_list ap;
+	char* line;
+	int n;
+	if (A.n >= ACT_QUEUE) return;
+	line = A.q[A.n++];
+	GetDateTime(&secs);
+	SecondsToDate(secs, &d);
+	n = snprintf(line, ACT_WIDTH, "%02d:%02d:%02d  ", d.hour, d.minute, d.second);
+	va_start(ap, fmt);
+	vsnprintf(line + n, ACT_WIDTH - n, fmt, ap);
+	va_end(ap);
+}
+
+static int pick_window(void);
+
+/* make a tab the window's active one and redraw it all */
+static void act_show(struct window_context* wc, int sid)
+{
+	if (wc->session_ids[wc->active_session_idx] != sid) switch_session(wc, sid);
+	set_window_title(wc->win, sessions[sid].tab_label, strlen(sessions[sid].tab_label));
+	console_mark_full_dirty(sid);
+	sessions[sid].scrollbar_dirty = 1;
+	SetPort(wc->win);
+	InvalRect(&wc->win->portRect);
+	wc->needs_redraw = 1;
+}
+
+static void act_flush(void)
+{
+	int i;
+	if (A.n == 0) return;
+	if (A.tab < 0 || !sessions[A.tab].in_use || !sessions[A.tab].log_only)
+	{
+		/* (re)open the tab, then give the window back its active tab */
+		int wid = pick_window();
+		int prev;
+		struct window_context* wc;
+		A.tab = -1;
+		if (wid < 0) { A.n = 0; return; }
+		wc = &windows[wid];
+		prev = wc->num_sessions > 0 ? wc->session_ids[wc->active_session_idx] : -1;
+		shell_next_session_log(1);
+		A.tab = new_session(wc, SESSION_LOCAL);
+		shell_next_session_log(0);
+		if (A.tab < 0) { A.n = 0; return; }
+		snprintf(sessions[A.tab].tab_label, sizeof(sessions[A.tab].tab_label), "sshd activity");
+		shell_write(A.tab, "\033[?25l");   /* no cursor: nothing is typed here */
+		if (prev >= 0 && sessions[prev].in_use && !A.front) act_show(wc, prev);
+	}
+	for (i = 0; i < A.n; i++)
+	{
+		shell_write(A.tab, A.q[i]);
+		shell_write(A.tab, "\r\n");
+	}
+	A.n = 0;
+	/* through the relay: show the tab, unless someone is typing at the Mac
+	   (a key in the last minute) or a remote shell tab is open */
+	if (A.front)
+	{
+		unsigned long k = shell_last_local_key();
+		struct window_context* wc = window_for_session(A.tab);
+		A.front = 0;
+		if (wc && S.session_idx < 0 && (k == 0 || TickCount() - k > 60L * 60))
+			act_show(wc, A.tab);
+	}
+}
+
+static void act_duration(char* out, size_t n, long ticks)
+{
+	long s10 = ticks / 6;    /* tenths of a second */
+	if (s10 < 600) snprintf(out, n, "%ld.%ld s", s10 / 10, s10 % 10);
+	else if (s10 < 36000) snprintf(out, n, "%ld min %ld s", s10 / 600, (s10 / 10) % 60);
+	else snprintf(out, n, "%ld h %ld min", s10 / 36000, (s10 / 600) % 60);
+}
+
+/* ------------------------------------------------------------------ */
 /* sshd relay: dial out to a relay server and serve ssh over that link */
 /* ------------------------------------------------------------------ */
 
@@ -750,6 +847,7 @@ static struct
 	char line[96];
 	int line_len;
 	char status[64];
+	int up;                 /* link announced in the activity tab */
 } R = { .ep = kOTInvalidEndpointRef };
 
 static void hmac_sha256(const uint8_t* key, size_t klen, const uint8_t* msg, size_t mlen, uint8_t out[32])
@@ -780,6 +878,7 @@ static void relay_drop(const char* why)
 	relay_close();
 	sshd_log("relay: %s (next try in %ld s)", why, R.backoff / 60);
 	snprintf(R.status, sizeof(R.status), "%s", why);
+	if (R.up) { act("relay lost (%s), reconnecting", why); R.up = 0; }
 	R.state = RELAY_ACTIVE ? R_IDLE : R_OFF;
 	R.next_try = TickCount() + R.backoff;
 	R.backoff *= 2;
@@ -836,6 +935,8 @@ static void relay_poll(void)
 	if (R.reset && R.state != R_SERVING)
 	{
 		R.reset = 0;
+		if (R.up && !RELAY_ACTIVE) act("relay turned off");
+		R.up = 0;
 		relay_close();
 		R.state = RELAY_ACTIVE ? R_IDLE : R_OFF;
 		R.next_try = now;
@@ -914,6 +1015,10 @@ static void relay_poll(void)
 			snprintf(R.status, sizeof(R.status), "connected, waiting for a client");
 			sshd_log("relay: connected to %lu.%lu.%lu.%lu:%u", cfg.relay_ip >> 24, (cfg.relay_ip >> 16) & 255,
 			         (cfg.relay_ip >> 8) & 255, cfg.relay_ip & 255, (unsigned)cfg.relay_port);
+			if (!R.up) act("relay connected (%lu.%lu.%lu.%lu:%u), waiting for logins", cfg.relay_ip >> 24,
+			               (cfg.relay_ip >> 16) & 255, (cfg.relay_ip >> 8) & 255, cfg.relay_ip & 255,
+			               (unsigned)cfg.relay_port);
+			R.up = 1;
 		}
 		else { relay_drop("relay refused the secret"); return; }
 	}
@@ -950,6 +1055,7 @@ static void serve_connection(void)
 	   sshd_mac_getkey() re-opens the window as the shell eats bytes */
 	sshd_set_receive_window(S.conn, RX_SIZE);
 	S.connections++;
+	S.login_t0 = TickCount();
 	sshd_start(S.conn);
 
 	while (!done && !S.stop)
@@ -1085,6 +1191,7 @@ static pascal void* server_thread(void* arg)
 	OTSetNonBlocking(S.listener);
 	S.last_error[0] = 0;
 	sshd_log("listening on port %u", (unsigned)cfg.port);
+	act("sshd listening on port %u%s", (unsigned)cfg.port, RELAY_ACTIVE ? ", connecting to the relay" : "");
 	R.state = RELAY_ACTIVE ? R_IDLE : R_OFF;
 	R.reset = 0;
 	R.next_try = TickCount();
@@ -1142,6 +1249,7 @@ static pascal void* server_thread(void* arg)
 		if (S.session_idx >= 0 || S.closed_pending)
 		{
 			sshd_log("busy: rejected a second connection");
+			act("%s: turned away, another login is open", via ? "relay" : "a client");
 			if (via) relay_drop("busy, relay client turned away");
 			else OTSndDisconnect(S.listener, &call);
 			continue;
@@ -1204,6 +1312,8 @@ static pascal void* server_thread(void* arg)
 out:
 	busy_close();
 	relay_close();
+	if (R.up) act("server stopped, relay disconnected");
+	R.up = 0;
 	R.state = R_OFF;
 	snprintf(R.status, sizeof(R.status), "server stopped");
 	close_ep(&S.listener);
@@ -1511,12 +1621,24 @@ static int pick_window(void)
 	return new_window();
 }
 
+/* after an ssh tab closed: back to the tab that was active before it */
+static void restore_prev_tab(void)
+{
+	int sid = S.prev_sid;
+	struct window_context* wc;
+	S.prev_sid = -1;
+	if (sid < 0 || !sessions[sid].in_use) return;
+	wc = window_for_session(sid);
+	if (wc) act_show(wc, sid);
+}
+
 static void open_remote_session(int exec_mode)
 {
 	int wid = pick_window();
 	int idx;
 	if (wid < 0) { sshd_log("could not open a window"); sshd_disconnect(S.conn, "could not open a window"); return; }
 	sshd_log("opening %s tab", exec_mode ? "exec" : "shell");
+	S.prev_sid = windows[wid].num_sessions > 0 ? windows[wid].session_ids[windows[wid].active_session_idx] : -1;
 
 	shell_next_session_remote(exec_mode ? 2 : 1);
 	S.opening = 1;
@@ -1527,7 +1649,90 @@ static void open_remote_session(int exec_mode)
 	S.session_idx = idx;
 	snprintf(sessions[idx].tab_label, sizeof(sessions[idx].tab_label),
 	         "ssh %s", S.peer);
+	/* new_session() titled the window with the tab's first name */
+	if (windows[wid].session_ids[windows[wid].active_session_idx] == idx)
+		set_window_title(windows[wid].win, sessions[idx].tab_label, strlen(sessions[idx].tab_label));
 	windows[wid].needs_redraw = 1;
+	snprintf(S.act_src, sizeof(S.act_src), "%s", S.via_relay ? "relay" : S.peer);
+	S.act_name[0] = 0;
+	if (!exec_mode) { act("%s: login, shell", S.act_src); S.act_shell = 1; }
+	if (S.via_relay) A.front = 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* window titles and the blinking menu bar icon                        */
+/* ------------------------------------------------------------------ */
+
+static char title_status[48];
+static struct { int on; long until; long quit_at; } SB;   /* handover standby, see below */
+
+const char* sshd_mac_title_status(void) { return title_status; }
+
+/* 16x16 'SICN': a mast with radio waves, blinks in the menu bar (by the
+   application menu) while someone uses the Mac through the relay */
+static const unsigned short relay_sicn[16] = {
+	0x0000, 0x0000, 0x2004, 0x4002, 0x4422, 0x8811, 0x8991, 0x8991,
+	0x8991, 0x45A2, 0x4182, 0x2184, 0x0180, 0x03C0, 0x07E0, 0x0000
+};
+#define BLINK_AFTER (30L * 60)   /* keep blinking 30 s after the last relay login */
+static NMRec nm;
+static Handle nm_icon;
+static int nm_on;
+static long relay_seen;          /* TickCount of the last relay login, 0 = none */
+
+static void status_poll(void)
+{
+	char now_status[48];
+	long now = TickCount();
+	int want;
+
+	/* title */
+	if (S.conn && S.session_idx >= 0)
+		snprintf(now_status, sizeof(now_status), S.via_relay ? "ssh login via relay" : "ssh login from %s", S.peer);
+	else if (S.running && RELAY_ACTIVE)
+		snprintf(now_status, sizeof(now_status), "%s", R.up ? "relay connected" : "relay not connected");
+	else if (SB.on)
+		snprintf(now_status, sizeof(now_status), "handing over to a newer copy");
+	else now_status[0] = 0;
+	if (strcmp(now_status, title_status) != 0)
+	{
+		int i;
+		strcpy(title_status, now_status);
+		for (i = 0; i < MAX_WINDOWS; i++)
+			if (windows[i].in_use && windows[i].win && windows[i].num_sessions > 0)
+			{
+				int sid = windows[i].session_ids[windows[i].active_session_idx];
+				set_window_title(windows[i].win, sessions[sid].tab_label, strlen(sessions[sid].tab_label));
+			}
+	}
+
+	/* menu bar icon */
+	if (S.conn && S.via_relay) relay_seen = now;
+	want = relay_seen && now - relay_seen < BLINK_AFTER;
+	if (want && !nm_on)
+	{
+		if (!nm_icon)
+		{
+			nm_icon = NewHandle(sizeof(relay_sicn));
+			if (nm_icon) memcpy(*nm_icon, relay_sicn, sizeof(relay_sicn));
+		}
+		if (nm_icon)
+		{
+			memset(&nm, 0, sizeof(nm));
+			nm.qType = nmType;
+			nm.nmMark = 0;
+			nm.nmIcon = nm_icon;
+			nm.nmSound = NULL;    /* silent */
+			nm.nmStr = NULL;
+			nm.nmResp = NULL;
+			if (NMInstall(&nm) == noErr) nm_on = 1;
+		}
+	}
+	else if (!want && nm_on)
+	{
+		NMRemove(&nm);
+		nm_on = 0;
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -1543,7 +1748,6 @@ static void open_remote_session(int exec_mode)
 #define HANDOVER_DEFAULT 120   /* s */
 #define HANDOVER_QUIT_WAIT (20L * 60)
 
-static struct { int on; long until; long quit_at; } SB;
 
 static int startitem_exists(void);
 static OSErr startitem_create(void);
@@ -1594,6 +1798,7 @@ static void standby_begin(long secs)
 {
 	sshd_log("handover: server stopped; the new copy has %ld s to take over", secs);
 	runlog_line("sshd handover: waiting %ld s for the new copy", secs);
+	act("handover: server stopped, a newer copy has %ld s to take over", secs);
 	server_stop();
 	SB.on = 1;
 	SB.until = TickCount() + secs * 60;
@@ -1611,7 +1816,11 @@ static void handover_poll(void)
 		int n;
 		S.took_over = 0;
 		n = other_copies(1);
-		if (n) sshd_log("handover: took over; asked %d older cop%s to quit", n, n == 1 ? "y" : "ies");
+		if (n)
+		{
+			sshd_log("handover: took over; asked %d older cop%s to quit", n, n == 1 ? "y" : "ies");
+			act("handover: took over from the older copy");
+		}
 	}
 
 	/* old copy, standing by */
@@ -1623,6 +1832,7 @@ static void handover_poll(void)
 		int n = other_copies(1);
 		sshd_log("handover: no new copy took over; asked %d other cop%s to quit", n, n == 1 ? "y" : "ies");
 		runlog_line("sshd handover: the new copy did not take over, taking the server back");
+		act("handover: no newer copy took over, taking the server back");
 		SB.quit_at = now;
 		return;
 	}
@@ -1635,8 +1845,12 @@ static void handover_poll(void)
 
 void sshd_mac_idle(void)
 {
+	int idx;
+
 	handover_poll();
-	int idx = S.session_idx;
+	act_flush();
+	status_poll();
+	idx = S.session_idx;
 
 	if (!S.running && !S.closed_pending) return;
 
@@ -1660,6 +1874,7 @@ void sshd_mac_idle(void)
 				for (i = 0; i < 31 && S.exec_cmd[i] && S.exec_cmd[i] != ' '; i++) name[i] = S.exec_cmd[i];
 				name[i] = 0;
 				sshd_log("exec: %s", name);
+				snprintf(S.act_name, sizeof(S.act_name), "%s", name);
 				S.exec_status = 0;
 				S.exec_running = 1;
 				in_dispatch = 1;
@@ -1675,6 +1890,7 @@ void sshd_mac_idle(void)
 	{
 		S.session_idx = -1;
 		sshd_log("shell tab closed");
+		restore_prev_tab();
 		if (S.conn) { flush_output(); sshd_exit(S.conn, 0); }
 		idx = -1;
 	}
@@ -1704,9 +1920,11 @@ void sshd_mac_idle(void)
 		{
 			S.exec_status = shell_get_status(sid);
 			sshd_log("exec finished, status %d", S.exec_status);
+			act("%s: %s, status %d", S.act_src, S.act_name, S.exec_status);
 			sshd_exit(S.conn, (uint32_t)S.exec_status);
 			S.session_idx = -1;
 			close_session(sid);
+			restore_prev_tab();
 		}
 		else S.exec_running = 1;  /* try again next idle */
 	}
@@ -1724,7 +1942,16 @@ void sshd_mac_idle(void)
 			{
 				shell_write(sid, "\r\n[ssh connection closed]\r\n");
 				close_session(sid);
+				restore_prev_tab();
 			}
+		}
+		if (S.act_shell)
+		{
+			char d[24];
+			act_duration(d, sizeof(d), TickCount() - S.login_t0);
+			act("%s: logout after %s", S.act_src, d);
+			S.act_shell = 0;
+			if (strcmp(S.act_src, "relay") == 0) A.front = 1;
 		}
 		S.want_shell = S.want_exec = S.exec_mode = S.exec_running = 0;
 		if (S.quit_after) exit_requested = 1;
@@ -2057,6 +2284,7 @@ void sshd_mac_shutdown(void)
 {
 	sshd_log("SevenTTY quitting");
 	server_stop();
+	if (nm_on) { NMRemove(&nm); nm_on = 0; }
 	if (pool_samples > 0) save_seed();
 }
 

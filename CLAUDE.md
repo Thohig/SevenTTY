@@ -145,6 +145,15 @@ Do NOT modify files inside these submodule directories.
   quit once it is reachable (relay link up if one is on). If nobody takes
   over within s (120) the old copy quits the others and restarts its server
   and startup item (`handover_poll`, called first in `sshd_mac_idle`).
+- On screen: `act()` queues timestamped lines (any thread) and
+  `act_flush()` writes them into the "sshd activity" tab, a SESSION_LOCAL
+  tab with `log_only` set (no banner or prompt, `shell_input` ignores it).
+  Relay logins bring it to the front unless a key was typed at the Mac in
+  the last minute (`shell_last_local_key`); ssh tabs return the window to
+  the tab that was active before (`restore_prev_tab`). `status_poll()` keeps
+  `sshd_mac_title_status()`, which `set_window_title()` in app.c appends to
+  every window title, and a Notification Manager icon (an SICN built in
+  code) that blinks in the menu bar during and 30 s after a relay login.
 - Rekeying: between our KEXINIT and our NEWKEYS the engine holds channel
   output (`kex_hold`) and sends it in `kex_resume`.
 - Debug log: `Preferences:SevenTTY sshd log`, flushed per line.

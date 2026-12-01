@@ -135,8 +135,21 @@ void remove_session_from_window(struct window_context* wc, int session_idx)
 void set_window_title(WindowPtr w, const char* c_name, size_t length)
 {
 	Str255 pascal_name;
-	strncpy((char *) &pascal_name[1], c_name, 254);
-	pascal_name[0] = length < 254 ? length : 254;
+	const char* status = sshd_mac_title_status();
+	if (length > 254) length = 254;
+	memcpy(&pascal_name[1], c_name, length);
+	/* sshd status (relay, ssh login) after the tab's own title */
+	if (status[0])
+	{
+		size_t n = strlen(status);
+		if (length + 5 + n <= 254)
+		{
+			memcpy(&pascal_name[1 + length], "  \xA5  ", 5);
+			memcpy(&pascal_name[1 + length + 5], status, n);
+			length += 5 + n;
+		}
+	}
+	pascal_name[0] = length;
 
 	SetWTitle(w, pascal_name);
 }
@@ -968,6 +981,7 @@ void init_session(struct session* s)
 	s->in_use = 0;
 	s->type = SESSION_NONE;
 	s->remote = 0;
+	s->log_only = 0;
 	s->tab_label[0] = '\0';
 	s->vterm = NULL;
 	s->vts = NULL;

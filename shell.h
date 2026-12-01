@@ -15,6 +15,8 @@ void shell_prompt(int idx);
 void shell_write(int session_idx, const char* s);
 void shell_run_command(int session_idx, const char* line);
 void shell_next_session_remote(int mode);
+void shell_next_session_log(int on);   /* next tab is the sshd activity tab */
+unsigned long shell_last_local_key(void);   /* TickCount of the last key typed at the Mac, 0 = none */
 unsigned char shell_unicode_to_macroman(unsigned long cp);
 
 /* restart/shutdown: called from the main loop and at the end of main() */

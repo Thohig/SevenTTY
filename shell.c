@@ -100,6 +100,8 @@ static int local_shell_worker_active(const struct session* s);
 /* Mac Roman bytes 0x80-0xFF to Unicode codepoints.
    Used to convert local shell output to UTF-8 for vterm. */
 static int g_next_remote = 0;
+static int g_next_log = 0;
+static unsigned long g_last_local_key = 0;   /* someone typing at the Mac itself */
 
 static const unsigned short mac_roman_to_unicode[128] = {
 	0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1,
@@ -14423,10 +14425,11 @@ void shell_init(int session_idx)
 	s->shell_saved_len = 0;
 
 	s->remote = g_next_remote;
+	s->log_only = g_next_log;
 	chain[session_idx].active = 0;
 	st[session_idx].cmd[0] = 0;
 	st[session_idx].status = 0;
-	if (s->remote == 2) return;  /* ssh exec: no banner, no prompt */
+	if (s->remote == 2 || s->log_only) return;  /* ssh exec / activity tab: no banner, no prompt */
 
 	vt_write(session_idx, "\033[32mS\033[33me\033[31mv\033[35me\033[34mn\033[36mT\033[32mT\033[33mY\033[0m local shell\r\n");
 	vt_write(session_idx, "type 'help' for commands\r\n\r\n");
@@ -14437,6 +14440,9 @@ void shell_init(int session_idx)
 void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char vkeycode)
 {
 	struct session* s = &sessions[session_idx];
+
+	if (s->log_only) return;   /* the sshd activity tab takes no input */
+	if (!s->remote) g_last_local_key = TickCount();
 
 	/* nc inline mode: worker_mode is WORKER_NC when nc_inline_connect succeeded */
 	if (s->worker_mode == WORKER_NC)
@@ -14842,6 +14848,8 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 /* ------------------------------------------------------------------ */
 
 void shell_next_session_remote(int mode) { g_next_remote = mode; }
+void shell_next_session_log(int on) { g_next_log = on; }
+unsigned long shell_last_local_key(void) { return g_last_local_key; }
 
 void shell_write(int session_idx, const char* str) { vt_write(session_idx, str); }
 
