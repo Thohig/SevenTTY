@@ -2788,6 +2788,18 @@ static void cmd_ps(int idx, int argc, char* argv[])
 	int pid = 0;
 	char type_str[5];
 	char crea_str[5];
+	int longfmt = 0;
+	int i;
+
+	for (i = 1; i < argc; i++)
+	{
+		if (strcmp(argv[i], "-l") == 0) longfmt = 1;
+		else
+		{
+			vt_write(idx, "usage: ps [-l]\r\n");
+			return;
+		}
+	}
 
 	MacGetCurrentProcess(&my_psn);
 
@@ -2842,6 +2854,19 @@ static void cmd_ps(int idx, int argc, char* argv[])
 			cname,
 			is_me ? "\033[0m" : "");
 		vt_write(idx, buf);
+
+		/* -l: partition address and size for peek, free memory, launch tick, mode */
+		if (longfmt)
+		{
+			snprintf(buf, sizeof(buf),
+				"      loc 0x%08lX  size 0x%08lX  free 0x%08lX  launch %lu  mode 0x%08lX\r\n",
+				(unsigned long)info.processLocation,
+				(unsigned long)info.processSize,
+				(unsigned long)info.processFreeMem,
+				(unsigned long)info.processLaunchDate,
+				(unsigned long)info.processMode);
+			vt_write(idx, buf);
+		}
 	}
 }
 
@@ -13032,7 +13057,7 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    uname              show system info",
 		"    hostname           computer name",
 		"    free [-m|-h]       show memory usage",
-		"    ps                 list running processes",
+		"    ps [-l]            list processes (-l: partition address, size, mode)",
 		"    history            command history",
 		"    open <path>        launch application",
 		"    run [-t s] <app> [doc]  launch, wait until it quits",
