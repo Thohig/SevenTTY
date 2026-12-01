@@ -136,6 +136,15 @@ Do NOT modify files inside these submodule directories.
   then "." keepalives both ways, and "G"/"g" hands the link over as a plain
   ssh connection (`S.via_relay`: no password auth, hw commands refused).
   IPv4 only (no DNS). One Mac per relay secret.
+  `sshd relay off` keeps address and secret (saved as a `relay-off` line,
+  which older versions ignore); `on` resumes, `forget` deletes. Through the
+  relay `off` needs `-f`. Backoff 5 s doubling to 60 s.
+- `sshd handover [s]` (used by deploy.sh): after logout the old copy stops
+  its server but keeps running (`standby_begin`). The new copy, whose bind
+  of port 22 needed retries (`S.took_over`), asks other SSH7 processes to
+  quit once it is reachable (relay link up if one is on). If nobody takes
+  over within s (120) the old copy quits the others and restarts its server
+  and startup item (`handover_poll`, called first in `sshd_mac_idle`).
 - Rekeying: between our KEXINIT and our NEWKEYS the engine holds channel
   output (`kex_hold`) and sends it in `kex_resume`.
 - Debug log: `Preferences:SevenTTY sshd log`, flushed per line.

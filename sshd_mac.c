@@ -22,6 +22,7 @@
 #include <Events.h>
 #include <Memory.h>
 #include <Processes.h>
+#include <AppleEvents.h>
 #include <DateTimeUtils.h>
 #include <Aliases.h>
 #include <Resources.h>
@@ -119,10 +120,13 @@ static struct
 	uint8_t hostkey[32];
 	int have_hostkey;
 	char setupid[24];       /* first-install block already applied */
-	unsigned long relay_ip; /* sshd relay: 0 = off */
+	unsigned long relay_ip; /* sshd relay: 0 = none saved */
 	unsigned short relay_port;
 	char relay_secret[72];
+	int relay_on;           /* "sshd relay off" keeps address and secret */
 } cfg;
+
+#define RELAY_ACTIVE (cfg.relay_ip && cfg.relay_on)
 
 static int parse_ipv4(const char* s, unsigned long* ip);
 
@@ -317,11 +321,15 @@ static void load_config(void)
 			else if (strncmp(line, "hw ", 3) == 0) cfg.hw = atoi(line + 3);
 			else if (strncmp(line, "log ", 4) == 0) log_enabled = atoi(line + 4);
 			else if (strncmp(line, "setup ", 6) == 0) { strncpy(cfg.setupid, line + 6, sizeof(cfg.setupid) - 1); }
-			else if (strncmp(line, "relay ", 6) == 0)
+			else if (strncmp(line, "relay ", 6) == 0 || strncmp(line, "relay-off ", 10) == 0)
 			{
+				/* "relay-off" keeps a relay that is turned off; older
+				   versions ignore that line, so they do not dial it */
 				char ipbuf[24], sec[72];
 				unsigned port;
-				if (sscanf(line + 6, "%23s %u %71s", ipbuf, &port, sec) == 3 &&
+				int on = line[5] == ' ';
+				cfg.relay_on = on;
+				if (sscanf(line + (on ? 6 : 10), "%23s %u %71s", ipbuf, &port, sec) == 3 &&
 				    parse_ipv4(ipbuf, &cfg.relay_ip) && port > 0 && port < 65536)
 				{
 					cfg.relay_port = (unsigned short)port;
@@ -374,7 +382,7 @@ static int save_config(void)
 	p += sprintf(p, "log %d\r", log_enabled);
 	if (cfg.setupid[0]) p += sprintf(p, "setup %s\r", cfg.setupid);
 	if (cfg.relay_ip)
-		p += sprintf(p, "relay %lu.%lu.%lu.%lu %u %s\r", cfg.relay_ip >> 24, (cfg.relay_ip >> 16) & 255,
+		p += sprintf(p, "%s %lu.%lu.%lu.%lu %u %s\r", cfg.relay_on ? "relay" : "relay-off", cfg.relay_ip >> 24, (cfg.relay_ip >> 16) & 255,
 		             (cfg.relay_ip >> 8) & 255, cfg.relay_ip & 255, (unsigned)cfg.relay_port, cfg.relay_secret);
 	for (i = 0; i < cfg.nkeys; i++)
 	{
@@ -428,6 +436,8 @@ static struct
 	long connections;
 	int quit_after;         /* "sshd quit": leave SevenTTY when the client is gone */
 	int via_relay;          /* this login came through sshd relay */
+	long handover_after;    /* "sshd handover": stand by this many s after logout */
+	int took_over;          /* port 22 was busy at start: an older copy handed over */
 } S = {
 	.tid = kNoThreadID,
 	.listener = kOTInvalidEndpointRef,
@@ -723,7 +733,7 @@ static void busy_poll(void)
    relay only sees encrypted bytes.  Logins through the relay never take
    the password, and hardware commands treat them as not local. */
 #define RELAY_BACKOFF_MIN (5L * 60)       /* ticks */
-#define RELAY_BACKOFF_MAX (300L * 60)
+#define RELAY_BACKOFF_MAX (60L * 60)        /* back within a minute after an outage */
 #define RELAY_HANDSHAKE   (20L * 60)      /* connect + challenge */
 #define RELAY_SILENCE     (100L * 60)     /* no keepalive from the relay */
 #define RELAY_GO_WAIT     (15L * 60)      /* "G" seen but busy with a local login */
@@ -770,7 +780,7 @@ static void relay_drop(const char* why)
 	relay_close();
 	sshd_log("relay: %s (next try in %ld s)", why, R.backoff / 60);
 	snprintf(R.status, sizeof(R.status), "%s", why);
-	R.state = cfg.relay_ip ? R_IDLE : R_OFF;
+	R.state = RELAY_ACTIVE ? R_IDLE : R_OFF;
 	R.next_try = TickCount() + R.backoff;
 	R.backoff *= 2;
 	if (R.backoff > RELAY_BACKOFF_MAX) R.backoff = RELAY_BACKOFF_MAX;
@@ -827,10 +837,10 @@ static void relay_poll(void)
 	{
 		R.reset = 0;
 		relay_close();
-		R.state = cfg.relay_ip ? R_IDLE : R_OFF;
+		R.state = RELAY_ACTIVE ? R_IDLE : R_OFF;
 		R.next_try = now;
 		R.backoff = RELAY_BACKOFF_MIN;
-		snprintf(R.status, sizeof(R.status), cfg.relay_ip ? "connecting" : "off");
+		snprintf(R.status, sizeof(R.status), RELAY_ACTIVE ? "connecting" : "off");
 	}
 	switch (R.state)
 	{
@@ -1063,7 +1073,7 @@ static pascal void* server_thread(void* arg)
 		ret.addr.maxlen = sizeof(raddr);
 		ret.qlen = 0;
 		err = OTBind(S.listener, &req, &ret);
-		if (err == noErr && raddr.fPort == cfg.port) break;
+		if (err == noErr && raddr.fPort == cfg.port) { if (tries > 0) S.took_over = 1; break; }
 		if (err == noErr) OTUnbind(S.listener);
 		if (S.stop || tries >= 30) { set_error("could not bind port (in use?)"); goto out; }
 		if (tries == 0) { sshd_log("OTBind err %ld, got port %u", (long)err, (unsigned)raddr.fPort); set_error("port busy, retrying"); }
@@ -1075,11 +1085,11 @@ static pascal void* server_thread(void* arg)
 	OTSetNonBlocking(S.listener);
 	S.last_error[0] = 0;
 	sshd_log("listening on port %u", (unsigned)cfg.port);
-	R.state = cfg.relay_ip ? R_IDLE : R_OFF;
+	R.state = RELAY_ACTIVE ? R_IDLE : R_OFF;
 	R.reset = 0;
 	R.next_try = TickCount();
 	R.backoff = RELAY_BACKOFF_MIN;
-	snprintf(R.status, sizeof(R.status), cfg.relay_ip ? "connecting" : "off");
+	snprintf(R.status, sizeof(R.status), RELAY_ACTIVE ? "connecting" : "off");
 	if (hello_pending) { hello_pending = 0; send_hello(); }
 
 	while (!S.stop)
@@ -1155,10 +1165,10 @@ static pascal void* server_thread(void* arg)
 			S.ep = kOTInvalidEndpointRef;
 			S.via_relay = 0;
 			/* reconnect at once for the next client */
-			R.state = cfg.relay_ip ? R_IDLE : R_OFF;
+			R.state = RELAY_ACTIVE ? R_IDLE : R_OFF;
 			R.next_try = TickCount();
 			R.backoff = RELAY_BACKOFF_MIN;
-			snprintf(R.status, sizeof(R.status), cfg.relay_ip ? "connecting" : "off");
+			snprintf(R.status, sizeof(R.status), RELAY_ACTIVE ? "connecting" : "off");
 			continue;
 		}
 
@@ -1520,8 +1530,112 @@ static void open_remote_session(int exec_mode)
 	windows[wid].needs_redraw = 1;
 }
 
+/* ------------------------------------------------------------------ */
+/* handover between versions ("sshd handover", deploy.sh)              */
+/* ------------------------------------------------------------------ */
+
+/* The old copy stops its server after logout but keeps running.  The new
+   copy (already launched, waiting for the port) binds port 22, and once
+   it is reachable (relay link up, if a relay is on) it asks the old copy
+   to quit.  If that does not happen in time, the old copy asks the new
+   one to quit and takes the server back, so a broken version cannot lock
+   out a user who is only reachable through the relay. */
+#define HANDOVER_DEFAULT 120   /* s */
+#define HANDOVER_QUIT_WAIT (20L * 60)
+
+static struct { int on; long until; long quit_at; } SB;
+
+static int startitem_exists(void);
+static OSErr startitem_create(void);
+
+/* other running copies of SevenTTY (same creator); ask_quit: send them
+   a quit Apple event.  Returns how many there are. */
+static int other_copies(int ask_quit)
+{
+	ProcessSerialNumber psn, me;
+	ProcessInfoRec info, mine;
+	Boolean same;
+	int n = 0;
+
+	MacGetCurrentProcess(&me);
+	memset(&mine, 0, sizeof(mine));
+	mine.processInfoLength = sizeof(mine);
+	if (GetProcessInformation(&me, &mine) != noErr) return 0;
+	psn.highLongOfPSN = 0;
+	psn.lowLongOfPSN = kNoProcess;
+	while (GetNextProcess(&psn) == noErr)
+	{
+		memset(&info, 0, sizeof(info));
+		info.processInfoLength = sizeof(info);
+		if (GetProcessInformation(&psn, &info) != noErr) continue;
+		if (info.processSignature != mine.processSignature) continue;
+		if (SameProcess(&psn, &me, &same) == noErr && same) continue;
+		n++;
+		if (ask_quit)
+		{
+			AEAddressDesc target;
+			AppleEvent ev, reply;
+			if (AECreateDesc(typeProcessSerialNumber, &psn, sizeof(psn), &target) == noErr)
+			{
+				if (AECreateAppleEvent(kCoreEventClass, kAEQuitApplication, &target,
+				                       kAutoGenerateReturnID, kAnyTransactionID, &ev) == noErr)
+				{
+					AESend(&ev, &reply, kAENoReply, kAENormalPriority, kAEDefaultTimeout, NULL, NULL);
+					AEDisposeDesc(&ev);
+				}
+				AEDisposeDesc(&target);
+			}
+		}
+	}
+	return n;
+}
+
+static void standby_begin(long secs)
+{
+	sshd_log("handover: server stopped; the new copy has %ld s to take over", secs);
+	runlog_line("sshd handover: waiting %ld s for the new copy", secs);
+	server_stop();
+	SB.on = 1;
+	SB.until = TickCount() + secs * 60;
+	SB.quit_at = 0;
+}
+
+static void handover_poll(void)
+{
+	long now = TickCount();
+
+	/* new copy: reachable now?  Then the old one can go */
+	if (S.took_over && S.running &&
+	    (!RELAY_ACTIVE || R.state == R_WAITING || R.state == R_GO || R.state == R_SERVING))
+	{
+		int n;
+		S.took_over = 0;
+		n = other_copies(1);
+		if (n) sshd_log("handover: took over; asked %d older cop%s to quit", n, n == 1 ? "y" : "ies");
+	}
+
+	/* old copy, standing by */
+	if (!SB.on) return;
+	if (S.running) { SB.on = 0; return; }   /* "sshd start" typed meanwhile */
+	if (now - SB.until < 0) return;
+	if (!SB.quit_at)
+	{
+		int n = other_copies(1);
+		sshd_log("handover: no new copy took over; asked %d other cop%s to quit", n, n == 1 ? "y" : "ies");
+		runlog_line("sshd handover: the new copy did not take over, taking the server back");
+		SB.quit_at = now;
+		return;
+	}
+	if (other_copies(0) > 0 && now - SB.quit_at < HANDOVER_QUIT_WAIT) return;
+	SB.on = 0;
+	if (startitem_exists() && startitem_create() != noErr) sshd_log("could not take back the startup item");
+	sshd_log("handover: taking the server back");
+	server_start();
+}
+
 void sshd_mac_idle(void)
 {
+	handover_poll();
 	int idx = S.session_idx;
 
 	if (!S.running && !S.closed_pending) return;
@@ -1614,6 +1728,12 @@ void sshd_mac_idle(void)
 		}
 		S.want_shell = S.want_exec = S.exec_mode = S.exec_running = 0;
 		if (S.quit_after) exit_requested = 1;
+		else if (S.handover_after)
+		{
+			long h = S.handover_after;
+			S.handover_after = 0;
+			standby_begin(h);
+		}
 	}
 }
 
@@ -1991,7 +2111,13 @@ static void print_status(int idx)
 	{
 		snprintf(line, sizeof(line), "  relay: %lu.%lu.%lu.%lu:%u   %s\r\n", cfg.relay_ip >> 24, (cfg.relay_ip >> 16) & 255,
 		         (cfg.relay_ip >> 8) & 255, cfg.relay_ip & 255, (unsigned)cfg.relay_port,
-		         S.running ? R.status : "(starts with the server)");
+		         !cfg.relay_on ? "off ('sshd relay on')" : S.running ? R.status : "(starts with the server)");
+		out(idx, line);
+	}
+	if (SB.on)
+	{
+		snprintf(line, sizeof(line), "  handover: waiting for a newer copy, %ld s left\r\n",
+		         (SB.until - TickCount()) / 60 > 0 ? (SB.until - TickCount()) / 60 : 0);
 		out(idx, line);
 	}
 	if (S.connections)
@@ -2010,6 +2136,8 @@ static void usage(int idx)
 {
 	out(idx, "usage: sshd start | stop | status\r\n"
 	         "       sshd quit               quit SevenTTY (over ssh: after logout)\r\n"
+	         "       sshd handover [s]       stop the server (over ssh: after logout) and let a newer\r\n"
+	         "                               copy take over; take it back if none does in s (120)\r\n"
 	         "       sshd password <pw>      set login password (\"sshd password -\" disables)\r\n"
 	         "       sshd user <name>        set login user name (default: mac)\r\n"
 	         "       sshd port <n>           set TCP port (default: 22)\r\n"
@@ -2018,7 +2146,8 @@ static void usage(int idx)
 	         "       sshd autostart on|off   start the server when SevenTTY launches\r\n"
 	         "       sshd hw on|off          allow peek/poke/poll/membuf/pcicfg over ssh (LAN only; set at the Mac)\r\n"
 	         "       sshd startitem on|off   alias in Startup Items: start SevenTTY at boot\r\n"
-	         "       sshd relay <ip> <port> <secret> | off   also serve through a relay server\r\n"
+	         "       sshd relay <ip> <port> <secret>   also serve through a relay server\r\n"
+	         "       sshd relay on | off [-f] | forget   use the saved relay / pause it / delete it\r\n"
 	         "       sshd seed <text>        mix extra randomness into the pool\r\n"
 	         "       sshd hostkey            show the public host key\r\n"
 	         "       sshd log [on|off]       show the end of the debug log / turn it on or off\r\n");
@@ -2058,6 +2187,18 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			out(idx, "sshd: SevenTTY quits when this ssh connection closes\r\n");
 		}
 		else exit_requested = 1;
+	}
+	else if (strcmp(sub, "handover") == 0)
+	{
+		long secs = argc > 2 ? atol(argv[2]) : HANDOVER_DEFAULT;
+		char m[200];
+		if (secs < 10 || secs > 3600) { fail(idx, "sshd: handover time is 10-3600 seconds\r\n"); return; }
+		snprintf(m, sizeof(m), "sshd: %sthe server stops; a newer copy has %ld s to take over,\r\n"
+		         "      otherwise this copy takes the server back\r\n",
+		         sshd_mac_is_remote(idx) ? "when this ssh connection closes " : "", secs);
+		out(idx, m);
+		if (sshd_mac_is_remote(idx)) S.handover_after = secs;
+		else standby_begin(secs);
 	}
 	else if (strcmp(sub, "password") == 0 && argc > 2)
 	{
@@ -2171,13 +2312,31 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 	}
 	else if (strcmp(sub, "relay") == 0)
 	{
-		if (argc == 3 && strcmp(argv[2], "off") == 0)
+		if (argc == 3 && strcmp(argv[2], "on") == 0)
 		{
-			cfg.relay_ip = 0;
-			cfg.relay_secret[0] = 0;
+			if (!cfg.relay_ip) { fail(idx, "sshd: no relay saved ('sshd relay <ip> <port> <secret>')\r\n"); return; }
+			cfg.relay_on = 1;
 			save_config();
 			R.reset = 1;
-			out(idx, S.via_relay ? "sshd: relay off (this session stays until logout)\r\n" : "sshd: relay off\r\n");
+			out(idx, S.running ? "sshd: relay on, connecting\r\n" : "sshd: relay on; it is used while the server runs\r\n");
+		}
+		else if ((argc == 3 || (argc == 4 && strcmp(argv[3], "-f") == 0)) &&
+		         (strcmp(argv[2], "off") == 0 || strcmp(argv[2], "forget") == 0))
+		{
+			int forget = strcmp(argv[2], "forget") == 0;
+			/* through the relay this would end the only way in */
+			if (S.via_relay && sshd_mac_is_remote(idx) && argc == 3)
+			{
+				fail(idx, "sshd: you are logged in through the relay: after logout you cannot get back in\r\n"
+				          "      until 'sshd relay on' is typed at the Mac.  Add -f to do it anyway.\r\n");
+				return;
+			}
+			cfg.relay_on = 0;
+			if (forget) { cfg.relay_ip = 0; cfg.relay_port = 0; cfg.relay_secret[0] = 0; }
+			save_config();
+			R.reset = 1;
+			out(idx, forget ? "sshd: relay deleted" : "sshd: relay off (address and secret kept: 'sshd relay on')");
+			out(idx, S.via_relay && sshd_mac_is_remote(idx) ? "; this session stays until logout\r\n" : "\r\n");
 		}
 		else if (argc == 5)
 		{
@@ -2192,6 +2351,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			cfg.relay_ip = ip;
 			cfg.relay_port = (unsigned short)port;
 			strcpy(cfg.relay_secret, argv[4]);
+			cfg.relay_on = 1;
 			save_config();
 			R.reset = 1;
 			out(idx, S.running ? "sshd: relay saved, connecting\r\n" : "sshd: relay saved; it is used while the server runs\r\n");
