@@ -129,6 +129,13 @@ Do NOT modify files inside these submodule directories.
   ("busy: ..."). Without this the caller sat in the OT queue with no banner
   until the client timed out (fixed in 244abec). Rejecting at once broke
   `deploy.sh`'s quick reconnect, hence the wait.
+- `sshd relay <ip> <port> <secret>`: the server thread also keeps one
+  outgoing link to a relay (`tools/relay.py` in system9ssh), a state machine
+  in `relay_poll()` called from the listener loop and from
+  `serve_connection()`. Handshake: HMAC-SHA256 of the relay's challenge line;
+  then "." keepalives both ways, and "G"/"g" hands the link over as a plain
+  ssh connection (`S.via_relay`: no password auth, hw commands refused).
+  IPv4 only (no DNS). One Mac per relay secret.
 - Rekeying: between our KEXINIT and our NEWKEYS the engine holds channel
   output (`kex_hold`) and sends it in `kex_resume`.
 - Debug log: `Preferences:SevenTTY sshd log`, flushed per line.

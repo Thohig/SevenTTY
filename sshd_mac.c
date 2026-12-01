@@ -119,7 +119,12 @@ static struct
 	uint8_t hostkey[32];
 	int have_hostkey;
 	char setupid[24];       /* first-install block already applied */
+	unsigned long relay_ip; /* sshd relay: 0 = off */
+	unsigned short relay_port;
+	char relay_secret[72];
 } cfg;
+
+static int parse_ipv4(const char* s, unsigned long* ip);
 
 static void c2pstr_n(Str255 out, const char* s)
 {
@@ -312,6 +317,18 @@ static void load_config(void)
 			else if (strncmp(line, "hw ", 3) == 0) cfg.hw = atoi(line + 3);
 			else if (strncmp(line, "log ", 4) == 0) log_enabled = atoi(line + 4);
 			else if (strncmp(line, "setup ", 6) == 0) { strncpy(cfg.setupid, line + 6, sizeof(cfg.setupid) - 1); }
+			else if (strncmp(line, "relay ", 6) == 0)
+			{
+				char ipbuf[24], sec[72];
+				unsigned port;
+				if (sscanf(line + 6, "%23s %u %71s", ipbuf, &port, sec) == 3 &&
+				    parse_ipv4(ipbuf, &cfg.relay_ip) && port > 0 && port < 65536)
+				{
+					cfg.relay_port = (unsigned short)port;
+					strcpy(cfg.relay_secret, sec);
+				}
+				else cfg.relay_ip = 0;
+			}
 			else if (strncmp(line, "key ", 4) == 0 && cfg.nkeys < MAX_KEYS)
 			{
 				if (parse_pubkey(line + 4, cfg.keys[cfg.nkeys], cfg.key_comment[cfg.nkeys],
@@ -356,6 +373,9 @@ static int save_config(void)
 	p += sprintf(p, "hw %d\r", cfg.hw);
 	p += sprintf(p, "log %d\r", log_enabled);
 	if (cfg.setupid[0]) p += sprintf(p, "setup %s\r", cfg.setupid);
+	if (cfg.relay_ip)
+		p += sprintf(p, "relay %lu.%lu.%lu.%lu %u %s\r", cfg.relay_ip >> 24, (cfg.relay_ip >> 16) & 255,
+		             (cfg.relay_ip >> 8) & 255, cfg.relay_ip & 255, (unsigned)cfg.relay_port, cfg.relay_secret);
 	for (i = 0; i < cfg.nkeys; i++)
 	{
 		uint8_t blob[51]; char b64[80];
@@ -407,6 +427,7 @@ static struct
 	char last_error[96];
 	long connections;
 	int quit_after;         /* "sshd quit": leave SevenTTY when the client is gone */
+	int via_relay;          /* this login came through sshd relay */
 } S = {
 	.tid = kNoThreadID,
 	.listener = kOTInvalidEndpointRef,
@@ -683,6 +704,213 @@ static void busy_poll(void)
 	OTSndOrderlyDisconnect(busy_ep);
 }
 
+/* ------------------------------------------------------------------ */
+/* sshd relay: dial out to a relay server and serve ssh over that link */
+/* ------------------------------------------------------------------ */
+
+/* For a Mac behind NAT.  SevenTTY keeps one outgoing TCP connection to
+   the relay (tools/relay.py in system9ssh):
+
+     relay -> Mac   "SEVENTTY-RELAY1 <nonce>\n"
+     Mac -> relay   hex(HMAC-SHA256(secret, that line without \n)) "\n"
+     relay -> Mac   "OK\n"
+     then, while waiting for a client:
+     relay -> Mac   "." every 30 s, answered with "."
+     relay -> Mac   "G" when a client connected, answered with "g";
+                    after that the link is a plain ssh connection.
+
+   The secret never crosses the wire.  SSH itself is end to end, so the
+   relay only sees encrypted bytes.  Logins through the relay never take
+   the password, and hardware commands treat them as not local. */
+#define RELAY_BACKOFF_MIN (5L * 60)       /* ticks */
+#define RELAY_BACKOFF_MAX (300L * 60)
+#define RELAY_HANDSHAKE   (20L * 60)      /* connect + challenge */
+#define RELAY_SILENCE     (100L * 60)     /* no keepalive from the relay */
+#define RELAY_GO_WAIT     (15L * 60)      /* "G" seen but busy with a local login */
+
+enum { R_OFF, R_IDLE, R_CONNECTING, R_CHALLENGE, R_WAIT_OK, R_WAITING, R_GO, R_SERVING };
+static struct
+{
+	int state;
+	int reset;              /* config changed: reconnect */
+	EndpointRef ep;
+	long next_try;          /* R_IDLE: TickCount of the next attempt */
+	long backoff;
+	long since;             /* state entered or last byte from the relay */
+	char line[96];
+	int line_len;
+	char status[64];
+} R = { .ep = kOTInvalidEndpointRef };
+
+static void hmac_sha256(const uint8_t* key, size_t klen, const uint8_t* msg, size_t mlen, uint8_t out[32])
+{
+	uint8_t k[64], pad[64], inner[32];
+	sha256_ctx c;
+	int i;
+	memset(k, 0, sizeof(k));
+	if (klen > 64) sha256(key, klen, k); else memcpy(k, key, klen);
+	for (i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36;
+	sha256_init(&c); sha256_update(&c, pad, 64); sha256_update(&c, msg, mlen); sha256_final(&c, inner);
+	for (i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c;
+	sha256_init(&c); sha256_update(&c, pad, 64); sha256_update(&c, inner, 32); sha256_final(&c, out);
+}
+
+static void relay_close(void)
+{
+	if (R.ep != kOTInvalidEndpointRef)
+	{
+		OTUnbind(R.ep);
+		OTCloseProvider(R.ep);
+		R.ep = kOTInvalidEndpointRef;
+	}
+}
+
+static void relay_drop(const char* why)
+{
+	relay_close();
+	sshd_log("relay: %s (next try in %ld s)", why, R.backoff / 60);
+	snprintf(R.status, sizeof(R.status), "%s", why);
+	R.state = cfg.relay_ip ? R_IDLE : R_OFF;
+	R.next_try = TickCount() + R.backoff;
+	R.backoff *= 2;
+	if (R.backoff > RELAY_BACKOFF_MAX) R.backoff = RELAY_BACKOFF_MAX;
+}
+
+static int relay_send(const char* b, size_t n)
+{
+	OTResult r = OTSnd(R.ep, (void*)b, n, 0);
+	return r == (OTResult)n;
+}
+
+/* 1 = a byte in *c, 0 = nothing yet, -1 = link gone */
+static int relay_byte(int* c)
+{
+	unsigned char b;
+	OTFlags f = 0;
+	OTResult r = OTRcv(R.ep, &b, 1, &f);
+	if (r == 1) { *c = b; return 1; }
+	if (r == kOTNoDataErr || r == 0) return 0;
+	if (r == kOTLookErr)
+	{
+		OTResult ev = OTLook(R.ep);
+		if (ev == T_ORDREL) OTRcvOrderlyDisconnect(R.ep);
+		else if (ev == T_DISCONNECT) OTRcvDisconnect(R.ep, NULL);
+		else return 0;
+	}
+	return -1;
+}
+
+static void relay_answer(void)
+{
+	static const char hx[] = "0123456789abcdef";
+	uint8_t mac[32];
+	char reply[66];
+	int i;
+	if (R.line_len < 20 || strncmp(R.line, "SEVENTTY-RELAY1 ", 16) != 0) { relay_drop("not a SevenTTY relay"); return; }
+	hmac_sha256((const uint8_t*)cfg.relay_secret, strlen(cfg.relay_secret),
+	            (const uint8_t*)R.line, (size_t)R.line_len, mac);
+	for (i = 0; i < 32; i++) { reply[2*i] = hx[mac[i] >> 4]; reply[2*i+1] = hx[mac[i] & 15]; }
+	reply[64] = '\n';
+	if (!relay_send(reply, 65)) { relay_drop("send failed"); return; }
+	R.state = R_WAIT_OK;
+	R.line_len = 0;
+}
+
+/* advance the relay link; called from the server thread, also while a
+   login is being served (keepalives keep flowing) */
+static void relay_poll(void)
+{
+	long now = TickCount();
+	int n, c, r;
+
+	if (R.reset && R.state != R_SERVING)
+	{
+		R.reset = 0;
+		relay_close();
+		R.state = cfg.relay_ip ? R_IDLE : R_OFF;
+		R.next_try = now;
+		R.backoff = RELAY_BACKOFF_MIN;
+		snprintf(R.status, sizeof(R.status), cfg.relay_ip ? "connecting" : "off");
+	}
+	switch (R.state)
+	{
+	case R_OFF: case R_SERVING:
+		return;
+	case R_GO:
+		if (now - R.since > RELAY_GO_WAIT) relay_drop("client came while busy, dropped");
+		return;
+	case R_IDLE:
+	{
+		OSStatus err;
+		TCall call;
+		InetAddress addr;
+		if (now - R.next_try < 0) return;
+		R.ep = OTOpenEndpoint(OTCreateConfiguration(kTCPName), 0, NULL, &err);
+		if (err != noErr) { R.ep = kOTInvalidEndpointRef; relay_drop("no endpoint"); return; }
+		if (OTBind(R.ep, NULL, NULL) != noErr) { relay_drop("bind failed"); return; }
+		OTSetNonBlocking(R.ep);
+		OTInitInetAddress(&addr, cfg.relay_port, cfg.relay_ip);
+		memset(&call, 0, sizeof(call));
+		call.addr.buf = (UInt8*)&addr;
+		call.addr.len = sizeof(addr);
+		err = OTConnect(R.ep, &call, NULL);
+		R.since = now;
+		R.line_len = 0;
+		if (err == noErr) R.state = R_CHALLENGE;
+		else if (err == kOTNoDataErr) R.state = R_CONNECTING;
+		else relay_drop("connect failed");
+		snprintf(R.status, sizeof(R.status), "connecting");
+		return;
+	}
+	case R_CONNECTING:
+	{
+		OTResult ev = OTLook(R.ep);
+		if (ev == T_CONNECT) { OTRcvConnect(R.ep, NULL); R.state = R_CHALLENGE; R.since = now; }
+		else if (ev == T_DISCONNECT) { OTRcvDisconnect(R.ep, NULL); relay_drop("relay not reachable"); }
+		else if (now - R.since > RELAY_HANDSHAKE) relay_drop("connect timed out");
+		return;
+	}
+	default:
+		break;
+	}
+
+	/* R_CHALLENGE, R_WAIT_OK, R_WAITING: read what the relay sent */
+	for (n = 0; n < 128; n++)
+	{
+		r = relay_byte(&c);
+		if (r < 0) { relay_drop(R.state == R_WAIT_OK ? "relay refused the secret" : "relay closed the link"); return; }
+		if (r == 0) break;
+		R.since = now;
+		if (R.state == R_WAITING)
+		{
+			if (c == '.') { if (!relay_send(".", 1)) { relay_drop("send failed"); return; } }
+			else if (c == 'G') { R.state = R_GO; return; }
+			else { relay_drop("protocol error"); return; }
+			continue;
+		}
+		if (c == '\r') continue;
+		if (c != '\n')
+		{
+			if (R.line_len >= (int)sizeof(R.line) - 1) { relay_drop("protocol error"); return; }
+			R.line[R.line_len++] = (char)c;
+			continue;
+		}
+		R.line[R.line_len] = 0;
+		if (R.state == R_CHALLENGE) { relay_answer(); if (R.state != R_WAIT_OK) return; }
+		else if (strcmp(R.line, "OK") == 0)
+		{
+			R.state = R_WAITING;
+			R.backoff = RELAY_BACKOFF_MIN;
+			snprintf(R.status, sizeof(R.status), "connected, waiting for a client");
+			sshd_log("relay: connected to %lu.%lu.%lu.%lu:%u", cfg.relay_ip >> 24, (cfg.relay_ip >> 16) & 255,
+			         (cfg.relay_ip >> 8) & 255, cfg.relay_ip & 255, (unsigned)cfg.relay_port);
+		}
+		else { relay_drop("relay refused the secret"); return; }
+	}
+	if (R.state == R_WAITING ? now - R.since > RELAY_SILENCE : now - R.since > RELAY_HANDSHAKE)
+		relay_drop(R.state == R_WAITING ? "relay went silent" : "handshake timed out");
+}
+
 static void serve_connection(void)
 {
 	static const sshd_callbacks cbs = {
@@ -701,9 +929,10 @@ static void serve_connection(void)
 	S.esc_state = 0; S.utf8_need = 0;
 	S.stdin_eof = 0;
 	{
-		/* with the password off, "password" is not even offered */
+		/* with the password off, "password" is not even offered; through
+		   the relay (the internet) it never is */
 		sshd_callbacks cb = cbs;
-		if (!cfg.password[0]) cb.auth_password = NULL;
+		if (!cfg.password[0] || S.via_relay) cb.auth_password = NULL;
 		S.conn = sshd_new(&cb, cfg.hostkey);
 	}
 	if (!S.conn) { set_error("out of memory"); return; }
@@ -792,6 +1021,7 @@ static void serve_connection(void)
 		}
 
 		busy_poll();
+		relay_poll();
 		YieldToAnyThread();
 	}
 
@@ -845,6 +1075,11 @@ static pascal void* server_thread(void* arg)
 	OTSetNonBlocking(S.listener);
 	S.last_error[0] = 0;
 	sshd_log("listening on port %u", (unsigned)cfg.port);
+	R.state = cfg.relay_ip ? R_IDLE : R_OFF;
+	R.reset = 0;
+	R.next_try = TickCount();
+	R.backoff = RELAY_BACKOFF_MIN;
+	snprintf(R.status, sizeof(R.status), cfg.relay_ip ? "connecting" : "off");
 	if (hello_pending) { hello_pending = 0; send_hello(); }
 
 	while (!S.stop)
@@ -852,13 +1087,17 @@ static pascal void* server_thread(void* arg)
 		TCall call;
 		InetAddress caddr;
 		OSStatus lerr;
+		int via;
 
 		memset(&call, 0, sizeof(call));
 		call.addr.buf = (UInt8*)&caddr;
 		call.addr.maxlen = sizeof(caddr);
 
 		busy_finish();
-		if (pend)
+		relay_poll();
+		via = R.state == R_GO;
+		if (via) lerr = noErr;
+		else if (pend)
 		{
 			/* a caller that came while the previous login was live */
 			pend = 0;
@@ -878,7 +1117,7 @@ static pascal void* server_thread(void* arg)
 		}
 		if (lerr != noErr) { YieldToAnyThread(); continue; }
 
-		sshd_mac_entropy(&caddr, sizeof(caddr));
+		if (!via) sshd_mac_entropy(&caddr, sizeof(caddr));
 
 		/* one login at a time.  serve_connection() runs on this thread,
 		   so a new caller can only meet the previous login while the main
@@ -893,7 +1132,33 @@ static pascal void* server_thread(void* arg)
 		if (S.session_idx >= 0 || S.closed_pending)
 		{
 			sshd_log("busy: rejected a second connection");
-			OTSndDisconnect(S.listener, &call);
+			if (via) relay_drop("busy, relay client turned away");
+			else OTSndDisconnect(S.listener, &call);
+			continue;
+		}
+
+		if (via)
+		{
+			/* the relay has a client for us: acknowledge, then the link
+			   is an ordinary ssh connection */
+			if (!relay_send("g", 1)) { relay_drop("send failed"); continue; }
+			S.ep = R.ep;
+			R.ep = kOTInvalidEndpointRef;
+			R.state = R_SERVING;
+			snprintf(R.status, sizeof(R.status), "serving a client");
+			S.via_relay = 1;
+			S.peer_ip = 0;
+			strcpy(S.peer, "relay");
+			sshd_log("connection through the relay");
+			serve_connection();
+			OTCloseProvider(S.ep);
+			S.ep = kOTInvalidEndpointRef;
+			S.via_relay = 0;
+			/* reconnect at once for the next client */
+			R.state = cfg.relay_ip ? R_IDLE : R_OFF;
+			R.next_try = TickCount();
+			R.backoff = RELAY_BACKOFF_MIN;
+			snprintf(R.status, sizeof(R.status), cfg.relay_ip ? "connecting" : "off");
 			continue;
 		}
 
@@ -928,6 +1193,9 @@ static pascal void* server_thread(void* arg)
 
 out:
 	busy_close();
+	relay_close();
+	R.state = R_OFF;
+	snprintf(R.status, sizeof(R.status), "server stopped");
 	close_ep(&S.listener);
 	sshd_log("server thread exits");
 	S.running = 0;
@@ -1122,6 +1390,11 @@ int sshd_mac_hw_allowed(int session_idx, char* why, size_t why_len)
 	if (!cfg.hw)
 	{
 		snprintf(why, why_len, "off over ssh; turn it on at the Mac with 'sshd hw on'");
+		return 0;
+	}
+	if (S.via_relay)
+	{
+		snprintf(why, why_len, "not through the relay, only from the local network");
 		return 0;
 	}
 	lan = (ip >> 24) == 10 || (ip >> 24) == 127 ||
@@ -1714,6 +1987,13 @@ static void print_status(int idx)
 		snprintf(line, sizeof(line), "  host key: ED25519 %s\r\n", fp);
 		out(idx, line);
 	}
+	if (cfg.relay_ip)
+	{
+		snprintf(line, sizeof(line), "  relay: %lu.%lu.%lu.%lu:%u   %s\r\n", cfg.relay_ip >> 24, (cfg.relay_ip >> 16) & 255,
+		         (cfg.relay_ip >> 8) & 255, cfg.relay_ip & 255, (unsigned)cfg.relay_port,
+		         S.running ? R.status : "(starts with the server)");
+		out(idx, line);
+	}
 	if (S.connections)
 	{
 		snprintf(line, sizeof(line), "  connections since launch: %ld (last from %s)\r\n", S.connections, S.peer);
@@ -1738,6 +2018,7 @@ static void usage(int idx)
 	         "       sshd autostart on|off   start the server when SevenTTY launches\r\n"
 	         "       sshd hw on|off          allow peek/poke/poll/membuf/pcicfg over ssh (LAN only; set at the Mac)\r\n"
 	         "       sshd startitem on|off   alias in Startup Items: start SevenTTY at boot\r\n"
+	         "       sshd relay <ip> <port> <secret> | off   also serve through a relay server\r\n"
 	         "       sshd seed <text>        mix extra randomness into the pool\r\n"
 	         "       sshd hostkey            show the public host key\r\n"
 	         "       sshd log [on|off]       show the end of the debug log / turn it on or off\r\n");
@@ -1887,6 +2168,40 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			out(idx, log_enabled ? "sshd: log on\r\n" : "sshd: log off\r\n");
 		}
 		else log_show(idx);
+	}
+	else if (strcmp(sub, "relay") == 0)
+	{
+		if (argc == 3 && strcmp(argv[2], "off") == 0)
+		{
+			cfg.relay_ip = 0;
+			cfg.relay_secret[0] = 0;
+			save_config();
+			R.reset = 1;
+			out(idx, S.via_relay ? "sshd: relay off (this session stays until logout)\r\n" : "sshd: relay off\r\n");
+		}
+		else if (argc == 5)
+		{
+			unsigned long ip;
+			long port = atol(argv[3]);
+			size_t i, n = strlen(argv[4]);
+			if (!parse_ipv4(argv[2], &ip) || ip == 0) { fail(idx, "sshd: relay address must be an IPv4 address\r\n"); return; }
+			if (port <= 0 || port > 65535) { fail(idx, "sshd: bad port\r\n"); return; }
+			for (i = 0; i < n; i++)
+				if (!((argv[4][i] >= '0' && argv[4][i] <= '9') || (argv[4][i] >= 'a' && argv[4][i] <= 'f'))) break;
+			if (n < 32 || n > 64 || i < n) { fail(idx, "sshd: the secret is 32-64 lowercase hex digits (from relay.py)\r\n"); return; }
+			cfg.relay_ip = ip;
+			cfg.relay_port = (unsigned short)port;
+			strcpy(cfg.relay_secret, argv[4]);
+			save_config();
+			R.reset = 1;
+			out(idx, S.running ? "sshd: relay saved, connecting\r\n" : "sshd: relay saved; it is used while the server runs\r\n");
+			if (cfg.nkeys == 0) out(idx, "sshd: note: logins through the relay need a key ('sshd addkey ...')\r\n");
+		}
+		else if (argc == 2)
+		{
+			print_status(idx);
+		}
+		else { usage(idx); shell_set_status(idx, 2); }
 	}
 	else if (strcmp(sub, "hostkey") == 0)
 	{
