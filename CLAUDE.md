@@ -53,15 +53,20 @@ Build outputs: `SevenTTY.bin` (MacBinary), `SevenTTY.dsk` (HFS disk image), `Sev
 
 ### Deploy (this fork)
 
-From `~/code/system9ssh` (PPC builds only, Mac OS 9.2.1 in UTM or the G4):
+From `~/code/system9ssh` (PPC builds only). `<mac>` is a name from
+`tools/macs.txt`, which lists the Macs, whose they are and how they are
+reached (see system9ssh's README, "Macarna"); without one, the Mac marked
+`default` there.
 
 ```bash
-./deploy.sh                    # build next SevenTTY-NNN.bin, serve on :8000
-./deploy.sh --install [--utm]  # build and install over ssh into the running SevenTTY
-./deploy.sh --relay --install  # the G4 through the relay (.bin sent with "unbin -")
-./deploy.sh --first [--utm]    # first install on a new Mac (setup block, see README)
-./app.sh apps/<name> --utm     # build/run a separate Retro68 app (also `mac9`)
+./deploy.sh [<mac>]                  # build next SevenTTY-NNN.bin, serve on :8000
+./deploy.sh --install [<mac>]        # build and install over ssh into the running SevenTTY
+./deploy.sh --relay --install [<mac>] # through the Mac's relay= host (.bin sent with "unbin -")
+./deploy.sh --first <mac>            # first install on a new Mac (setup block, see README)
+./app.sh apps/<name> [<mac>]         # build/run a separate Retro68 app (also `mac9`)
 ```
+
+Do not deploy to a Mac marked `borrowed` without the user's yes.
 
 Never give anyone a `--first` build: it carries your public key and turns on sshd.
 
