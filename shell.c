@@ -2551,11 +2551,12 @@ static void fmt_human(char* buf, int bufsz, long bytes)
 	if (bytes >= 1024L * 1024L * 1024L)
 		snprintf(buf, bufsz, "%ld.%ld GB",
 			bytes / (1024L * 1024L * 1024L),
-			(bytes / (1024L * 1024L * 100L)) % 10);
+			/* tenths, counted in KB: (rem * 10) in bytes would overflow a 32-bit long */
+			((bytes / 1024L) % (1024L * 1024L)) * 10 / (1024L * 1024L));
 	else if (bytes >= 1024L * 1024L)
 		snprintf(buf, bufsz, "%ld.%ld MB",
 			bytes / (1024L * 1024L),
-			(bytes / (1024L * 100L)) % 10);
+			(bytes % (1024L * 1024L)) * 10 / (1024L * 1024L));
 	else
 		snprintf(buf, bufsz, "%ld KB", bytes / 1024L);
 }
