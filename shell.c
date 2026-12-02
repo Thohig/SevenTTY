@@ -2560,33 +2560,84 @@ static void fmt_human(char* buf, int bufsz, long bytes)
 		snprintf(buf, bufsz, "%ld KB", bytes / 1024L);
 }
 
+/* format a size given in KB: "38.1 GB", "1.5 MB", "320 KB" */
+static void fmt_human_kb(char* buf, int bufsz, unsigned long kb)
+{
+	if (kb >= 1024UL * 1024UL)
+		snprintf(buf, bufsz, "%lu.%lu GB",
+			kb / (1024UL * 1024UL), (kb % (1024UL * 1024UL)) * 10UL / (1024UL * 1024UL));
+	else if (kb >= 1024UL)
+		snprintf(buf, bufsz, "%lu.%lu MB", kb / 1024UL, (kb % 1024UL) * 10UL / 1024UL);
+	else
+		snprintf(buf, bufsz, "%lu KB", kb);
+}
+
+static void df_line(int idx, const char* label, unsigned long kb, int mode)
+{
+	char buf[32];
+
+	vt_write(idx, label);
+	if (mode == 2)
+		fmt_human_kb(buf, sizeof(buf), kb);
+	else if (mode == 1)
+		snprintf(buf, sizeof(buf), "%lu MB", kb / 1024UL);
+	else
+		snprintf(buf, sizeof(buf), "%lu KB", kb);
+	vt_write(idx, buf);
+	vt_write(idx, "\r\n");
+}
+
 static void cmd_df(int idx, int argc, char* argv[])
 {
 	struct session* s = &sessions[idx];
+	XVolumeParam xpb;
 	HParamBlockRec pb;
 	Str255 name;
 	int mode = 0; /* 0=KB, 1=MB, 2=human */
+	unsigned long total_kb, free_kb;
 
 	if (argc > 1 && strcmp(argv[1], "-m") == 0) mode = 1;
 	if (argc > 1 && strcmp(argv[1], "-h") == 0) mode = 2;
 
-	memset(&pb, 0, sizeof(pb));
+	/* PBXGetVolInfo gives 64-bit byte counts; PBHGetVInfo is capped at
+	   2 GB, so a big disk looked 2 GB and empty. Fall back to it on
+	   systems without the call. */
+	memset(&xpb, 0, sizeof(xpb));
 	name[0] = 0;
-	pb.volumeParam.ioNamePtr = name;
-	pb.volumeParam.ioVRefNum = s->shell_vRefNum;
-	pb.volumeParam.ioVolIndex = 0;
+	xpb.ioNamePtr = name;
+	xpb.ioVRefNum = s->shell_vRefNum;
+	xpb.ioVolIndex = 0;
+	xpb.ioXVersion = 0;
 
-	if (PBHGetVInfoSync(&pb) != noErr)
+	if (PBXGetVolInfoSync(&xpb) == noErr)
 	{
-		vt_write(idx, "df: cannot get volume info\r\n");
-		return;
+		total_kb = (unsigned long)(xpb.ioVTotalBytes / 1024);
+		free_kb  = (unsigned long)(xpb.ioVFreeBytes / 1024);
+	}
+	else
+	{
+		memset(&pb, 0, sizeof(pb));
+		name[0] = 0;
+		pb.volumeParam.ioNamePtr = name;
+		pb.volumeParam.ioVRefNum = s->shell_vRefNum;
+		pb.volumeParam.ioVolIndex = 0;
+
+		if (PBHGetVInfoSync(&pb) != noErr)
+		{
+			vt_write(idx, "df: cannot get volume info\r\n");
+			return;
+		}
+		/* block size is a multiple of 512, not always of 1024 */
+		total_kb = (unsigned long)pb.volumeParam.ioVNmAlBlks *
+		           ((unsigned long)pb.volumeParam.ioVAlBlkSiz / 512UL) / 2UL;
+		free_kb  = (unsigned long)pb.volumeParam.ioVFrBlk *
+		           ((unsigned long)pb.volumeParam.ioVAlBlkSiz / 512UL) / 2UL;
 	}
 
 	/* volume name */
 	{
 		char vname[256];
 		int len = name[0];
-		if (len > 255) len = 255;
 		memcpy(vname, name + 1, len);
 		vname[len] = '\0';
 
@@ -2595,51 +2646,9 @@ static void cmd_df(int idx, int argc, char* argv[])
 		vt_write(idx, "\r\n");
 	}
 
-	{
-		long total_bytes = (long)pb.volumeParam.ioVNmAlBlks *
-		                   (long)pb.volumeParam.ioVAlBlkSiz;
-		long free_bytes  = (long)pb.volumeParam.ioVFrBlk *
-		                   (long)pb.volumeParam.ioVAlBlkSiz;
-		long used_bytes  = total_bytes - free_bytes;
-		char buf[32];
-
-		if (mode == 2)
-		{
-			vt_write(idx, "Total:     ");
-			fmt_human(buf, sizeof(buf), total_bytes);
-			vt_write(idx, buf);
-			vt_write(idx, "\r\nUsed:      ");
-			fmt_human(buf, sizeof(buf), used_bytes);
-			vt_write(idx, buf);
-			vt_write(idx, "\r\nAvailable: ");
-			fmt_human(buf, sizeof(buf), free_bytes);
-			vt_write(idx, buf);
-			vt_write(idx, "\r\n");
-		}
-		else
-		{
-			long divisor = mode ? (1024L * 1024L) : 1024L;
-			const char* unit = mode ? "MB" : "KB";
-
-			vt_write(idx, "Total:     ");
-			vt_print_long(idx, total_bytes / divisor);
-			vt_write(idx, " ");
-			vt_write(idx, unit);
-			vt_write(idx, "\r\n");
-
-			vt_write(idx, "Used:      ");
-			vt_print_long(idx, used_bytes / divisor);
-			vt_write(idx, " ");
-			vt_write(idx, unit);
-			vt_write(idx, "\r\n");
-
-			vt_write(idx, "Available: ");
-			vt_print_long(idx, free_bytes / divisor);
-			vt_write(idx, " ");
-			vt_write(idx, unit);
-			vt_write(idx, "\r\n");
-		}
-	}
+	df_line(idx, "Total:     ", total_kb, mode);
+	df_line(idx, "Used:      ", total_kb - free_kb, mode);
+	df_line(idx, "Available: ", free_kb, mode);
 }
 
 static void cmd_date(int idx, int argc, char* argv[])
