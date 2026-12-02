@@ -7,9 +7,9 @@ Tiny portable SSH-2 server engine used by SevenTTY's `sshd` command.
 - no sockets, threads or OS calls: the platform feeds bytes in and gets bytes out
 - crypto: Monocypher (BSD-2 / CC0, see MONOCYPHER-LICENCE.md) + own SHA-256
 
-Test on Linux against OpenSSH:
+Test on Linux or macOS against OpenSSH:
 
-    gcc -O2 -o test_sshd test_linux.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
+    cc -O2 -o test_sshd test_linux.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
     ./test_sshd            # listens on 127.0.0.1:2222, user mac / password os9
     ssh -p 2222 mac@127.0.0.1
 
