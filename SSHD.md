@@ -1,0 +1,196 @@
+# sshd: an SSH server for classic Mac OS
+
+The `sshd-server` branch of this fork adds an SSH server to SevenTTY. You can
+`ssh` into a Power Mac running Mac OS 9 and get SevenTTY's local shell, run
+single commands from scripts, and move files over stdin/stdout. It is meant for
+developing and testing classic Mac software from a modern computer.
+
+> **Home network or VPN only.** Never expose the Mac's port 22 to the internet.
+> The server is hardened and fuzzed (see "Security"), but it has had no
+> outside review, and Mac OS 9 has no memory protection. To reach a Mac from
+> elsewhere, use the relay (below), which keeps the Mac behind NAT.
+
+Tested on Mac OS 9.2.1 under QEMU (mac99) and on a Power Mac G4 with Mac OS
+9.2.2. PPC builds only.
+
+## Getting started
+
+Build SevenTTY (see `CLAUDE.md`, "Building"), copy `SevenTTY.bin` to the Mac,
+unpack it with StuffIt Expander and launch it. In the local shell tab:
+
+```
+sshd seed <32 random hex characters>
+sshd password <password>
+sshd start
+ifconfig
+```
+
+Run `sshd seed` **before** the first `sshd start`: that is when the host key is
+made, and classic Mac OS has no random number generator (see "Security").
+On a modern computer, `openssl rand -hex 16` gives a seed. `sshd start` prints
+the host key fingerprint; compare it with what `ssh` shows on first login.
+
+From the other computer (OpenSSH 9.6 or newer):
+
+```bash
+ssh -o PubkeyAuthentication=no mac@<the Mac's address>
+```
+
+Then add an ed25519 key and turn on autostart, so that the server comes back
+after a restart. These run over ssh with the password, so nobody has to type
+the long key at the Mac:
+
+```bash
+ssh -o PubkeyAuthentication=no mac@<address> "sshd addkey $(cat ~/.ssh/id_ed25519.pub)"
+ssh -o PubkeyAuthentication=no mac@<address> 'sshd autostart on'
+ssh -o PubkeyAuthentication=no mac@<address> 'sshd startitem on'
+ssh mac@<address> 'sshd status'      # now with the key
+```
+
+Keep the password as a fallback, or turn it off with `sshd password -`.
+
+## sshd commands
+
+| Command | |
+|---|---|
+| `sshd start` / `stop` / `status` | Start, stop, show status (version, fingerprint, errors) |
+| `sshd password <pw>` / `sshd password -` | Set or turn off password login |
+| `sshd user <name>` / `sshd port <n>` | User name (default `mac`) and port (default 22) |
+| `sshd addkey ssh-ed25519 AAAA… [comment]` | Authorize a key (at most 8) |
+| `sshd keys` / `sshd delkey <n>` | List and remove keys |
+| `sshd autostart on\|off` | Start the server when SevenTTY launches |
+| `sshd startitem on\|off` | Alias in Startup Items, so SevenTTY starts at boot |
+| `sshd hw on\|off` | Allow hardware writes (`poke`, `membuf`, `pcicfg write`) over ssh from a private address. Only at the Mac; reads are always allowed |
+| `sshd seed <text>` | Mix extra randomness into the pool |
+| `sshd hostkey` | Print the public host key (for `known_hosts`) |
+| `sshd relay …` | See "Relay" |
+| `sshd handover [s]` | Stop the server (over ssh: after logout) and let a newer copy take over; take it back if none does in s seconds (120) |
+| `sshd quit` | Quit SevenTTY (over ssh: after logout) |
+| `sshd note [-ok\|-warn\|-fail] <text>` | A bold line in the activity tab, for scripts |
+| `sshd activity [summary] [YYYY-MM-DD]` | What sshd did that day |
+| `sshd log [on\|off]` | Show the end of the debug log, or turn it on or off |
+
+Settings live in `System Folder:Preferences:` as `SevenTTY sshd` (text),
+`SevenTTY sshd host key`, `SevenTTY random seed`, `SevenTTY sshd log` and
+`SevenTTY activity`.
+
+Everything sshd does shows on the Mac: an `sshd activity` tab with a timestamped
+line per login and command, the login state at the end of every window title,
+and a blinking icon in the menu bar during a relay login.
+
+## Commands and scripts over ssh
+
+`ssh mac@<address> '<command>'` runs one line in a new shell tab and returns
+an exit status: 0 for success, 1 when the command printed an error, 2 for a
+usage error, 127 for an unknown command, 124 when `run -t` timed out. Lists
+work: `;`, `&&`, `||`. There are no pipes on the Mac side, but pipes on your
+side work as usual. `help` lists all commands.
+
+Moving files (nothing is overwritten; an interrupted transfer is removed):
+
+```bash
+ssh mac@<address> 'unbin -' < App.bin              # MacBinary: type, creator, resource fork
+ssh mac@<address> 'debinhex - "New name"' < App.hqx
+ssh mac@<address> 'rx notes.txt' < notes.txt        # plain file, data fork only
+ssh mac@<address> 'tx notes.txt' > notes.txt        # data fork, byte for byte
+ssh mac@<address> 'macbin App' > App.bin            # whole file as MacBinary
+```
+
+Use `tx`, not `cat`, for binary files: `cat` converts line endings and text
+(MacRoman ↔ UTF-8).
+
+Testing programs:
+
+| Command | |
+|---|---|
+| `open <app> [docs…]` / `run [-t s] <app>` | Launch; `run` waits for it to quit |
+| `quit <name\|CREA> [-w s]` | Ask a program to quit |
+| `lastrun` | What crashed last time (exit status 1 if the last run crashed) |
+| `screenshot -` | Screenshot as BMP on stdout |
+| `osa -` | Run AppleScript from stdin |
+| `tail -f <file>` | Follow a log; end with Ctrl-C |
+| `ext list` / `ext on\|off <name>` | Extensions and control panels; applies after a restart |
+| `restart` / `shutdown` | Restart or shut down the Mac |
+| `mouse`, `click`, `drag`, `key` | Synthetic mouse and keyboard input |
+
+A program that hangs without calling `WaitNextEvent` freezes the whole Mac,
+ssh included. There is no `kill`.
+
+## Relay
+
+A Mac behind a router cannot be reached from outside. With `sshd relay`,
+SevenTTY dials out to a small relay on a server you run and keeps that link
+open; when you connect to the relay, you are joined to the Mac.
+
+```
+you --ssh--> server (ProxyJump) --127.0.0.1:2201--> relay.py <--port 2300-- the Mac
+```
+
+- **End to end encryption.** ssh runs between your computer and the Mac; the
+  relay sees only ciphertext and holds no keys.
+- **Shared secret.** The Mac proves to the relay that it knows the secret
+  (HMAC-SHA256 of a random challenge); the secret never crosses the wire.
+- **Keys only.** Password login and hardware writes are always refused through
+  the relay.
+- **One Mac per relay.** A new link with the same secret replaces the old one.
+
+On the server (Python 3, no dependencies), open only the agent port (2300) to
+the internet:
+
+```bash
+python3 -I tools/relay.py --new-secret relay.secret
+python3 -I tools/relay.py --secret-file relay.secret      # e.g. as a systemd service
+```
+
+The client port listens on `127.0.0.1:2201`, so you reach it through the
+server's own sshd. In `~/.ssh/config`:
+
+```
+Host mac-relay
+    HostName 127.0.0.1
+    Port 2201
+    User mac
+    ProxyJump you@relay.example.org
+    HostKeyAlias mac
+```
+
+On the Mac, over the LAN or typed at the Mac:
+
+```
+sshd relay <server IPv4> 2300 <secret>
+sshd status                       # relay: connected, waiting for a client
+```
+
+`HostKeyAlias` makes ssh check the Mac's own host key, so log in once over the
+LAN as `ssh -o HostKeyAlias=mac mac@<address>` to record it. Then
+`ssh mac-relay` works from anywhere. The setting is saved and the link comes
+back after a restart; on failure SevenTTY retries after 5 s, doubling up to
+1 minute. `sshd relay off` pauses it (through the relay it needs `-f`, since
+you will not get back in until someone runs `sshd relay on`), and
+`sshd relay forget` deletes the address and secret. IPv4 only, no DNS.
+
+## Security
+
+- Algorithms: curve25519-sha256 with strict kex (required, Terrapin
+  protection), ssh-ed25519, chacha20-poly1305@openssh.com. Needs OpenSSH 9.6
+  or newer; only ed25519 keys. Crypto from Monocypher, plus our own SHA-256.
+- One login at a time. A second client waits up to 5 s and then gets
+  `busy: another ssh login is open on this Mac`.
+- A connection that has not logged in is dropped after 30 s, a silent client
+  after three missed keepalives (about 4 minutes). Failed passwords wait
+  2–30 s, also across connections; at most 6 attempts per connection. With the
+  password off, only `publickey` is offered.
+- MACs are checked before decryption and compared in constant time; every
+  length field from the network is checked.
+- Hardened against a review of all code reached before login, and fuzzed
+  with AddressSanitizer and UndefinedBehaviorSanitizer (800 000 runs, past key
+  exchange and login) with no findings left open. See `sshd-core/README.md`
+  for the tests and the fuzzer.
+- Entropy comes from timing and a seed file. Run `sshd seed` before the first
+  host key, and again after restoring a virtual machine from a copy.
+- The password is stored in clear text in the settings file.
+- Not supported: port forwarding, SFTP, an scp server, more than one channel
+  per connection, IPv6.
+
+Never hand out a build that carries a setup block (see `CLAUDE.md`): whoever
+launches it turns on sshd with your key.

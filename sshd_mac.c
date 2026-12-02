@@ -1167,7 +1167,7 @@ static void act_duration(char* out, size_t n, long ticks)
 /* ------------------------------------------------------------------ */
 
 /* For a Mac behind NAT.  SevenTTY keeps one outgoing TCP connection to
-   the relay (tools/relay.py in system9ssh):
+   the relay (tools/relay.py):
 
      relay -> Mac   "SEVENTTY-RELAY1 <nonce>\n"
      Mac -> relay   hex(HMAC-SHA256(secret, that line without \n)) "\n"

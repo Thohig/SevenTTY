@@ -26,5 +26,5 @@ between KEXINIT and NEWKEYS). Against OpenSSH, force frequent rekeys:
     head -c 3000000 /dev/zero | ssh -p 2222 -o RekeyLimit=16K mac@127.0.0.1 sink
 
 The test server prints `sink <bytes> <sha256>` when everything arrived. It
-writes `hostkey.seed` in the current folder. On the MacBook port 2222 is
-UTM's port forward: change the port in a copy of `test_linux.c` while UTM runs.
+writes `hostkey.seed` in the current folder. If port 2222 is taken (an
+emulator's port forward, say), change the port in a copy of `test_linux.c`.

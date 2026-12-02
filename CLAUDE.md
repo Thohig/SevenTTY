@@ -3,13 +3,13 @@
 SSH client, local shell, and terminal emulator for classic Mac OS 7/8/9.
 Fork of [ssheven](https://github.com/cy384/ssheven) by cy384. GitHub: LXXero/SevenTTY
 
-**This checkout is the `sshd-server` branch** (private remote `backup` =
-Thohig/SevenTTY-sshd; `origin` = LXXero upstream). It adds an SSH *server*
-(`sshd` command) and a test-bench shell. It lives inside `~/code/system9ssh`,
-whose README.md is the main documentation (deploy, first install, UTM, the
-G4); read that first. This file holds the code architecture only: usage goes
-in system9ssh's README, graphics card findings in `~/code/jeronimo`. The sections below marked upstream describe the
-original client.
+**This is the `sshd-server` branch** of a public fork (`origin` = LXXero
+upstream). It adds an SSH *server* (`sshd` command), a relay link and a
+test-bench shell; usage is in `SSHD.md`. This file holds the code architecture
+only. The sections below marked upstream describe the original client.
+
+This repository is public: no machine names, addresses, owners, secrets or
+notes about the computers it is tested on, in files or commit messages.
 
 ## Build Environment
 
@@ -51,24 +51,15 @@ cmake --build . --parallel $(nproc)
 
 Build outputs: `SevenTTY.bin` (MacBinary), `SevenTTY.dsk` (HFS disk image), `SevenTTY.APPL` (raw application)
 
-### Deploy (this fork)
+### Install over ssh (this fork)
 
-From `~/code/system9ssh` (PPC builds only). `<mac>` is a name from
-`tools/macs.txt`, which lists the Macs, whose they are and how they are
-reached (see system9ssh's README, "Macarna"); without one, the Mac marked
-`default` there.
+A running SevenTTY with sshd can take a new copy over ssh:
+`ssh mac 'unbin - SevenTTY-new' < build-ppc/SevenTTY.bin`, then `open` it;
+`sshd handover` lets the new copy take over port 22 (see below).
 
-```bash
-./deploy.sh [<mac>]                  # build next SevenTTY-NNN.bin, serve on :8000
-./deploy.sh --install [<mac>]        # build and install over ssh into the running SevenTTY
-./deploy.sh --relay --install [<mac>] # through the Mac's relay= host (.bin sent with "unbin -")
-./deploy.sh --first <mac>            # first install on a new Mac (setup block, see README)
-./app.sh apps/<name> [<mac>]         # build/run a separate Retro68 app (also `mac9`)
-```
-
-Do not deploy to a Mac marked `borrowed` without the user's yes.
-
-Never give anyone a `--first` build: it carries your public key and turns on sshd.
+A setup block appended to the application's data fork (`sshd_mac.c`,
+"setup block") installs a key and settings on first launch. Never hand out a
+build that carries one: whoever launches it turns on sshd with that key.
 
 ### Deploy to QEMU Emulator (upstream, not used here)
 
@@ -143,7 +134,7 @@ Do NOT modify files inside these submodule directories.
   arrives during a local login waits up to 15 s (`RELAY_GO_WAIT`) and is
   then dropped.
 - `sshd relay <ip> <port> <secret>`: the server thread also keeps one
-  outgoing link to a relay (`tools/relay.py` in system9ssh), a state machine
+  outgoing link to a relay (`tools/relay.py`), a state machine
   in `relay_poll()` called from the listener loop and from
   `serve_connection()`. Handshake: HMAC-SHA256 of the relay's challenge line;
   then "." keepalives both ways, and "G"/"g" hands the link over as a plain
@@ -153,7 +144,7 @@ Do NOT modify files inside these submodule directories.
   `sshd relay off` keeps address and secret (saved as a `relay-off` line,
   which older versions ignore); `on` resumes, `forget` deletes. Through the
   relay `off` needs `-f`. Backoff 5 s doubling to 60 s.
-- `sshd handover [s]` (used by deploy.sh): after logout the old copy stops
+- `sshd handover [s]` (used by deploy scripts): after logout the old copy stops
   its server but keeps running (`standby_begin`). The new copy, whose bind
   of port 22 needed retries (`S.took_over`), asks other SSH7 processes to
   quit once it is reachable (relay link up if one is on). If nobody takes
@@ -188,8 +179,8 @@ cc -g -O1 -fsanitize=address,undefined -o /tmp/fuzz_sshd fuzz_sshd.c sshd.c sha2
 cc -O2 -o /tmp/test_sshd test_linux.c sshd.c sha256.c monocypher.c monocypher-ed25519.c   # OpenSSH test server, 127.0.0.1:2222
 ```
 
-Port 2222 is UTM's port forward on the MacBook; change the port in a copy of
-`test_linux.c` when UTM is running. The test server writes `hostkey.seed` in
+If port 2222 is taken (an emulator's port forward, say), change the port in a
+copy of `test_linux.c`. The test server writes `hostkey.seed` in
 the current folder. Check rekeying with `ssh -o RekeyLimit=16K ... sink`.
 
 ## Architecture (upstream client)

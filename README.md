@@ -4,11 +4,13 @@ SSH client, local shell, and terminal emulator for classic Mac OS 7/8/9.
 
 A fork of [ssheven](https://github.com/cy384/ssheven) by cy384, expanded into a full-featured terminal environment.
 
-> **Branch `sshd-server`:** this branch adds an SSH *server* (`sshd`), an outgoing relay link for
-> reaching a Mac behind NAT, and a test-bench shell (file transfer, `run`/`quit`, screenshots,
-> hardware access). It is developed and deployed from the `system9ssh` project, whose README is the
-> main documentation; `CLAUDE.md` here describes the sshd architecture. The rest of this README
-> is upstream's and covers the client.
+> **Branch `sshd-server`:** this fork of [LXXero/SevenTTY](https://github.com/LXXero/SevenTTY)
+> adds an SSH *server* (`sshd`), so you can ssh into a Mac running Mac OS 9, plus an outgoing
+> relay link for reaching a Mac behind NAT (`tools/relay.py`) and a test-bench shell (file
+> transfer, `run`/`quit`, screenshots, hardware access). See **[SSHD.md](SSHD.md)** for setup and
+> usage, and `CLAUDE.md` for the architecture. For home networks only: never expose it to the
+> internet. Experimental and offered as is, without support. The rest of this README is
+> upstream's and covers the client.
 
 ![SevenTTY screenshot](screenshot.png)
 
