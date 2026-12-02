@@ -29,6 +29,9 @@ Retro68 provides Universal Interfaces headers (Mac Toolbox APIs) and the `add_ap
 
 ### Building
 
+This fork builds PPC only: the toolchain in `~/git/Retro68-build` has no 68K
+part, so the 68K and fat-binary steps below are upstream's.
+
 Always delete and recreate build directories when cmake config changes (target rename, new files, etc.) — stale CMakeCache.txt causes cryptic errors.
 
 ```bash
@@ -55,6 +58,7 @@ From `~/code/system9ssh` (PPC builds only, Mac OS 9.2.1 in UTM or the G4):
 ```bash
 ./deploy.sh                    # build next SevenTTY-NNN.bin, serve on :8000
 ./deploy.sh --install [--utm]  # build and install over ssh into the running SevenTTY
+./deploy.sh --relay --install  # the G4 through the relay (.bin sent with "unbin -")
 ./deploy.sh --first [--utm]    # first install on a new Mac (setup block, see README)
 ./app.sh apps/<name> --utm     # build/run a separate Retro68 app (also `mac9`)
 ```
