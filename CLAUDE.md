@@ -111,6 +111,8 @@ Do NOT modify files inside these submodule directories.
 | `tools/generate_symbolfont.py` | ~1180 | Generates `symbolfont.r` bitmap font at 7 sizes |
 | `tools/generate_unicode_table.py` | ~370 | Generates `unicode.h` translation table |
 | `tools/itermcolors2sttheme.py` | ~36 | Converts iTerm2 color schemes to `.sttheme` format |
+| `tools/relay.py` | ~230 | Relay server for `sshd relay` (Python 3, asyncio); its protocol must match `relay_poll()` in `sshd_mac.c` |
+| `SSHD.md` | | User documentation for sshd and the relay. Update it with any change to `sshd` commands or the relay |
 
 ## sshd Architecture (this fork)
 
