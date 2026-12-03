@@ -1,7 +1,8 @@
 # SevenTTY
 
 SSH client, local shell, and terminal emulator for classic Mac OS 7/8/9.
-Fork of [ssheven](https://github.com/cy384/ssheven) by cy384. GitHub: LXXero/SevenTTY
+Fork of [ssheven](https://github.com/cy384/ssheven) by cy384. Upstream: LXXero/SevenTTY;
+this fork: Thohig/SevenTTY.
 
 **This is the `sshd-server` branch** of a public fork (`origin` = LXXero
 upstream). It adds an SSH *server* (`sshd` command), a relay link and a
@@ -19,7 +20,7 @@ SevenTTY builds with [Retro68](https://github.com/autc04/Retro68/), a GCC cross-
 
 ```
 ~/git/Retro68-build/toolchain/
-├── m68k-apple-macos/     # 68K toolchain
+├── m68k-apple-macos/     # 68K toolchain (upstream; not built here)
 │   └── cmake/retro68.toolchain.cmake
 └── powerpc-apple-macos/  # PPC toolchain
     └── cmake/retroppc.toolchain.cmake
@@ -38,12 +39,12 @@ Always delete and recreate build directories when cmake config changes (target r
 # 68K build
 mkdir build-m68k && cd build-m68k
 cmake .. -DCMAKE_TOOLCHAIN_FILE=~/git/Retro68-build/toolchain/m68k-apple-macos/cmake/retro68.toolchain.cmake
-cmake --build . --parallel $(nproc)
+cmake --build . --parallel    # Linux: --parallel $(nproc); macOS has no nproc
 
 # PPC build
 mkdir build-ppc && cd build-ppc
 cmake .. -DCMAKE_TOOLCHAIN_FILE=~/git/Retro68-build/toolchain/powerpc-apple-macos/cmake/retroppc.toolchain.cmake
-cmake --build . --parallel $(nproc)
+cmake --build . --parallel
 
 # Fat binary (both architectures combined)
 ./build-fat.bash
@@ -391,7 +392,7 @@ Converter: `tools/itermcolors2sttheme.py`
 - **Shift keys are separate bits**: `shiftKey` (0x0200) is left shift only. Must check `(shiftKey | rightShiftKey)` for both
 - **`hcopy -m` filename length**: HFS has a 31-char filename limit. If the source path is too long, copy to /tmp first with a shorter name
 - **cmake cache after renames**: Always nuke `build-*/` when renaming source files or the cmake target
-- **C89 only**: Retro68 targets C89/C90. No `//` comments in headers shared with Rez, no mixed declarations and code, no VLAs
+- **C89 by convention**: Retro68's GCC accepts C99, and the build sets no `-std`, so nothing enforces it. Upstream files (`app.c` and others) have `//` comments; new code, and all sshd code, stays C89: no `//` comments (never in headers shared with Rez), no mixed declarations and code, no VLAs
 - **Rez resource compiler**: `.r` files are processed by Rez, not the C compiler. They share `constants.r` via `#include` but use Rez syntax for resource definitions
 - **Thread Manager**: Required for SSH (cooperative multitasking). System 7.5+ has it built in; 7.1-7.4 need the extension
 - **Open Transport**: Required for networking. Not available on very old System 7 installs. Local shell works without it

@@ -82,7 +82,8 @@ and a blinking icon in the menu bar during a relay login.
 
 `ssh mac@<address> '<command>'` runs one line in a new shell tab and returns
 an exit status: 0 for success, 1 when the command printed an error, 2 for a
-usage error, 127 for an unknown command, 124 when `run -t` timed out. Lists
+usage error, 127 for an unknown command, 124 when `run -t` timed out, 130 when
+Ctrl-C stopped `run` waiting (the program keeps running). Lists
 work: `;`, `&&`, `||`. There are no pipes on the Mac side, but pipes on your
 side work as usual. `help` lists all commands.
 
