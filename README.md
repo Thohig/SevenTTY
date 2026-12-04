@@ -4,6 +4,8 @@ SSH client, local shell, and terminal emulator for classic Mac OS 7/8/9.
 
 A fork of [ssheven](https://github.com/cy384/ssheven) by cy384, expanded into a full-featured terminal environment.
 
+> **No longer maintained.** This fork was archived in December 2026. The code stays available as is.
+
 > **Branch `sshd-server`:** this fork of [LXXero/SevenTTY](https://github.com/LXXero/SevenTTY)
 > adds an SSH *server* (`sshd`), so you can ssh into a Mac running Mac OS 9, plus an outgoing
 > relay link for reaching a Mac behind NAT (`tools/relay.py`) and a test-bench shell (file
