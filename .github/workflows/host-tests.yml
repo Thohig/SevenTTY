@@ -1,0 +1,63 @@
+name: host tests
+
+# Runs the tests that build on Linux: the sshd engine (hardening checks
+# and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer)
+# and the run log and MacBinary parsers. The Mac application itself needs
+# Retro68 and is not built here.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  sshd-core:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sshd-core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Hardening checks
+        run: |
+          cc -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o test_hardening test_hardening.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
+          ./test_hardening
+      - name: Fuzz (short run)
+        run: |
+          cc -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o fuzz_sshd fuzz_sshd.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
+          ./fuzz_sshd 20000
+      - name: Warnings
+        run: cc -Wall -Wextra -Werror -c sshd.c -o /dev/null
+
+  parsers:
+    runs-on: ubuntu-latest
+    env:
+      # The test programs keep their input buffers until exit.
+      ASAN_OPTIONS: detect_leaks=0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run log
+        run: |
+          cc -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DRUNLOG_HOST_TEST -o test_runlog tools/test_runlog.c runlog.c
+          ./test_runlog
+      - name: MacBinary round trip
+        run: |
+          F="-g -fsanitize=address,undefined -fno-sanitize-recover=all"
+          cc $F -o test_macbin_encode tools/test_macbin_encode.c macbinary.c
+          cc $F -o test_macbinary tools/test_macbinary.c macbinary.c
+          head -c 3001 /dev/urandom > data.in
+          head -c 701 /dev/urandom > rsrc.in
+          ./test_macbin_encode data.in rsrc.in out.bin
+          ./test_macbinary out.bin back
+          cmp data.in back.data
+          cmp rsrc.in back.rsrc
+      - name: Setup block check
+        run: |
+          printf 'code' > clean.bin
+          printf 'code#SevenTTY-setup-1\nid x\n#end\n' > dirty.bin
+          sh tools/check_no_setup_block.sh clean.bin
+          if sh tools/check_no_setup_block.sh dirty.bin; then exit 1; fi
+      - name: Relay compiles
+        run: python3 -I -m py_compile tools/relay.py

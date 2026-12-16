@@ -45,4 +45,6 @@ $RETRO68_PATH/toolchain/m68k-apple-macos/RIncludes/RetroPPCAPPL.r \
 -t APPL -c SSH7 \
 --data build-ppc/SevenTTY.pef build-ppc/SevenTTY.r.rsrc.bin
 
+sh tools/check_no_setup_block.sh build-fat/SevenTTY-fat.bin build-ppc/SevenTTY.bin build-m68k/SevenTTY.bin
+
 echo "done."
