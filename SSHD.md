@@ -27,7 +27,9 @@ ifconfig
 
 Run `sshd seed` **before** the first `sshd start`: that is when the host key is
 made, and classic Mac OS has no random number generator (see "Security").
-On a modern computer, `openssl rand -hex 16` gives a seed. `sshd start` prints
+`sshd start` refuses to make a host key until `sshd seed` has been given at
+least 16 characters. On a modern computer, `openssl rand -hex 16` gives a
+seed. `sshd start` prints
 the host key fingerprint; compare it with what `ssh` shows on first login.
 
 From the other computer (OpenSSH 9.6 or newer):
@@ -61,7 +63,7 @@ Keep the password as a fallback, or turn it off with `sshd password -`.
 | `sshd autostart on\|off` | Start the server when SevenTTY launches |
 | `sshd startitem on\|off` | Alias in Startup Items, so SevenTTY starts at boot |
 | `sshd hw on\|off` | Allow hardware writes (`poke`, `membuf`, `pcicfg write`) over ssh from a private address. Only at the Mac; reads are always allowed |
-| `sshd seed <text>` | Mix extra randomness into the pool |
+| `sshd seed <text>` | Mix extra randomness into the pool; needed (16 characters or more) before the first host key |
 | `sshd hostkey` | Print the public host key (for `known_hosts`) |
 | `sshd relay …` | See "Relay" |
 | `sshd handover [s]` | Stop the server (over ssh: after logout) and let a newer copy take over; take it back if none does in s seconds (120) |
@@ -187,8 +189,11 @@ you will not get back in until someone runs `sshd relay on`), and
   with AddressSanitizer and UndefinedBehaviorSanitizer (800 000 runs, past key
   exchange and login) with no findings left open. See `sshd-core/README.md`
   for the tests and the fuzzer.
-- Entropy comes from timing and a seed file. Run `sshd seed` before the first
-  host key, and again after restoring a virtual machine from a copy.
+- Entropy comes from timing and a seed file. `sshd start` makes no host key
+  until `sshd seed` has run with at least 16 characters (recorded as
+  `seeded 1` in the settings); an existing host key keeps working without
+  it. Run `sshd seed` again after restoring a virtual machine from a copy.
+  A setup block can carry a `seed` line for the first launch.
 - The password is not stored, only a salted Argon2id hash of it (256 KiB,
   one pass: low settings, so that a check stays fast on a G3 or G4 and fits
   in the application's memory). Settings files from older versions, which

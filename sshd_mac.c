@@ -123,6 +123,7 @@ static struct
 	char key_comment[MAX_KEYS][48];
 	uint8_t hostkey[32];
 	int have_hostkey;
+	int seeded;             /* "sshd seed" has run: a host key may be made */
 	char setupid[24];       /* first-install block already applied */
 	unsigned long relay_ip; /* sshd relay: 0 = none saved */
 	unsigned short relay_port;
@@ -378,6 +379,7 @@ static void load_config(void)
 			else if (strncmp(line, "autostart ", 10) == 0) cfg.autostart = atoi(line + 10);
 			else if (strncmp(line, "hw ", 3) == 0) cfg.hw = atoi(line + 3);
 			else if (strncmp(line, "log ", 4) == 0) log_enabled = atoi(line + 4);
+			else if (strcmp(line, "seeded 1") == 0) cfg.seeded = 1;
 			else if (strncmp(line, "setup ", 6) == 0) { strncpy(cfg.setupid, line + 6, sizeof(cfg.setupid) - 1); }
 			else if (strncmp(line, "relay ", 6) == 0 || strncmp(line, "relay-off ", 10) == 0)
 			{
@@ -450,6 +452,7 @@ static int save_config(void)
 	p += sprintf(p, "autostart %d\r", cfg.autostart);
 	p += sprintf(p, "hw %d\r", cfg.hw);
 	p += sprintf(p, "log %d\r", log_enabled);
+	if (cfg.seeded) p += sprintf(p, "seeded 1\r");
 	if (cfg.setupid[0]) p += sprintf(p, "setup %s\r", cfg.setupid);
 	if (cfg.relay_ip)
 		p += sprintf(p, "%s %lu.%lu.%lu.%lu %u %s\r", cfg.relay_on ? "relay" : "relay-off", cfg.relay_ip >> 24, (cfg.relay_ip >> 16) & 255,
@@ -1786,6 +1789,13 @@ static int server_start(void)
 	   before the thread touches any OT call (also covers autostart) */
 	if (InitOpenTransport() != noErr) { set_error("Open Transport not available"); return 0; }
 	if (!buffers_ok()) { set_error("out of memory"); return 0; }
+	if (!cfg.have_hostkey && !cfg.seeded)
+	{
+		/* the pool holds only timing until someone adds real randomness;
+		   a host key made from that could be guessed */
+		set_error("no host key, and sshd seed has never run");
+		return 0;
+	}
 	if (!cfg.have_hostkey)
 	{
 		sshd_log("generating host key");
@@ -2510,6 +2520,7 @@ static int startitem_exists(void)
      autostart 1
      startitem 1
      password -                    (no password login)
+     seed 9c1f...                  (randomness for the host key)
      hello 192.168.1.23 8001       (report IP and host key there)
      #end
 
@@ -2598,6 +2609,13 @@ static int apply_setup(void)
 				strcpy(cfg.key_comment[cfg.nkeys], comment);
 				cfg.nkeys++;
 			}
+		}
+		else if (strncmp(line, "seed ", 5) == 0)
+		{
+			/* randomness from the computer that made the block, so the
+			   first launch can make a host key (see sshd seed) */
+			sshd_mac_entropy(line + 5, strlen(line + 5));
+			if (strlen(line + 5) >= 16) cfg.seeded = 1;
 		}
 		else if (strcmp(line, "autostart 1") == 0) cfg.autostart = 1;
 		else if (strcmp(line, "password -") == 0) cfg.have_pw = 0;
@@ -2867,6 +2885,16 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			fail(idx, "sshd: set a password or add a key first (sshd password ... / sshd addkey ...)\r\n");
 			return;
 		}
+		if (!cfg.have_hostkey && !cfg.seeded)
+		{
+			fail(idx, "sshd: no host key yet, and sshd seed has never run.\r\n"
+			          "      Classic Mac OS has no random number generator, so the host key\r\n"
+			          "      needs randomness from you first, for example from\r\n"
+			          "      'openssl rand -hex 16' on another computer:\r\n"
+			          "        sshd seed <32 random hex characters>\r\n"
+			          "      then sshd start again.\r\n");
+			return;
+		}
 		if (!cfg.have_hostkey) out(idx, "sshd: generating host key...\r\n");
 		if (server_start())
 		{
@@ -3061,9 +3089,14 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 	else if (strcmp(sub, "seed") == 0 && argc > 2)
 	{
 		int i;
-		for (i = 2; i < argc; i++) sshd_mac_entropy(argv[i], strlen(argv[i]));
+		size_t total = 0;
+		for (i = 2; i < argc; i++) { sshd_mac_entropy(argv[i], strlen(argv[i])); total += strlen(argv[i]); }
 		save_seed();
-		out(idx, "sshd: entropy added\r\n");
+		/* 16 characters is the least that can carry 64 bits even as hex;
+		   less is mixed in but does not allow a host key */
+		if (total >= 16 && !cfg.seeded) { cfg.seeded = 1; save_config(); }
+		if (total >= 16 || cfg.seeded) out(idx, "sshd: entropy added\r\n");
+		else out(idx, "sshd: entropy added, but too little to make a host key: give at least 16 characters\r\n");
 	}
 	else if (strcmp(sub, "log") == 0)
 	{
