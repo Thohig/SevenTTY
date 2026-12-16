@@ -41,6 +41,7 @@
 #include "runlog.h"
 #include "sshd-core/sshd.h"
 #include "sshd-core/sha256.h"
+#include "sshd-core/pwhash.h"
 
 #define TX_SIZE      65536u   /* encrypted bytes waiting for OTSnd */
 #define TX_RESERVE   24576u   /* free tx space required before sshd_write */
@@ -113,7 +114,8 @@ static struct
 {
 	unsigned short port;
 	char user[32];
-	char password[64];
+	int have_pw;             /* password login: Argon2id hash, never the password */
+	pwhash pw;
 	int autostart;
 	int hw;                 /* peek/poke/pcicfg allowed over ssh (LAN only) */
 	int nkeys;
@@ -129,6 +131,35 @@ static struct
 } cfg;
 
 #define RELAY_ACTIVE (cfg.relay_ip && cfg.relay_on)
+
+/* Argon2 work area (pwhash.h): taken from the heap for one hash and
+   given back at once, so it costs no memory between logins.  Monocypher
+   needs it 8-byte aligned. */
+static void pw_yield(void) { YieldToAnyThread(); }
+
+static Ptr pw_work_new(size_t size, void** work)
+{
+	Ptr p = NewPtr((Size)size + 8);
+	*work = p ? (void*)(((unsigned long)p + 7) & ~7UL) : NULL;
+	return p;
+}
+
+/* hash pw into cfg; 0 if there is no memory for it */
+static int pw_set(const char* pw)
+{
+	uint8_t salt[PWHASH_SALT];
+	pwhash h;
+	void* work;
+	Ptr mem;
+	h.blocks = PWHASH_BLOCKS;
+	mem = pw_work_new(pwhash_work_size(&h), &work);
+	if (!mem) return 0;
+	pool_random(salt, sizeof(salt));
+	pwhash_set(&cfg.pw, pw, salt, work, pw_yield);
+	DisposePtr(mem);
+	cfg.have_pw = 1;
+	return 1;
+}
 
 static int parse_ipv4(const char* s, unsigned long* ip);
 
@@ -294,11 +325,14 @@ static int parse_pubkey(const char* line, uint8_t key[32], char* comment, size_t
 #define HKEY_FILE  "SevenTTY sshd host key"
 #define SEED_FILE  "SevenTTY random seed"
 
+static int save_config(void);
+
 static void load_config(void)
 {
 	static char text[4096];
 	long n;
 	char* line;
+	int migrated = 0;
 
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.port = 22;
@@ -318,7 +352,29 @@ static void load_config(void)
 
 			if (strncmp(line, "port ", 5) == 0) cfg.port = (unsigned short)atoi(line + 5);
 			else if (strncmp(line, "user ", 5) == 0) { strncpy(cfg.user, line + 5, sizeof(cfg.user) - 1); }
-			else if (strncmp(line, "password ", 9) == 0) { strncpy(cfg.password, line + 9, sizeof(cfg.password) - 1); }
+			else if (strncmp(line, "pwhash ", 7) == 0 || strncmp(line, "password ", 9) == 0)
+			{
+				/* "password <pw>" is the clear-text line of older
+				   versions: hash it and write the file again */
+				uint8_t salt[PWHASH_SALT];
+				void* work = NULL;
+				Ptr mem = NULL;
+				int r;
+				if (line[1] == 'a')
+				{
+					pwhash d;
+					d.blocks = PWHASH_BLOCKS;
+					pool_random(salt, sizeof(salt));
+					mem = pw_work_new(pwhash_work_size(&d), &work);
+				}
+				r = pwhash_config_line(line, &cfg.pw, salt, work, pw_yield);
+				if (mem) DisposePtr(mem);
+				if (r == PWLINE_HASH) cfg.have_pw = 1;
+				else if (r == PWLINE_PLAIN) { cfg.have_pw = 1; migrated = 1; }
+				else if (line[1] == 'a' && !mem)
+					sshd_log("could not convert the old password (out of memory): password login is off");
+				else sshd_log("unreadable password line in the settings: password login is off");
+			}
 			else if (strncmp(line, "autostart ", 10) == 0) cfg.autostart = atoi(line + 10);
 			else if (strncmp(line, "hw ", 3) == 0) cfg.hw = atoi(line + 3);
 			else if (strncmp(line, "log ", 4) == 0) log_enabled = atoi(line + 4);
@@ -347,9 +403,16 @@ static void load_config(void)
 			}
 			line = next;
 		}
+		/* no copy of an old clear-text password stays in memory */
+		memset(text, 0, sizeof(text));
 	}
 
 	cfg.have_hostkey = read_file(HKEY_FILE, cfg.hostkey, 32) == 32;
+	if (migrated)
+	{
+		if (save_config() == 0) sshd_log("password: old clear-text setting replaced by a hash");
+		else sshd_log("password: could not write the hashed setting");
+	}
 }
 
 static void b64enc(const uint8_t* in, int n, char* out)
@@ -378,7 +441,12 @@ static int save_config(void)
 	char* p = text;
 	p += sprintf(p, "port %u\r", (unsigned)cfg.port);
 	p += sprintf(p, "user %s\r", cfg.user);
-	if (cfg.password[0]) p += sprintf(p, "password %s\r", cfg.password);
+	if (cfg.have_pw)
+	{
+		char pl[PWHASH_LINE];
+		pwhash_format(&cfg.pw, pl);
+		p += sprintf(p, "%s\r", pl);
+	}
 	p += sprintf(p, "autostart %d\r", cfg.autostart);
 	p += sprintf(p, "hw %d\r", cfg.hw);
 	p += sprintf(p, "log %d\r", log_enabled);
@@ -498,9 +566,17 @@ static long pw_last_fail;
 static int cb_auth_password(void* ctx, const char* user, const char* pass)
 {
 	int ok;
-	if (!cfg.password[0]) { sshd_log("password auth for '%s': disabled", user); return 0; }
+	void* work;
+	Ptr mem;
+	if (!cfg.have_pw) { sshd_log("password auth for '%s': disabled", user); return 0; }
 	if (pw_fails && TickCount() - pw_last_fail > 10L * 60 * 60) pw_fails = 0;
-	ok = const_eq(user, cfg.user) & const_eq(pass, cfg.password);
+	/* the hash runs for every attempt, also for a wrong user name, so
+	   the time taken does not tell which part was wrong */
+	mem = pw_work_new(pwhash_work_size(&cfg.pw), &work);
+	if (!mem) { sshd_log("password auth for '%s': out of memory", user); return 0; }
+	ok = pwhash_check(&cfg.pw, pass, work, pw_yield);
+	DisposePtr(mem);
+	ok = const_eq(user, cfg.user) & ok;
 	if (ok)
 	{
 		pw_fails = 0;
@@ -1398,7 +1474,7 @@ static void serve_connection(void)
 		/* with the password off, "password" is not even offered; through
 		   the relay (the internet) it never is */
 		sshd_callbacks cb = cbs;
-		if (!cfg.password[0] || S.via_relay) cb.auth_password = NULL;
+		if (!cfg.have_pw || S.via_relay) cb.auth_password = NULL;
 		S.conn = sshd_new(&cb, cfg.hostkey);
 	}
 	if (!S.conn) { set_error("out of memory"); return; }
@@ -1716,7 +1792,7 @@ static int server_start(void)
 		if (!make_hostkey()) { set_error("could not save host key"); return 0; }
 	}
 	sshd_log("starting server (port %u, %d keys, password %s)", (unsigned)cfg.port,
-	         cfg.nkeys, cfg.password[0] ? "set" : "none");
+	         cfg.nkeys, cfg.have_pw ? "set" : "none");
 	S.stop = 0;
 	S.running = 1;
 	err = NewThread(kCooperativeThread, server_thread, NULL, THREAD_STACK,
@@ -2524,7 +2600,7 @@ static int apply_setup(void)
 			}
 		}
 		else if (strcmp(line, "autostart 1") == 0) cfg.autostart = 1;
-		else if (strcmp(line, "password -") == 0) cfg.password[0] = 0;
+		else if (strcmp(line, "password -") == 0) cfg.have_pw = 0;
 		else if (strcmp(line, "startitem 1") == 0) startitem = 1;
 		else if (strncmp(line, "hello ", 6) == 0)
 		{
@@ -2546,7 +2622,7 @@ static int apply_setup(void)
 		if (e != noErr) sshd_log("setup: could not create the startup item (%d)", (int)e);
 	}
 	sshd_log("setup %s applied: %d key(s), autostart %s, password %s", id, cfg.nkeys,
-	         cfg.autostart ? "on" : "off", cfg.password[0] ? "set" : "none");
+	         cfg.autostart ? "on" : "off", cfg.have_pw ? "set" : "none");
 	return changed;
 }
 
@@ -2671,7 +2747,7 @@ void sshd_mac_init(void)
 	}
 	sshd_log("--- SevenTTY launched (sshd built %s %s), autostart %s",
 	         __DATE__, __TIME__, cfg.autostart ? "on" : "off");
-	if (cfg.autostart && (cfg.password[0] || cfg.nkeys > 0)) server_start();
+	if (cfg.autostart && (cfg.have_pw || cfg.nkeys > 0)) server_start();
 }
 
 void sshd_mac_shutdown(void)
@@ -2719,7 +2795,7 @@ static void print_status(int idx)
 		out(idx, line);
 	}
 	snprintf(line, sizeof(line), "  user: %s   password: %s   keys: %d   autostart: %s   hw: %s\r\n",
-	         cfg.user, cfg.password[0] ? "set" : "none", cfg.nkeys, cfg.autostart ? "on" : "off", cfg.hw ? "on" : "off");
+	         cfg.user, cfg.have_pw ? "set" : "none", cfg.nkeys, cfg.autostart ? "on" : "off", cfg.hw ? "on" : "off");
 	out(idx, line);
 	snprintf(line, sizeof(line), "  startup item: %s   last run: %s\r\n", startitem_exists() ? "on" : "off",
 	         runlog_prev_state() == 0 ? "quit normally" : runlog_prev_state() == 3 ? "no log" :
@@ -2786,7 +2862,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 	if (strcmp(sub, "status") == 0) print_status(idx);
 	else if (strcmp(sub, "start") == 0)
 	{
-		if (!cfg.password[0] && cfg.nkeys == 0)
+		if (!cfg.have_pw && cfg.nkeys == 0)
 		{
 			fail(idx, "sshd: set a password or add a key first (sshd password ... / sshd addkey ...)\r\n");
 			return;
@@ -2875,10 +2951,23 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 	}
 	else if (strcmp(sub, "password") == 0 && argc > 2)
 	{
-		if (strcmp(argv[2], "-") == 0) cfg.password[0] = 0;
-		else { strncpy(cfg.password, argv[2], sizeof(cfg.password) - 1); cfg.password[sizeof(cfg.password) - 1] = 0; }
+		if (strcmp(argv[2], "-") == 0) cfg.have_pw = 0;
+		else
+		{
+			/* the old version kept 63 characters; keep the same limit */
+			char pw[PWHASH_PLAIN_MAX + 1];
+			strncpy(pw, argv[2], PWHASH_PLAIN_MAX);
+			pw[PWHASH_PLAIN_MAX] = 0;
+			if (!pw_set(pw))
+			{
+				memset(pw, 0, sizeof(pw));
+				fail(idx, "sshd: out of memory, password not changed\r\n");
+				return;
+			}
+			memset(pw, 0, sizeof(pw));
+		}
 		save_config();
-		out(idx, cfg.password[0] ? "sshd: password set\r\n" : "sshd: password login disabled\r\n");
+		out(idx, cfg.have_pw ? "sshd: password set\r\n" : "sshd: password login disabled\r\n");
 	}
 	else if (strcmp(sub, "user") == 0 && argc > 2)
 	{

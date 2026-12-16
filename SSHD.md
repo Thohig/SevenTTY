@@ -189,7 +189,14 @@ you will not get back in until someone runs `sshd relay on`), and
   for the tests and the fuzzer.
 - Entropy comes from timing and a seed file. Run `sshd seed` before the first
   host key, and again after restoring a virtual machine from a copy.
-- The password is stored in clear text in the settings file.
+- The password is not stored, only a salted Argon2id hash of it (256 KiB,
+  one pass: low settings, so that a check stays fast on a G3 or G4 and fits
+  in the application's memory). Settings files from older versions, which
+  kept the password in clear text, are converted at the first launch. The
+  old text may remain in free disk blocks, so set a new password after the
+  update if that matters. An older SevenTTY does not understand the hash: it
+  turns password login off, and drops the hash if it saves the settings.
+  Passwords longer than 63 characters are cut to 63, as before.
 - Not supported: port forwarding, SFTP, an scp server, more than one channel
   per connection, IPv6.
 

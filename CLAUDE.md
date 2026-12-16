@@ -93,6 +93,7 @@ Do NOT modify files inside these submodule directories.
 | `shell.c` | ~15100 | Local shell: many commands (ls, cd, cat, cp, mv, rm, mkdir, ps, free, df, etc.), wildcards, `;`/`&&`/`\|\|` lists, tab completion, history, FTP client, wget/scp file transfer, test-bench commands (peek/poke, pcicfg, rlist, osa, ...) |
 | `sshd_mac.c` | ~3000 | sshd on Mac OS: Open Transport listener, server thread, session tab, `sshd` command, prefs/keys, setup block (`--first`), relay link, handover, activity tab |
 | `sshd-core/sshd.c` | ~900 | Portable SSH-2 server engine, no OS calls (see below) |
+| `sshd-core/pwhash.c` | ~180 | Argon2id password hash for the settings file (`pwhash` line), conversion of old clear-text `password` lines |
 | `input.c` | ~280 | Synthetic mouse/keyboard (`mouse`, `click`, `drag`, `key`): a step script run by a Time Manager task, so a press is released even while the front app tracks the mouse. Moves via `CursorDeviceMoveTo` (Menu Manager tracking ignores the low-memory globals alone; needs `CursorDevicesGlue`), buttons via `MBState` + `PPostEvent` with our own where/modifiers |
 | `runlog.c` | ~300 | Run log with BEGIN/END lines and crash analysis (`lastrun`) |
 | `macbinary.c`, `binhex.c`, `rsrcfork.c` | ~100-220 | MacBinary, BinHex 4.0 and resource fork parsers (host tests in `tools/test_*.c`) |
@@ -179,6 +180,7 @@ Host tests (run from `sshd-core/`, see `sshd-core/README.md`):
 ```bash
 cc -g -fsanitize=address,undefined -o /tmp/test_hardening test_hardening.c sshd.c sha256.c monocypher.c monocypher-ed25519.c && /tmp/test_hardening
 cc -g -O1 -fsanitize=address,undefined -o /tmp/fuzz_sshd fuzz_sshd.c sshd.c sha256.c monocypher.c monocypher-ed25519.c && /tmp/fuzz_sshd 200000
+cc -g -fsanitize=address,undefined -o /tmp/test_pwhash test_pwhash.c pwhash.c monocypher.c && /tmp/test_pwhash
 cc -O2 -o /tmp/test_sshd test_linux.c sshd.c sha256.c monocypher.c monocypher-ed25519.c   # OpenSSH test server, 127.0.0.1:2222
 ```
 

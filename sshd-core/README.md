@@ -20,6 +20,11 @@ Hardening checks and the mutation fuzzer (host, with sanitizers):
     cc -g -O1 -fsanitize=address,undefined -o /tmp/fuzz_sshd fuzz_sshd.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
     /tmp/fuzz_sshd 200000
 
+Password hashes (Argon2id) and the conversion of old clear-text settings:
+
+    cc -g -fsanitize=address,undefined -o /tmp/test_pwhash test_pwhash.c pwhash.c monocypher.c
+    /tmp/test_pwhash
+
 `test_hardening` also checks rekeying (three rekeys in a row, output held
 between KEXINIT and NEWKEYS). Against OpenSSH, force frequent rekeys:
 
