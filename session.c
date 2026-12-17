@@ -261,12 +261,13 @@ void session_teardown(int idx)
 	session_teardown_by(idx, TickCount() + SESSION_WORKER_WAIT);
 }
 
-/* A local shell session with no window, vterm, scrollback, history or
-   tab (window_id -1), for an ssh exec: its output goes only to the
-   client (term_write skips a missing vterm). The caller sets
-   shell_next_session_remote() first, as for new_session. Returns the
-   slot or -1. */
-int new_headless_session(void)
+/* A local shell session with no window, vterm, scrollback or tab
+   (window_id -1), for an ssh exec or, in the background sshd, an ssh
+   shell login: its output goes only to the client (term_write skips a
+   missing vterm). history: 1 = command history (16 KB, a shell login),
+   0 = none (an exec). The caller sets shell_next_session_remote() first,
+   as for new_session. Returns the slot or -1. */
+int new_headless_session(int history)
 {
 	int idx = find_free_session_slot(-1);
 	if (idx < 0) return -1;
@@ -274,7 +275,15 @@ int new_headless_session(void)
 	sessions[idx].in_use = 1;
 	sessions[idx].type = SESSION_LOCAL;
 	sessions[idx].window_id = -1;
-	strcpy(sessions[idx].tab_label, "exec");
+	strcpy(sessions[idx].tab_label, history ? "ssh" : "exec");
+	if (history)
+	{
+		/* as new_session: a login without history still works */
+		sessions[idx].shell_history = (char (*)[SHELL_LINE_MAX])
+			NewPtr(SHELL_HISTORY_SIZE * SHELL_LINE_MAX);
+		if (sessions[idx].shell_history != NULL)
+			memset(sessions[idx].shell_history, 0, SHELL_HISTORY_SIZE * SHELL_LINE_MAX);
+	}
 	shell_init(idx);
 	return idx;
 }

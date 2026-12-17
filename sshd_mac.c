@@ -206,6 +206,8 @@ static int write_file(const char* name, const void* buf, long len, OSType type)
 	FSSpec spec; short ref; long n = len; OSErr err;
 	err = pref_spec(name, &spec);
 	if (err != noErr && err != fnfErr) return -1;
+	/* creator 'SSH7' in the daemon too: until the terminal gives up its
+	   server (DAEMON.md step 8) both use one set of files */
 	if (err == fnfErr) FSpCreate(&spec, 'SSH7', type, smSystemScript);
 	if (FSpOpenDF(&spec, fsRdWrPerm, &ref) != noErr) return -1;
 	SetEOF(ref, 0);
@@ -1275,6 +1277,20 @@ static void act_summary(const char* day, long since_tod, int remote_only, char* 
 	}
 }
 
+#ifdef SSHD_DAEMON
+
+/* the background sshd has no windows: the queued lines go to the
+   activity file only ('sshd activity' prints them) */
+static void act_flush(void)
+{
+	if (A.n == 0) return;
+	act_append();
+	A.n = 0;
+	A.front = 0;
+}
+
+#else
+
 static int pick_window(void);
 
 /* make a tab the window's active one and redraw it all */
@@ -1336,6 +1352,8 @@ static void act_flush(void)
 			act_show(wc, A.tab);
 	}
 }
+
+#endif /* SSHD_DAEMON */
 
 static void act_duration(char* out, size_t n, long ticks)
 {
@@ -2204,6 +2222,16 @@ static int push_output(const char* utf8, size_t len)
 	return 0;
 }
 
+#ifdef SSHD_DAEMON
+
+/* no tabs in the background sshd: nothing to give back */
+static void restore_prev_tab(void)
+{
+	S.prev_sid = -1;
+}
+
+#else
+
 static int pick_window(void)
 {
 	if (num_windows > 0 && windows[active_window].in_use) return active_window;
@@ -2225,6 +2253,8 @@ static void restore_prev_tab(void)
 	if (wc) act_show(wc, sid);
 }
 
+#endif /* SSHD_DAEMON */
+
 /* both kinds of login session are open: the activity bookkeeping */
 static void remote_session_opened(int exec_mode)
 {
@@ -2235,6 +2265,30 @@ static void remote_session_opened(int exec_mode)
 	A_remote_seen = 1;
 	if (S.via_relay) A.front = 1;
 }
+
+#ifdef SSHD_DAEMON
+
+/* the background sshd: shell logins and exec commands both run in a
+   session without window, tab, vterm or scrollback; a shell login gets
+   a command history */
+static void open_remote_session(int exec_mode)
+{
+	int idx;
+	sshd_log("opening %s session", exec_mode ? "exec" : "shell");
+	S.prev_sid = -1;
+	S.shell_exit = 0;
+	shell_next_session_remote(exec_mode ? 2 : 1);
+	S.opening = 1;
+	idx = new_headless_session(!exec_mode);
+	S.opening = 0;
+	shell_next_session_remote(0);
+	if (idx < 0) { sshd_log("no free session"); S.session_idx = -1; sshd_disconnect(S.conn, "no free session"); return; }
+	S.session_idx = idx;
+	snprintf(sessions[idx].tab_label, sizeof(sessions[idx].tab_label), "ssh %s", S.peer);
+	remote_session_opened(exec_mode);
+}
+
+#else
 
 static void open_remote_session(int exec_mode)
 {
@@ -2261,6 +2315,8 @@ static void open_remote_session(int exec_mode)
 	remote_session_opened(exec_mode);
 }
 
+#endif /* SSHD_DAEMON */
+
 /* "sshd exec headless on": an exec runs in a session without window,
    tab, vterm or scrollback; its output goes only to the client, and
    the activity tab gets its line as before. No window is needed. */
@@ -2273,7 +2329,7 @@ static void open_exec_session(void)
 	S.shell_exit = 0;
 	shell_next_session_remote(2);
 	S.opening = 1;
-	idx = new_headless_session();
+	idx = new_headless_session(0);
 	S.opening = 0;
 	shell_next_session_remote(0);
 	if (idx < 0) { sshd_log("no free session"); S.session_idx = -1; sshd_disconnect(S.conn, "no free session"); return; }
@@ -2352,14 +2408,18 @@ static void status_poll(void)
 	else now_status[0] = 0;
 	if (strcmp(now_status, title_status) != 0)
 	{
-		int i;
 		strcpy(title_status, now_status);
-		for (i = 0; i < MAX_WINDOWS; i++)
-			if (windows[i].in_use && windows[i].win && windows[i].num_sessions > 0)
-			{
-				int sid = windows[i].session_ids[windows[i].active_session_idx];
-				set_window_title(windows[i].win, sessions[sid].tab_label, strlen(sessions[sid].tab_label));
-			}
+#ifndef SSHD_DAEMON
+		{
+			int i;
+			for (i = 0; i < MAX_WINDOWS; i++)
+				if (windows[i].in_use && windows[i].win && windows[i].num_sessions > 0)
+				{
+					int sid = windows[i].session_ids[windows[i].active_session_idx];
+					set_window_title(windows[i].win, sessions[sid].tab_label, strlen(sessions[sid].tab_label));
+				}
+		}
+#endif
 	}
 
 	/* menu bar icon */
@@ -2705,7 +2765,19 @@ void sshd_mac_idle(void)
 /* Startup Items alias, so SevenTTY (and sshd) start after a power cut  */
 /* ------------------------------------------------------------------ */
 
+#ifdef SSHD_DAEMON
+/* its own name: older terminals only repoint an alias named
+   "SevenTTY sshd".  DAEMON_STARTITEM 0: the daemon makes no startup
+   item until its boot behaviour has passed its tests on a Mac
+   (MACTEST.md M4.6 and M4.7) */
+#define STARTITEM_NAME "SevenTTY sshd daemon"
+#ifndef DAEMON_STARTITEM
+#define DAEMON_STARTITEM 0
+#endif
+#else
 #define STARTITEM_NAME "SevenTTY sshd"
+#define DAEMON_STARTITEM 1
+#endif
 
 static OSErr startitem_spec(FSSpec* spec)
 {
@@ -2727,6 +2799,7 @@ static OSErr startitem_create(void)
 	short ref;
 	OSErr err;
 
+	if (!DAEMON_STARTITEM) return unimpErr;   /* not yet in the daemon */
 	memset(&info, 0, sizeof(info));
 	info.processInfoLength = sizeof(info);
 	info.processAppSpec = &app;
@@ -3015,6 +3088,14 @@ void sshd_mac_init(void)
 	}
 
 	load_config();
+#ifdef SSHD_DAEMON
+	{
+		static const char mark[] = "The background sshd (SevenTTYd) is installed: SevenTTY leaves the sshd\r"
+		                           "settings to it. 'sshd daemon forget' in SevenTTY deletes this file.\r";
+		if (write_file(DAEMON_MARK_FILE, mark, sizeof(mark) - 1, 'TEXT') != 0)
+			sshd_log("could not write the daemon marker file");
+	}
+#endif
 	if (!files_owned())
 	{
 		/* a background sshd is installed or runs: it owns the files and
@@ -3028,7 +3109,11 @@ void sshd_mac_init(void)
 	}
 	log_trim();
 	act_trim();
+#ifdef SSHD_DAEMON
+	apply_setup();   /* no tab to report the hello in (hello_sid -1) */
+#else
 	if (apply_setup()) hello_sid = active_session_global();
+#endif
 	/* a new version (SevenTTY-NNN) takes over the startup item; while
 	   another copy runs, only after it has served a login (alias_poll) */
 	if (startitem_exists())
@@ -3044,14 +3129,14 @@ void sshd_mac_init(void)
 			if (e != noErr) sshd_log("could not update the startup item (%d)", (int)e);
 		}
 	}
-	sshd_log("--- SevenTTY launched (sshd built %s %s), autostart %s",
-	         __DATE__, __TIME__, cfg.autostart ? "on" : "off");
+	sshd_log("--- %s launched (sshd built %s %s), autostart %s",
+	         daemon_self() ? "SevenTTY sshd" : "SevenTTY", __DATE__, __TIME__, cfg.autostart ? "on" : "off");
 	if (cfg.autostart && (cfg.have_pw || cfg.nkeys > 0)) server_start();
 }
 
 void sshd_mac_shutdown(void)
 {
-	sshd_log("SevenTTY quitting");
+	sshd_log("%s quitting", daemon_self() ? "SevenTTY sshd" : "SevenTTY");
 	server_stop();
 	group_flush();
 	if (A.n) { act_append(); A.n = 0; }
@@ -3101,10 +3186,12 @@ static void print_status(int idx)
 	         runlog_prev_state() == 0 ? "quit normally" : runlog_prev_state() == 3 ? "no log" :
 	         runlog_prev_state() == 4 ? "old copy was running" : "CRASHED ('lastrun')");
 	out(idx, line);
-	if (cfg.exec_headless) out(idx, "  exec: headless (no tab; 'sshd exec headless off' to go back)\r\n");
+	if (cfg.exec_headless && !daemon_self()) out(idx, "  exec: headless (no tab; 'sshd exec headless off' to go back)\r\n");
 	{
 		int d = sshd_daemon_present();
-		if (d)
+		if (daemon_self())
+			out(idx, "  background sshd: this program (no windows; logins and exec run without tabs)\r\n");
+		else if (d)
 		{
 			snprintf(line, sizeof(line), "  background sshd: %s\r\n",
 			         d == 2 ? "running, it owns the sshd settings" : "installed (not running), it owns the sshd settings");
@@ -3335,7 +3422,13 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		FSSpec spec;
 		if (argc > 2 && strcmp(argv[2], "on") == 0)
 		{
-			OSErr e = startitem_create();
+			OSErr e;
+			if (!DAEMON_STARTITEM)
+			{
+				fail(idx, "sshd: the background sshd makes no startup item yet (see SSHD.md)\r\n");
+				return;
+			}
+			e = startitem_create();
 			S.alias_pending = 0;
 			if (e != noErr) { char m[80]; snprintf(m, sizeof(m), "sshd: could not create the startup item (%d)\r\n", (int)e); fail(idx, m); return; }
 			out(idx, "sshd: alias '" STARTITEM_NAME "' in Startup Items points at this copy\r\n");

@@ -291,7 +291,7 @@ void session_teardown(int idx);          /* disconnect and free; no window work 
 void session_teardown_by(int idx, unsigned long deadline);
 void reap_detached_sessions(void);
 int session_any_local_worker(void);
-int new_headless_session(void);          /* no window or vterm; -1 = no slot */
+int new_headless_session(int history);   /* no window or vterm; -1 = no slot */
 /* end any session, also a window's last tab; never quits SevenTTY.
    Main thread only. */
 void end_session(int idx);
