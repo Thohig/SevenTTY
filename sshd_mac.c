@@ -215,6 +215,47 @@ static int write_file(const char* name, const void* buf, long len, OSType type)
 }
 
 /* ------------------------------------------------------------------ */
+/* the background sshd (SevenTTYd, DAEMON.md step 4)                   */
+/* ------------------------------------------------------------------ */
+
+/* The daemon writes this file at every launch.  It marks an installed
+   daemon: older versions never touch it (a line in the settings file
+   would be dropped by their save_config).  While it exists, or while a
+   daemon runs, the terminal leaves the shared sshd files alone (see
+   files_owned).  "sshd daemon forget" deletes it. */
+#define DAEMON_MARK_FILE "SevenTTY sshd daemon"
+
+int sshd_daemon_present(void)
+{
+	ProcessSerialNumber psn;
+	ProcessInfoRec info;
+	FSSpec spec;
+
+	psn.highLongOfPSN = 0;
+	psn.lowLongOfPSN = kNoProcess;
+	while (GetNextProcess(&psn) == noErr)
+	{
+		memset(&info, 0, sizeof(info));
+		info.processInfoLength = sizeof(info);
+		if (GetProcessInformation(&psn, &info) != noErr) continue;
+		if (info.processSignature == DAEMON_CREATOR &&
+		    (info.processMode & modeOnlyBackground) != 0)
+			return 2;
+	}
+	return pref_spec(DAEMON_MARK_FILE, &spec) == noErr ? 1 : 0;
+}
+
+/* 1 = this program is the background sshd */
+static int daemon_self(void)
+{
+#ifdef SSHD_DAEMON
+	return 1;
+#else
+	return 0;
+#endif
+}
+
+/* ------------------------------------------------------------------ */
 /* debug log (System Folder:Preferences:SevenTTY sshd log)             */
 /* ------------------------------------------------------------------ */
 
@@ -3007,6 +3048,15 @@ static void print_status(int idx)
 	         runlog_prev_state() == 4 ? "old copy was running" : "CRASHED ('lastrun')");
 	out(idx, line);
 	if (cfg.exec_headless) out(idx, "  exec: headless (no tab; 'sshd exec headless off' to go back)\r\n");
+	{
+		int d = sshd_daemon_present();
+		if (d)
+		{
+			snprintf(line, sizeof(line), "  background sshd: %s\r\n",
+			         d == 2 ? "running, it owns the sshd settings" : "installed (not running), it owns the sshd settings");
+			out(idx, line);
+		}
+	}
 	if (cfg.have_hostkey)
 	{
 		sshd_fingerprint(cfg.hostkey, fp);
@@ -3057,6 +3107,8 @@ static void usage(int idx)
 	         "       sshd startitem [on|off] alias in Startup Items: start SevenTTY at boot\r\n"
 	         "       sshd relay <ip> <port> <secret>   also serve through a relay server\r\n"
 	         "       sshd relay on | off [-f] | forget   use the saved relay / pause it / delete it\r\n"
+	         "       sshd daemon [forget]    the background sshd (SevenTTYd): state / let SevenTTY\r\n"
+	         "                               run sshd again (delete its marker file)\r\n"
 	         "       sshd seed <text>        mix extra randomness into the pool\r\n"
 	         "       sshd hostkey            show the public host key\r\n"
 	         "       sshd log [on|off]       show the end of the debug log / turn it on or off\r\n");
@@ -3374,6 +3426,36 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		{
 			print_status(idx);
 		}
+		else { usage(idx); shell_set_status(idx, 2); }
+	}
+	else if (strcmp(sub, "daemon") == 0 && argc <= 3)
+	{
+		int d = sshd_daemon_present();
+		if (argc == 3 && strcmp(argv[2], "forget") == 0)
+		{
+			FSSpec spec;
+			if (d == 2 && !daemon_self())
+			{
+				fail(idx, "sshd: the background sshd is running; quit it first\r\n"
+				          "      ('quit S7sd', or 'sshd quit' in an ssh login to it)\r\n");
+				return;
+			}
+			if (pref_spec(DAEMON_MARK_FILE, &spec) == noErr && FSpDelete(&spec) != noErr)
+			{
+				fail(idx, "sshd: could not delete the marker file\r\n");
+				return;
+			}
+			sshd_log("daemon marker deleted");
+			out(idx, daemon_self()
+			    ? "sshd: marker deleted: once this background sshd quits, SevenTTY may run sshd again\r\n"
+			      "      (the next launch of the background sshd writes it again)\r\n"
+			    : "sshd: marker deleted: SevenTTY runs sshd again ('sshd start', or autostart)\r\n");
+		}
+		else if (argc == 2)
+			out(idx, daemon_self() ? "sshd: this is the background sshd\r\n"
+			         : d == 2 ? "sshd: the background sshd is running; it owns the sshd settings\r\n"
+			         : d == 1 ? "sshd: the background sshd is installed (not running); it owns the sshd settings\r\n"
+			         : "sshd: no background sshd\r\n");
 		else { usage(idx); shell_set_status(idx, 2); }
 	}
 	else if (strcmp(sub, "hostkey") == 0)

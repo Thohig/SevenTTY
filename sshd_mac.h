@@ -47,5 +47,10 @@ int  sshd_mac_hw_allowed(int session_idx, int write, char* why, size_t why_len);
 /* a line in the sshd debug log (flushed to disk) */
 void sshd_mac_logline(const char* msg);
 
+/* the background sshd (SevenTTYd): 2 = a process with its creator runs
+   (background only), 1 = it is installed (its marker file exists in the
+   Preferences folder), 0 = neither */
+int  sshd_daemon_present(void);
+
 /* the "sshd" shell command */
 void sshd_mac_command(int session_idx, int argc, char* argv[]);
