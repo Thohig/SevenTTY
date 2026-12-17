@@ -96,6 +96,9 @@ jobs:
           printf 'code\000/home/someone/src/x.c\000' > dirty.bin
           printf 'code\000/home/someone/Retro68/gcc/newlib/libc/stdlib/dtoa.c\000' > newlib.bin
           sh tools/check_host_paths.sh clean.bin
+          # a toolchain under /Users/Shared names no user
+          printf 'code\000/Users/Shared/Retro68/gcc/newlib/libc/stdlib/dtoa.c\000' > shared.bin
+          sh tools/check_host_paths.sh shared.bin
           if sh tools/check_host_paths.sh dirty.bin; then exit 1; fi
           if sh tools/check_host_paths.sh newlib.bin; then exit 1; fi
           sh tools/check_host_paths.sh --allow tools/host_paths_allow.txt newlib.bin

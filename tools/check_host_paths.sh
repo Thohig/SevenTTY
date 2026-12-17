@@ -1,7 +1,8 @@
 #!/bin/sh
 # Refuse to hand out a build that names folders of the build host: a
 # home folder path (/Users/<name>/ or /home/<name>/) gives away a user
-# name. __FILE__ in libssh2 and mbedtls put such paths into the binary
+# name. /Users/Shared/ is no user's folder and is accepted, so a toolchain
+# built there (a neutral folder on a Mac) passes. __FILE__ in libssh2 and mbedtls put such paths into the binary
 # until CMakeLists.txt mapped the source folder to '.'.
 #   tools/check_host_paths.sh [--allow FILE] build-ppc/SevenTTY.bin [more files...]
 # --allow FILE: paths that contain one of its lines are accepted (one
@@ -36,7 +37,7 @@ for f in "$@"; do
 		status=2
 		continue
 	fi
-	found=$(LC_ALL=C tr '\000' '\n' < "$f" | LC_ALL=C grep -a -o -E '/(Users|home)/[^/]+/[[:print:]]*' | sort -u)
+	found=$(LC_ALL=C tr '\000' '\n' < "$f" | LC_ALL=C grep -a -o -E '/(Users|home)/[^/]+/[[:print:]]*' | LC_ALL=C grep -v '^/Users/Shared/' | sort -u)
 	if [ -s "$pats" ] && [ -n "$found" ]; then
 		found=$(printf '%s\n' "$found" | LC_ALL=C grep -v -F -f "$pats")
 	fi

@@ -1,7 +1,7 @@
 # Paths that tools/check_host_paths.sh accepts (see there): newlib
 # sources compiled into the Retro68 toolchain's libc. They name the
 # folder the toolchain was built in, and go away only with a toolchain
-# built under a neutral folder (for example /opt/Retro68). Development
+# built under a neutral folder (/Users/Shared or /opt). Development
 # builds only: a build to publish must pass build-ppc.bash --strict,
 # which does not use this list.
 /gcc/newlib/libc/stdlib/dtoa.c
