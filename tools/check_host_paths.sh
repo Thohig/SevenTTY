@@ -8,7 +8,8 @@
 # fixed string per line; '#' starts a comment). tools/host_paths_allow.txt
 # lists the newlib sources compiled into the Retro68 toolchain, which
 # only a toolchain built under a neutral folder avoids.
-# Exit status 1 if any file holds such a path, 2 if a file is missing.
+# Exit status 1 if any file holds such a path, 2 if a file is missing
+# or none is given.
 allow=
 if [ "$1" = "--allow" ]; then
 	allow=$2
@@ -17,6 +18,10 @@ if [ "$1" = "--allow" ]; then
 		echo "check_host_paths: $allow: no such file" >&2
 		exit 2
 	fi
+fi
+if [ $# -eq 0 ]; then
+	echo "usage: check_host_paths.sh [--allow FILE] file..." >&2
+	exit 2
 fi
 pats=$(mktemp "${TMPDIR:-/tmp}/check_host_paths.XXXXXX") || exit 2
 trap 'rm -f "$pats"' EXIT

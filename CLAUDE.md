@@ -55,8 +55,11 @@ RETRO68_PATH=~/Retro68-build ./build-ppc.bash
 `CMakeLists.txt` maps the source folder to `.` (`-ffile-prefix-map`), so
 `__FILE__` strings carry no path of the build host. Three newlib paths from
 the toolchain's libc remain until the toolchain is built under a neutral
-folder; `tools/host_paths_allow.txt` lists them. A release must pass both
-checks.
+folder; `tools/host_paths_allow.txt` lists them. The list is for
+development builds only: they carry the toolchain's folder, and with it the
+builder's user name. A build to publish must pass `build-ppc.bash --strict`,
+which needs a toolchain built under a neutral folder (for example
+`/opt/Retro68-build`).
 
 Always delete and recreate build directories when cmake config changes (target rename, new files, etc.) — stale CMakeCache.txt causes cryptic errors.
 

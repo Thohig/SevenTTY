@@ -6,8 +6,9 @@
 # This deletes build-ppc/ first, including any logs you kept there.
 # Then: cmake, build, tools/check_no_setup_block.sh,
 # tools/check_host_paths.sh and the sha256 sum of SevenTTY.bin.
-# --strict: check host paths without tools/host_paths_allow.txt (for a
-# release built with a toolchain under a neutral folder).
+# --strict: check host paths without tools/host_paths_allow.txt. A build
+# to publish must pass it, which needs a toolchain built under a neutral
+# folder; without --strict the build may carry the toolchain's folder.
 set -e
 : "${RETRO68_PATH:?set RETRO68_PATH to your Retro68-build folder}"
 

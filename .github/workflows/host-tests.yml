@@ -79,6 +79,9 @@ jobs:
           if sh tools/check_host_paths.sh newlib.bin; then exit 1; fi
           sh tools/check_host_paths.sh --allow tools/host_paths_allow.txt newlib.bin
           if sh tools/check_host_paths.sh --allow tools/host_paths_allow.txt dirty.bin; then exit 1; fi
+          # no file given: a usage error, not a pass
+          if sh tools/check_host_paths.sh; then exit 1; fi
+          if sh tools/check_host_paths.sh --allow tools/host_paths_allow.txt; then exit 1; fi
       - name: Setup block tool
         # uses the MacBinary test programs built in the round trip step
         run: python3 -I tools/test_setup_block.py ./test_macbin_encode ./test_macbinary
