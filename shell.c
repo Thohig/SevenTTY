@@ -8448,7 +8448,26 @@ static void cmd_ftp(int idx, int argc, char** argv)
 	}
 
 	/* prompt for password if needed (non-anonymous, no password yet) */
-	if (strcmp(s->ftp_user, "anonymous") != 0 && s->ftp_password[0] == '\0')
+	if (strcmp(s->ftp_user, "anonymous") != 0 && s->ftp_password[0] == '\0' &&
+	    s->remote)
+	{
+		/* over ssh: in the client's terminal, without echo */
+		if (!sshd_mac_has_tty(idx))
+		{
+			vt_write(idx, "ftp: needs a terminal for the password: use ssh -t, "
+			              "or put it in an ftp:// URL\r\n");
+			shell_set_status(idx, 1);
+			return;
+		}
+		if (!shell_read_line(idx, "password: ", s->ftp_password,
+		                     sizeof(s->ftp_password), SRL_SECRET, 0))
+		{
+			vt_write(idx, "ftp: cancelled\r\n");
+			shell_set_status(idx, 130);
+			return;
+		}
+	}
+	else if (strcmp(s->ftp_user, "anonymous") != 0 && s->ftp_password[0] == '\0')
 	{
 		int pw_ok = password_dialog(DLOG_PASSWORD);
 		if (!pw_ok)

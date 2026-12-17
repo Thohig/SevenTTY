@@ -163,6 +163,8 @@ the Mac: `scp: password or key? [P/k]`, then `password:`. Ctrl-C cancels
 'scp user@192.0.2.10:/etc/hosts h.txt'`; without `-t` scp refuses with
 `needs a terminal: use ssh -t` (status 1). Key login uses the key files set
 once at the Mac in File > Connect.
+`ftp` asks for a password the same way (unless the user is `anonymous` or
+the `ftp://` URL carries one).
 
 `ssh` and `telnet` are refused inside an ssh login (exit status 1): they
 would open a window, and for `ssh` a dialog, at the Mac. Use `nc` for raw
