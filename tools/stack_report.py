@@ -62,6 +62,7 @@ INDIRECT = [
     ("keydec_byte", r"shell_unicode_to_macroman"),
     ("act_day_lines", r"act_out_line"),
     ("put_byte", r"hqx_on_.*"),
+    ("sp_expand_vars", r"expand_var"),
     ("hw_exception", None),
     ("hw_write", None),
     ("hw_wait_thread", None),

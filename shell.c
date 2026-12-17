@@ -19,6 +19,7 @@
 #include "runlog.h"
 #include "input.h"
 #include "lineprompt.h"
+#include "shell_parse.h"
 
 #include <Files.h>
 #include <Folders.h>
@@ -656,71 +657,6 @@ static long get_dir_id(FSSpec* spec)
    modifies line in-place to collapse escape sequences.  lit (may be NULL)
    gets 1 for an argument whose * and ? are literal: quoted, or escaped
    as \* and \? */
-static int parse_args(char* line, char* argv[], unsigned char lit[], int max_args)
-{
-	int argc = 0;
-	char* p = line;
-
-	while (*p && argc < max_args)
-	{
-		/* skip whitespace */
-		while (*p == ' ' || *p == '\t') p++;
-		if (*p == '\0') break;
-		if (lit) lit[argc] = (*p == '"' || *p == '\'');
-
-		if (*p == '"')
-		{
-			/* quoted arg */
-			p++;
-			argv[argc++] = p;
-			while (*p && *p != '"') p++;
-			if (*p == '"') *p++ = '\0';
-		}
-		else if (*p == '\'')
-		{
-			p++;
-			argv[argc++] = p;
-			while (*p && *p != '\'') p++;
-			if (*p == '\'') *p++ = '\0';
-		}
-		else
-		{
-			/* unquoted arg: handle backslash-escaped spaces */
-			char* dst = p;
-			argv[argc++] = dst;
-			while (*p)
-			{
-				if (*p == '\\' && *(p+1) == ' ')
-				{
-					/* escaped space: collapse to literal space */
-					*dst++ = ' ';
-					p += 2;
-				}
-				else if (*p == '\\' && (*(p+1) == '*' || *(p+1) == '?'))
-				{
-					/* escaped wildcard: a literal * or ? in a file name */
-					*dst++ = *(p+1);
-					p += 2;
-					if (lit) lit[argc - 1] = 1;
-				}
-				else if (*p == ' ' || *p == '\t')
-				{
-					break; /* unescaped whitespace = end of arg */
-				}
-				else
-				{
-					*dst++ = *p++;
-				}
-			}
-			if (*p) { *dst = '\0'; p++; }
-			else { *dst = '\0'; }
-		}
-	}
-
-	while (*p == ' ' || *p == '\t') p++;
-	if (*p) return -1;   /* more than max_args */
-	return argc;
-}
 
 /* ------------------------------------------------------------------ */
 /* date formatting helper                                             */
@@ -794,38 +730,6 @@ static const char* ls_color(int is_dir, int is_locked, int is_invis, OSType ftyp
 	return "";
 }
 
-/* simple glob match: supports * and ? only, case-insensitive */
-static int glob_match(const char* pattern, const char* str)
-{
-	while (*pattern)
-	{
-		if (*pattern == '*')
-		{
-			pattern++;
-			if (!*pattern) return 1; /* trailing * matches everything */
-			while (*str)
-			{
-				if (glob_match(pattern, str)) return 1;
-				str++;
-			}
-			return 0;
-		}
-		else if (*pattern == '?')
-		{
-			if (!*str) return 0;
-			pattern++;
-			str++;
-		}
-		else
-		{
-			if (tolower((unsigned char)*pattern) != tolower((unsigned char)*str))
-				return 0;
-			pattern++;
-			str++;
-		}
-	}
-	return *str == '\0';
-}
 
 /* ls with glob pattern: enumerate directory, filter by pattern */
 /* resolve glob base directory + pattern; returns 0 on success */
@@ -908,7 +812,7 @@ static void cmd_ls_glob(int idx, const char* target, int long_fmt,
 			is_invis = (pb.hFileInfo.ioFlFndrInfo.fdFlags & kIsInvisible) != 0;
 
 		if (!show_all && (is_invis || name_c[0] == '.')) continue;
-		if (!glob_match(pattern, name_c)) continue;
+		if (!sp_glob_match(pattern, name_c)) continue;
 
 		if (mode == 0 && is_dir) continue;  /* files pass: skip dirs */
 		if (mode == 1 && !is_dir) continue; /* dirs pass: skip files */
@@ -1020,7 +924,7 @@ static int glob_has_type(int idx, const char* target, int show_all, int want_dir
 			is_invis = (pb.hFileInfo.ioFlFndrInfo.fdFlags & kIsInvisible) != 0;
 
 		if (!show_all && (is_invis || name_c[0] == '.')) continue;
-		if (!glob_match(pattern, name_c)) continue;
+		if (!sp_glob_match(pattern, name_c)) continue;
 
 		if (want_dir && is_dir) return 1;
 		if (!want_dir && !is_dir) return 1;
@@ -2519,7 +2423,7 @@ static void cmd_fixtype(int idx, int argc, char* argv[])
 				name_c[nl] = '\0';
 
 				if (pb.hFileInfo.ioFlAttrib & ioDirMask) continue;
-				if (!glob_match(argv[argi], name_c)) continue;
+				if (!sp_glob_match(argv[argi], name_c)) continue;
 
 				if (!lookup_ext_type(name_c, &ftype, &fcreator))
 				{
@@ -7768,7 +7672,7 @@ static void* ftp_worker_thread(void* arg)
 				}
 
 				/* match glob */
-				if (!glob_match(s->ftp_glob_pattern, name_c))
+				if (!sp_glob_match(s->ftp_glob_pattern, name_c))
 				{
 					pb.hFileInfo.ioFDirIndex++;
 					continue;
@@ -10157,26 +10061,7 @@ static int hw_gate_rw(int idx, const char* cmd, int write)
 static int hw_gate(int idx, const char* cmd) { return hw_gate_rw(idx, cmd, 1); }
 static int hw_gate_read(int idx, const char* cmd) { return hw_gate_rw(idx, cmd, 0); }
 
-/* hex, "0x" optional, at most 8 digits; 0 = ok */
-static int parse_hex(const char* s, unsigned long* v)
-{
-	const char* p;
-	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
-	if (!*s || strlen(s) > 8) return -1;
-	for (p = s; *p; p++) if (!isxdigit((unsigned char)*p)) return -1;
-	*v = strtoul(s, NULL, 16);
-	return 0;
-}
 
-/* decimal; 0 = ok */
-static int parse_dec(const char* s, unsigned long* v)
-{
-	const char* p;
-	if (!*s || strlen(s) > 9) return -1;
-	for (p = s; *p; p++) if (!isdigit((unsigned char)*p)) return -1;
-	*v = strtoul(s, NULL, 10);
-	return 0;
-}
 
 static unsigned long ms_now(void)
 {
@@ -10215,17 +10100,21 @@ static struct hwreg* reg_find(const char* name, int len)
    *reg gets the register a name refers to (or NULL). 0 = ok */
 static int hw_addr_parse(const char* s, unsigned long* addr, struct hwreg** reg)
 {
-	const char* plus = strchr(s, '+');
-	unsigned long off = 0;
+	int n;
+	unsigned long off;
 	struct hwreg* r;
 	*reg = NULL;
-	if (parse_hex(s, addr) == 0) return 0;
-	if (plus && parse_hex(plus + 1, &off)) return -1;
-	r = reg_find(s, plus ? (int)(plus - s) : (int)strlen(s));
-	if (!r) return -1;
-	*addr = r->addr + off;
-	*reg = r;
-	return 0;
+	switch (sp_addr_parse(s, addr, &n, &off))
+	{
+	case SP_ADDR_HEX: return 0;
+	case SP_ADDR_NAME:
+		r = reg_find(s, n);
+		if (!r) return -1;
+		*addr = r->addr + off;
+		*reg = r;
+		return 0;
+	}
+	return -1;
 }
 
 static int hw_addr(int idx, const char* cmd, const char* s, unsigned long* addr, struct hwreg** reg)
@@ -10264,7 +10153,7 @@ static int hw_opts(int argc, char* argv[], struct hwopt* o, char* pos[], int max
 		else if (strcmp(a, "-n") == 0 || strcmp(a, "-t") == 0)
 		{
 			unsigned long v;
-			if (i + 1 >= argc || parse_dec(argv[i + 1], &v)) return -1;
+			if (i + 1 >= argc || sp_parse_dec(argv[i + 1], &v)) return -1;
 			if (a[1] == 'n') o->n = (long)v; else o->t_ms = (long)v;
 			i++;
 		}
@@ -10397,7 +10286,7 @@ static void cmd_peek(int idx, int argc, char* argv[])
 	char line[96];
 
 	np = hw_opts(argc, argv, &o, pos, 2);
-	if (np < 1 || o.t_ms >= 0 || o.ne || (np == 2 && parse_dec(pos[1], &count)))
+	if (np < 1 || o.t_ms >= 0 || o.ne || (np == 2 && sp_parse_dec(pos[1], &count)))
 	{
 		vt_write(idx, "usage: peek [-le|-be] [-b|-h|-w] [-n count] <hex address|name>\r\n");
 		return;
@@ -10455,7 +10344,7 @@ static void cmd_poke(int idx, int argc, char* argv[])
 	}
 	if (hw_gate(idx, "poke")) return;
 	if (hw_addr(idx, "poke", pos[0], &addr, &r)) return;
-	if (parse_hex(pos[1], &value)) { printf_s(idx, "poke: bad value '%s' (hex)\r\n", pos[1]); return; }
+	if (sp_parse_hex(pos[1], &value)) { printf_s(idx, "poke: bad value '%s' (hex)\r\n", pos[1]); return; }
 	hw_defaults(&o, r, &width, &le);
 	if (addr % width) { vt_write(idx, "poke: address not aligned to the width\r\n"); return; }
 	if (width < 4 && value >> (8 * width)) { vt_write(idx, "poke: value too large for the width\r\n"); return; }
@@ -10734,7 +10623,7 @@ static void cmd_poll(int idx, int argc, char* argv[])
 	}
 	if (hw_gate_read(idx, "poll")) return;
 	if (hw_addr(idx, "poll", pos[0], &addr, &r)) return;
-	if (parse_hex(pos[1], &mask) || parse_hex(pos[2], &value)) { vt_write(idx, "poll: mask and value are hex\r\n"); return; }
+	if (sp_parse_hex(pos[1], &mask) || sp_parse_hex(pos[2], &value)) { vt_write(idx, "poll: mask and value are hex\r\n"); return; }
 	hw_defaults(&o, r, &width, &le);
 	if (addr % width) { vt_write(idx, "poll: address not aligned to the width\r\n"); return; }
 	if (worker_free(idx, "poll")) return;
@@ -10862,7 +10751,7 @@ static void cmd_regs(int idx, int argc, char* argv[])
 			if (nt < 2 || strlen(tok[0]) >= sizeof(hwregs[0].name) || hw_addr_parse(tok[1], &addr, &base)) bad = 1;
 			for (k = 0; k < (int)strlen(tok[0]) && !bad; k++)
 				if (!isalnum((unsigned char)tok[0][k]) && tok[0][k] != '_' && tok[0][k] != '.') bad = 1;
-			if (!bad && isxdigit((unsigned char)tok[0][0]) && parse_hex(tok[0], &addr) == 0) bad = 1;  /* a name that looks like a number */
+			if (!bad && isxdigit((unsigned char)tok[0][0]) && sp_parse_hex(tok[0], &addr) == 0) bad = 1;  /* a name that looks like a number */
 			for (k = 2; k < nt && !bad; k++)
 			{
 				if (strcmp(tok[k], "le") == 0) le = 1;
@@ -10957,16 +10846,6 @@ static int membuf_var(const char* var, char* out, int max)
 }
 
 /* size: decimal, with k or M, or 0x hex */
-static int parse_size(const char* s, unsigned long* v)
-{
-	char* end;
-	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) return parse_hex(s, v);
-	if (!isdigit((unsigned char)*s)) return -1;
-	*v = strtoul(s, &end, 10);
-	if (*end == 'k' || *end == 'K') { *v *= 1024; end++; }
-	else if (*end == 'M' || *end == 'm') { *v *= 1024 * 1024; end++; }
-	return *end ? -1 : 0;
-}
 
 static void membuf_print(int idx, int i)
 {
@@ -11010,7 +10889,7 @@ static void cmd_membuf(int idx, int argc, char* argv[])
 		if (argc == 5 && strcmp(argv[2], "-n") == 0) { copy_cstr_trunc(name, sizeof(name), argv[3]); size_arg = argv[4]; }
 		else if (argc == 3) { name[0] = 0; size_arg = argv[2]; }
 		else { vt_write(idx, "usage: membuf alloc [-n name] <size>   (64k, 1M, 4096 or 0x1000)\r\n"); return; }
-		if (parse_size(size_arg, &size) || size == 0 || size > 16UL * 1024 * 1024)
+		if (sp_parse_size(size_arg, &size) || size == 0 || size > 16UL * 1024 * 1024)
 		{
 			vt_write(idx, "membuf: size must be 1 byte .. 16M\r\n");
 			return;
@@ -11084,11 +10963,11 @@ static void cmd_membuf(int idx, int argc, char* argv[])
 		int a, le = 0;
 		i = membuf_find(argv[2]);
 		if (i < 0) { printf_s(idx, "membuf: no buffer '%s'\r\n", argv[2]); return; }
-		if (parse_hex(argv[3], &off) || off % 4) { vt_write(idx, "membuf: offset must be hex and a multiple of 4\r\n"); return; }
+		if (sp_parse_hex(argv[3], &off) || off % 4) { vt_write(idx, "membuf: offset must be hex and a multiple of 4\r\n"); return; }
 		for (a = 4; a < argc; a++)
 		{
 			if (strcmp(argv[a], "-le") == 0) { le = 1; continue; }
-			if (parse_hex(argv[a], &w)) { printf_s(idx, "membuf: bad word '%s' (hex)\r\n", argv[a]); return; }
+			if (sp_parse_hex(argv[a], &w)) { printf_s(idx, "membuf: bad word '%s' (hex)\r\n", argv[a]); return; }
 			n++;
 		}
 		if (n == 0 || off + n * 4 > membufs[i].size) { vt_write(idx, "membuf: no words, or past the end of the buffer\r\n"); return; }
@@ -11096,7 +10975,7 @@ static void cmd_membuf(int idx, int argc, char* argv[])
 		for (a = 4; a < argc; a++)
 		{
 			if (strcmp(argv[a], "-le") == 0) continue;
-			parse_hex(argv[a], &w);
+			sp_parse_hex(argv[a], &w);
 			hw_write(membufs[i].log + off, 4, le, w);
 			off += 4;
 		}
@@ -11270,13 +11149,13 @@ static int pci_open(int idx, const char* spec, struct pcidev* d)
 	const char* dot = colon ? strchr(colon, '.') : NULL;
 	char tmp[16];
 
-	if (parse_dec(spec, &num) == 0) kind = 0;
+	if (sp_parse_dec(spec, &num) == 0) kind = 0;
 	else if (colon && strlen(spec) < sizeof(tmp))
 	{
 		strcpy(tmp, spec);
 		tmp[colon - spec] = 0;
 		if (dot) tmp[dot - spec] = 0;
-		if (parse_hex(tmp, &a) || parse_hex(tmp + (colon - spec) + 1, &b) || (dot && parse_hex(tmp + (dot - spec) + 1, &c)))
+		if (sp_parse_hex(tmp, &a) || sp_parse_hex(tmp + (colon - spec) + 1, &b) || (dot && sp_parse_hex(tmp + (dot - spec) + 1, &c)))
 			kind = -1;
 		else kind = dot ? 2 : 1;
 	}
@@ -11337,7 +11216,7 @@ static void cmd_pcicfg(int idx, int argc, char* argv[])
 			if (!colon || strlen(argv[2]) >= sizeof(tmp)) { vt_write(idx, "usage: pcicfg find <vendor:device>   (hex, e.g. 3d3d:0008)\r\n"); return; }
 			strcpy(tmp, argv[2]);
 			tmp[colon - argv[2]] = 0;
-			if (parse_hex(tmp, &v) || parse_hex(colon + 1, &dv)) { vt_write(idx, "pcicfg: vendor and device are hex\r\n"); return; }
+			if (sp_parse_hex(tmp, &v) || sp_parse_hex(colon + 1, &dv)) { vt_write(idx, "pcicfg: vendor and device are hex\r\n"); return; }
 		}
 		else vt_write(idx, " #  bus:dv.f vend:dev   class         name\r\n");
 		d.n = 0;
@@ -11394,7 +11273,7 @@ static void cmd_pcicfg(int idx, int argc, char* argv[])
 		/* skip the subcommand: hw_opts starts at argv[1] */
 		np = hw_opts(argc - 1, argv + 1, &o, pos, 3);
 		if (np != (write ? 3 : 2) || o.le >= 0 || o.t_ms >= 0 || o.ne || (write && o.n >= 0) ||
-		    parse_hex(pos[1], &off) || (write && parse_hex(pos[2], &value)))
+		    sp_parse_hex(pos[1], &off) || (write && sp_parse_hex(pos[2], &value)))
 		{
 			vt_write(idx, write ? "usage: pcicfg write [-b|-h|-w] <dev> <hex offset> <hex value>\r\n"
 			                    : "usage: pcicfg read [-b|-h|-w] [-n count] <dev> <hex offset>\r\n");
@@ -11462,9 +11341,9 @@ static void cmd_vramdump(int idx, int argc, char* argv[])
 	for (i = 1; i < argc; i++)
 	{
 		if (strcmp(argv[i], "-") == 0 && i == argc - 1) stdout_ok = 1;
-		else if (i + 1 < argc && strcmp(argv[i], "-b") == 0) { if (parse_hex(argv[++i], &base)) break; have_b = 1; }
-		else if (i + 1 < argc && strcmp(argv[i], "-o") == 0) { if (parse_hex(argv[++i], &off)) break; have_o = 1; }
-		else if (i + 1 < argc && strcmp(argv[i], "-n") == 0) { if (parse_hex(argv[++i], &len)) break; have_n = 1; }
+		else if (i + 1 < argc && strcmp(argv[i], "-b") == 0) { if (sp_parse_hex(argv[++i], &base)) break; have_b = 1; }
+		else if (i + 1 < argc && strcmp(argv[i], "-o") == 0) { if (sp_parse_hex(argv[++i], &off)) break; have_o = 1; }
+		else if (i + 1 < argc && strcmp(argv[i], "-n") == 0) { if (sp_parse_hex(argv[++i], &len)) break; have_n = 1; }
 		else break;
 	}
 	if (i < argc || !stdout_ok || !have_o || !have_n || len == 0)
@@ -11532,7 +11411,7 @@ static void cmd_lastrun(int idx, int argc, char* argv[])
 	unsigned long lines = 0;
 	int state = runlog_prev_state();
 
-	if (argc == 3 && strcmp(argv[1], "-n") == 0 && parse_dec(argv[2], &want) == 0) ;
+	if (argc == 3 && strcmp(argv[1], "-n") == 0 && sp_parse_dec(argv[2], &want) == 0) ;
 	else if (argc != 1) { vt_write(idx, "usage: lastrun [-n lines]\r\n"); return; }
 
 	vt_write(idx, runlog_prev_summary());
@@ -12578,23 +12457,7 @@ int shell_chain_pending(int idx)
    (';', '&', '|') or 0 at the end. Quotes and \x are kept as they are. */
 static char chain_next(int idx, char* out, int max)
 {
-	char* b = chain[idx].buf;
-	int i = chain[idx].pos, o = 0;
-	char q = 0, op = 0;
-	while (b[i])
-	{
-		char c = b[i];
-		if (q) { if (c == q) q = 0; }
-		else if (c == '"' || c == '\'') q = c;
-		else if (c == '\\' && b[i + 1]) { if (o < max - 2) { out[o++] = c; out[o++] = b[i + 1]; } i += 2; continue; }
-		else if (c == ';') { op = ';'; i++; break; }
-		else if ((c == '&' || c == '|') && b[i + 1] == c) { op = c; i += 2; break; }
-		if (o < max - 1) out[o++] = c;
-		i++;
-	}
-	out[o] = 0;
-	chain[idx].pos = i;
-	return op;
+	return sp_chain_next(chain[idx].buf, &chain[idx].pos, out, max);
 }
 
 /* ---- run log: BEGIN/END around every input line (see runlog.h) ---- */
@@ -12819,47 +12682,21 @@ static void shell_chain_idle(void)
 /* $membuf.<name>.phys/.log/.size and $? (status of the last command).
    Other $ signs, and anything in single quotes, stay as they are.
    -1 (after a message) for an unknown buffer */
+static int expand_var(const char* name, char* val, int valmax, void* ctx)
+{
+	(void)ctx;
+	return membuf_var(name, val, valmax);
+}
+
 static int expand_vars(int idx, const char* in, char* out, int max)
 {
-	int o = 0;
-	char q = 0;
-	while (*in)
-	{
-		char c = *in;
-		if (c == '\'' ) q = !q;
-		if (c == '$' && !q && (in[1] == '?' || strncmp(in + 1, "membuf.", 7) == 0))
-		{
-			char name[48], val[16];
-			int n = 0, k;
-			in++;
-			if (*in == '?') { snprintf(val, sizeof(val), "%d", shell_get_status(idx)); in++; }
-			else
-			{
-				while ((isalnum((unsigned char)*in) || *in == '_' || *in == '.') && n < (int)sizeof(name) - 1) name[n++] = *in++;
-				if (n > 0 && name[n - 1] == '.') { n--; in--; }   /* a trailing dot is punctuation */
-				name[n] = 0;
-				if (membuf_var(name, val, sizeof(val)))
-				{
-					printf_s(idx, "%s: no such buffer ($%s; 'membuf info' lists them)\r\n", "membuf", name);
-					return -1;
-				}
-			}
-			for (k = 0; val[k]; k++)
-			{
-				if (o >= max - 1) goto too_long;
-				out[o++] = val[k];
-			}
-			continue;
-		}
-		if (o >= max - 1) goto too_long;
-		out[o++] = c;
-		in++;
-	}
-	out[o] = 0;
-	return 0;
-too_long:
-	printf_s(idx, "command too long (at most %d characters)\r\n", max - 1);
-	return -1;
+	char bad[48];
+	int r = sp_expand_vars(in, out, max, shell_get_status(idx), expand_var, NULL, bad, sizeof(bad));
+	if (r == SP_VAR_UNKNOWN)
+		printf_s(idx, "%s: no such buffer ($%s; 'membuf info' lists them)\r\n", "membuf", bad);
+	else if (r == SP_VAR_TOO_LONG)
+		printf_s(idx, "command too long (at most %d characters)\r\n", max - 1);
+	return r ? -1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -12962,7 +12799,7 @@ static int glob_expand(int idx, const char* arg, struct glob_job* g)
 			invis = (pb.hFileInfo.ioFlFndrInfo.fdFlags & kIsInvisible) != 0;
 		if (invis) continue;
 		if (nc[0] == '.' && pat[0] != '.') continue;
-		if (!glob_match(pat, nc)) continue;
+		if (!sp_glob_match(pat, nc)) continue;
 		if (glob_add(g, dir, nc)) return -1;
 		found++;
 	}
@@ -13131,7 +12968,7 @@ static void shell_execute_one(int idx, char* line)
 
 	char* argv[MAX_ARGS];
 	unsigned char lit[MAX_ARGS];
-	int argc = parse_args(line_copy, argv, lit, MAX_ARGS);
+	int argc = sp_parse_args(line_copy, argv, lit, MAX_ARGS);
 	struct glob_job gj;
 
 	if (argc < 0)
