@@ -449,6 +449,7 @@ Converter: `tools/itermcolors2sttheme.py`
 - **Shift keys are separate bits**: `shiftKey` (0x0200) is left shift only. Must check `(shiftKey | rightShiftKey)` for both
 - **`hcopy -m` filename length**: HFS has a 31-char filename limit. If the source path is too long, copy to /tmp first with a shorter name
 - **cmake cache after renames**: Always nuke `build-*/` when renaming source files or the cmake target
+- **`constants.r` and Rez**: the `.r` files are not rebuilt when `constants.r` changes, so an incremental build keeps the old version in the `vers` resources. Build clean (`build-ppc.bash`) after changing it
 - **C89 by convention**: Retro68's GCC accepts C99, and the build sets no `-std`, so nothing enforces it. Upstream files (`app.c` and others) have `//` comments; new code, and all sshd code, stays C89: no `//` comments (never in headers shared with Rez), no mixed declarations and code, no VLAs
 - **Rez resource compiler**: `.r` files are processed by Rez, not the C compiler. They share `constants.r` via `#include` but use Rez syntax for resource definitions
 - **Thread Manager**: Required for SSH (cooperative multitasking). System 7.5+ has it built in; 7.1-7.4 need the extension

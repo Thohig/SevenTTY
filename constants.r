@@ -4,11 +4,12 @@
 #define __CONSTANTS_R__
 
 /* so many versions */
-#define APP_VERSION             "1.2.0"
-#define APP_LONG_VERSION        "1.2.0, ssheven fork by LXXero"
-#define APP_DESCRIPTION         "SevenTTY 1.2.0 - SSH & shell for classic Mac OS"
+#define APP_VERSION             "1.2.1"
+#define APP_LONG_VERSION        "1.2.1, ssheven fork by LXXero"
+#define APP_DESCRIPTION         "SevenTTY 1.2.1 - SSH & shell for classic Mac OS"
 #define APP_VERSION_MAJOR       0x01
-#define APP_VERSION_MINOR       0x02
+/* 'vers' keeps minor and bug-fix version as two BCD digits: 0x21 = .2.1 */
+#define APP_VERSION_MINOR       0x21
 #define APP_VERSION_PRERELEASE  0x00
 
 /* options: development, alpha, beta, release */
