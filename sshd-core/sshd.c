@@ -730,7 +730,7 @@ static int process_input(sshd_conn *c)
 				}
 				memcpy(c->v_c, c->inbuf, l); c->v_c[l] = 0;
 				c->state = ST_PACKETS;
-				logf_(c, "client: %s", c->v_c);
+				logf_(c, "client: %.150s", c->v_c);   /* the log line holds 199 */
 			}
 			memmove(c->inbuf, c->inbuf + i + 1, c->inlen - i - 1);
 			c->inlen -= i + 1;
