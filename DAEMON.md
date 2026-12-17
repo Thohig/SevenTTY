@@ -1,8 +1,11 @@
 # Plan: sshd as a background-only application
 
-Status: steps 1 to 3 are done in code and wait for their tests on a Mac
-(MACTEST.md, M1 to M3). Headless exec (step 2) is behind a setting that is
-off by default (`sshd exec headless on`). Steps 4 to 8 are not built yet.
+Status: steps 1 to 4 are done in code and wait for their tests on a Mac
+(MACTEST.md, M1 to M4). Headless exec (step 2) is behind a setting that is
+off by default (`sshd exec headless on`). Step 4 builds the daemon,
+`SevenTTYd`, which makes no startup item yet (`DAEMON_STARTITEM` 0), and
+takes the minimum of step 5 along (a marker file; the terminal leaves the
+files alone). Steps 5 to 8 are not built otherwise.
 
 ## Goal
 
@@ -155,43 +158,65 @@ Interfaces) and a test on a Mac before the next one starts.
    - Not changed: Cmd-D and Ctrl-] in an ssh-client or telnet tab that is
      the last tab of the last window still quit SevenTTY from `app.c`.
 
-4. **Daemon target.** A second `add_application` in `CMakeLists.txt`,
-   built with `-DSSHD_DAEMON`:
-   - TYPE `APPL` with `onlyBackground`, `canBackground`,
+4. **Daemon target.** Done in code (`SevenTTYd`, creator `S7sd`);
+   untested on a Mac (MACTEST.md M4). User documentation: SSHD.md,
+   "Background sshd".
+   - [x] A second `add_application` in `CMakeLists.txt`, built with
+     `-DSSHD_DAEMON` from the shared `SEVENTTY_CORE_SOURCES` plus
+     `daemon_main.c`, `daemon_stubs.c` and `daemon.r`; PPC only.
+   - [x] TYPE `APPL` with `onlyBackground`, `canBackground`,
      `isHighLevelEventAware`; its own creator code. `APPL` keeps `open` and
      `sshd handover` working; `appe` can come later.
-   - Toolbox init: `InitGraf` only. Gestalt checks report through a
-     Notification Manager note and the run log.
-   - Install the quit and open-application Apple event handlers before
-     `sshd_mac_init()`.
-   - `WaitNextEvent` sleep of 6 to 10 ticks, or an OT notifier on the
-     listener and relay endpoints that calls `WakeUpProcess`.
-   - Retry `InitOpenTransport` and the bind of port 22 at boot for longer
-     than today's 30 tries; DHCP may be slow.
-   - A Notification Manager note and an activity line after a crash (the
-     run log's previous state is shown only in a terminal tab today).
-   - Partition: at least 2 MB to start with, then measure with `free`
-     during an Argon2 login plus an scp transfer.
-   - Link libvterm (`term_write()`, `net.c` and `telnet.c` still reference
-     it) and stub the GUI functions: `window_for_session`,
-     `find_window_context`, `draw_screen`, `draw_tab_bar`,
-     `close_session`, `close_window`, `hide_window_of_session`,
-     `new_session`, `window_end_session` (called by `end_session` in
-     `session.c` only for a session with a window), `ssh_disconnect`
-     (`session_teardown` calls it for SSH client sessions, which the
-     daemon never makes), `password_dialog`, `key_dialog`, `scp_auth_dialog`,
-     `new_host_dialog` (all returning 0, cancel), `save_prefs` (a no-op
-     that never writes the terminal's preferences file),
-     `active_session_global`, `set_window_title`,
-     `console_mark_full_dirty`, and a `prefs` global with defaults for
-     `terminal_string` and `prompt_color`.
+   - [x] Toolbox init: `InitGraf` only. Gestalt checks for the Thread
+     Manager and Open Transport report through a Notification Manager note
+     (`daemon_note()`: system heap, `nmResp` -1) and the run log.
+   - [x] The quit, open-application, reopen and document Apple event
+     handlers are installed before `sshd_mac_init()`.
+   - [x] `WaitNextEvent` sleep of 8 ticks when idle, 1 while a client is
+     connected or a worker runs. The OT notifier with `WakeUpProcess` is
+     left until the idle latency is measured (MACTEST.md M4.8).
+   - [x] At boot the bind of port 22 is retried for 120 s
+     (`S.bind_tries`; 30 in the terminal), and `sshd_mac_boot_retry()`
+     starts the server again every 10 s for 10 minutes after launch.
+   - [x] A note and an activity line after a crash (run log state 1 or 2),
+     and notes when the server does not or cannot start.
+   - [ ] Partition: 3 MB preferred, 2.5 MB minimum for now
+     (`DAEMON_*_PARTITION` in `constants.r`); measure with `free` during
+     an Argon2 login plus an scp transfer (MACTEST.md M4.9).
+   - [x] libvterm stays linked (`term_write()`, `net.c` and `telnet.c`
+     still reference it). `daemon_stubs.c` holds what the shared sources
+     take from `app.c` and `console.c`, recounted after step 3:
+     `windows[]`, `num_windows`, `prefs` (the terminal's defaults; the
+     terminal's preferences file is never read or written),
+     `window_for_session`, `find_window_context`, `active_session_global`,
+     `new_session`, `close_session`, `close_window`,
+     `hide_window_of_session`, `window_end_session`, `draw_screen`,
+     `draw_tab_bar`, `ssh_disconnect`, the four dialogs (0, cancel) and
+     `printf_i` (to the sshd log). `printf_s` moved to `shell.c`. In
+     `sshd_mac.c`, `SSHD_DAEMON` opens logins without a tab, writes the
+     activity to the file only, and names the startup item `SevenTTY sshd
+     daemon`; the run log is `SevenTTY sshd run log`. The menu calls in
+     `net.c` and `telnet.c` are left out of the daemon build.
+   - [x] `tools/check_daemon_link.sh` runs after every daemon link and
+     fails on reachable Dialog, Window, Menu, TextEdit and font calls,
+     Standard File and Navigation Services. It also prints the stub
+     surface.
+   - [ ] A Startup Items alias of its own (`DAEMON_STARTITEM` 1), once
+     MACTEST.md M4.6 and M4.7 have passed.
 
-5. **One owner of the sshd files.** Once a daemon is installed (a marker in
-   the settings file) or running, the terminal skips `startitem_create`,
-   `apply_setup`, the log and activity trims, settings rewrites and the
-   seed save. Without this, opening an older or current SevenTTY once
-   points the startup item back at the terminal and silently undoes the
-   split.
+5. **One owner of the sshd files.** Once a daemon is installed (a marker
+   file, `SevenTTY sshd daemon`, which older versions never touch, unlike a
+   line in the settings file) or running, the terminal skips
+   `startitem_create`, `apply_setup`, the log and activity trims, settings
+   rewrites and the seed save. Without this, opening an older or current
+   SevenTTY once points the startup item back at the terminal and silently
+   undoes the split.
+   - [x] The minimum, with step 4: `sshd_daemon_present()`, the marker,
+     `files_owned()`, and changing `sshd` subcommands refused in the
+     terminal while the daemon runs; `sshd daemon [forget]`.
+   - [ ] Older terminals still repoint an alias named `SevenTTY sshd` and
+     take the server back after a handover; the daemon's own alias has
+     another name.
 
 6. **Terminal to daemon control.** `sshd ...` typed in the terminal is sent
    as an Apple event with a protocol version field. The daemon queues it
@@ -227,4 +252,13 @@ Interfaces) and a test on a Mac before the next one starts.
 - Partition size under load.
 - Boot timing of Open Transport for a Startup Items daemon.
 - Sender address of local Apple events on 8.6 to 9.2.
-- Whether `-Wl,-gc-sections` hides undefined references in the daemon link.
+- Whether `ssh` to 127.0.0.1 (OT loopback) works on 8.6 to 9.2, so the
+  terminal can control the daemon without Apple events (step 6).
+- Whether `nmResp` -1 removes a note cleanly on 8.6 to 9.2.
+
+Answered: `-Wl,-gc-sections` does not hide undefined references. A test
+link of the daemon's objects gives the same undefined list with and without
+it (25 symbols after step 3 without the stubs, none with them), so the
+linker reports every missing function that code reachable from `main`
+calls. It does drop Toolbox glue nobody calls, which is what
+`tools/check_daemon_link.sh` relies on.
