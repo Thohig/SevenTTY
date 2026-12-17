@@ -1,126 +1,83 @@
-SevenTTY
-========
-SSH client, local shell, and terminal emulator for classic Mac OS 7/8/9.
+SevenTTYd
+=========
+An SSH server for classic Mac OS 9 on PowerPC. It runs as a background-only
+application: no windows, no menu bar, nothing to quit by accident. You `ssh`
+into the Mac and get a shell with file commands, file transfer and a test
+bench.
 
-A fork of [ssheven](https://github.com/cy384/ssheven) by cy384, expanded into a full-featured terminal environment.
+Version 2.0.0. For home networks only: never expose it to the internet. To
+reach a Mac behind NAT, use the relay (`tools/relay.py`) or a VPN.
+Experimental: test it on a Mac you can afford to restart.
 
-> **Branch `sshd-server`:** this fork of [LXXero/SevenTTY](https://github.com/LXXero/SevenTTY)
-> adds an SSH *server* (`sshd`), so you can ssh into a Mac running Mac OS 9, plus an outgoing
-> relay link for reaching a Mac behind NAT (`tools/relay.py`) and a test-bench shell (file
-> transfer, `run`/`quit`, screenshots, hardware access). See **[SSHD.md](SSHD.md)** for setup and
-> usage, `CLAUDE.md` for the architecture, [DAEMON.md](DAEMON.md) for the background-only
-> sshd (plan and status) and [MACTEST.md](MACTEST.md) for the checklist of tests on a real
-> Mac. For home networks only: never expose it to the internet. Maintained, but
-> experimental: test it on a Mac you can afford to restart. None of the work since
-> v1.2.0-sshd (version 1.2.1 and the background sshd) has run on a real Mac yet. The
-> rest of this README is upstream's and covers the client.
+**[SSHD.md](SSHD.md)** has setup and usage, [MACTEST.md](MACTEST.md) the
+checklist of tests on a real Mac, `CLAUDE.md` the architecture.
 
-differences from upstream
--------------------------
-This branch is upstream's v1.2.0 (`dfda5ee`, the latest upstream commit) plus the
-changes below. The client works as upstream's, with fixes: exit statuses for scp
-and nc, and prompts that go to the ssh client when a command runs over ssh.
+origin
+------
+SevenTTYd comes from [SevenTTY](https://github.com/LXXero/SevenTTY) by LXXero,
+an SSH client, local shell and terminal for classic Mac OS, which is itself a
+fork of [ssheven](https://github.com/cy384/ssheven) by cy384. SevenTTYd keeps
+SevenTTY's local shell and runs it for ssh clients. The terminal, the ssh,
+scp and telnet clients, https in `wget`, `md5sum` and `sha1sum` are gone,
+and with them libvterm, libssh2 and mbedtls.
 
-| | upstream v1.2.0 | this fork (`sshd-server`) |
-|---|---|---|
-| Version | 1.2.0 | 1.2.1 |
-| Builds | 68K, PPC and fat | PPC only (the 68K code is still there, but untested) |
-| SSH client, telnet, nc, FTP, wget, scp | yes | same, plus exit statuses and prompts over ssh |
-| Local shell | about 75 commands | about 115 commands |
-| SSH server (`sshd`) | no | yes: ed25519 keys, curve25519, chacha20-poly1305, Argon2id password hash |
-| Background-only sshd (`SevenTTYd`, creator `S7sd`, PPC only) | no | experimental, built alongside SevenTTY, untested on a Mac; see SSHD.md, "Background sshd", and DAEMON.md |
-| Prompts over ssh (scp and ftp passwords, new host keys) | dialogs at the Mac | asked in the ssh client's terminal; `ssh` and `telnet` are refused over ssh |
-| Commands over ssh without a tab | no | `sshd exec headless on` (off by default) |
-| Relay for a Mac behind NAT | no | `tools/relay.py` |
-| Test bench (run/quit, screenshots, AppleScript, mouse and keys, `peek`/`poke`, `pcicfg`) | no | yes |
-| File transfer over ssh (MacBinary, BinHex, `rx`/`tx`) | no | yes |
-| Listens on the network | no | port 22 while `sshd` runs (home network or VPN only) |
-| Automated tests | no | host tests, fuzzing with sanitizers, GitHub Actions |
-| Submodule URLs | ssh (needs a GitHub key) | https |
-
-To build this branch, fetch the submodules with
-`git submodule update --init --recursive` (mbedtls has one of its own), and use a
-Retro68 built with Apple's Universal Interfaces; see `CLAUDE.md`.
-
-![SevenTTY screenshot](screenshot.png)
+The terminal with the same server built in (version 1.2.x) lives on the
+branch `sshd-server` of this repository.
 
 features
 --------
-* **Multi-window**: Cmd+N opens independent windows, each with their own tabs
-* **Tabbed sessions**: Cmd+T for local shell tabs, Cmd+S for SSH tabs, Cmd+1-8 to switch
-* **Local shell**: built-in command interpreter with 30+ commands
-  * File operations: `ls`, `cd`, `cat`, `cp`, `mv`, `rm`, `mkdir`, `touch`, and more
-  * System info: `ps`, `free [-h]`, `df [-m|-h]`, `uname`, `date`
-  * Mac-specific: `getinfo`, `chown`, `settype`, `setcreator`, `chmod`, `label`
-  * Tab completion, command history (up/down arrows), colorized `ls` output
-* **SSH client**: password and public key authentication, known hosts verification
-* **Scrollback**: Shift+Page Up/Down to scroll through history (100 lines per session)
-* **Copy/paste**: mouse text selection with Cmd+C/V
-* **Telnet & raw TCP**: `telnet host [port]` opens in a new tab; `nc host port` for raw TCP inline
-* **FTP client**: `ftp get user@host:/path`, `ftp put user@host:/path file`, `ftp ls user@host:/path` — PASV mode, progress bar, glob uploads
-* **SCP file transfer**: `scp get host:/path`, `scp put host:/path file` — password and key auth
-* **wget**: `wget http://...` and `wget ftp://...` — one-shot file downloads with progress
-* **256-color & true-color**: xterm-256color with RGB support via Color QuickDraw, bold, italic, underline, reverse video
-* **Symbol font**: custom bitmap font for box drawing, block elements, shading, and geometric shapes — seamless rendering at all font sizes
-* **Color themes**: load iTerm2-compatible `.sttheme` files, or use built-in Dark (Tango) and Light palettes
-* **Configurable**: font size, display mode (color/monochrome), foreground/background colors, prompt color, terminal type string
+* **SSH server**: ed25519 keys and passwords (Argon2id hash on disk),
+  curve25519-sha256 with strict kex, ssh-ed25519 host key,
+  chacha20-poly1305. Its own engine in `sshd-core/` (Monocypher and its own
+  SHA-256), tested on the host with sanitizers and a fuzzer.
+* **Shell**: SevenTTY's local shell over ssh, interactive or one command per
+  `ssh` call: `ls`, `cd`, `cat`, `cp`, `mv`, `rm`, `grep`, `ps`, `free`,
+  `df`, `getinfo`, `settype`, `setcreator` and many more; history, tab
+  completion, `;`, `&&` and `||`.
+* **File transfer over ssh**: `rx` and `tx` (stdin and stdout), MacBinary
+  (`macbin`, `unbin`) and BinHex (`debinhex`).
+* **Network clients**: `ftp`, `wget` (http and ftp, no https), `nc`.
+* **Test bench**: `run` and `quit` applications, `screenshot`, AppleScript
+  (`osa`), mouse and keys (`mouse`, `click`, `drag`, `key`), `peek`/`poke`,
+  `pcicfg`, resources (`rlist`, `rget`), `lastrun` (how the previous run
+  ended). Hardware writes are off unless turned on with `sshd hw on`, and
+  never allowed through the relay.
+* **Relay**: an outgoing link to `tools/relay.py`, for a Mac behind NAT.
+* **Startup**: an alias in Startup Items starts it at boot. It retries
+  port 22 for 2 minutes, and restarts a server that did not come up for
+  10 minutes after launch.
+* **Updates over ssh**: a new copy is sent with `unbin` and takes over
+  from the old one (`sshd handover`).
+* **Notes at the Mac**: problems, and the host key at the first install,
+  appear as Notification Manager alerts.
 
 system requirements
 -------------------
-* **CPU**: any PPC processor, or at least a 68030 (68040 strongly recommended)
-* **RAM**: 2 MB
-* **Disk**: fits on a floppy
-* **System**: 7.1 or later (versions below 7.5 require the Thread Manager extension)
-* **Network**: Open Transport required for SSH (local shell works without it)
-* **Background sshd (this fork)**: PPC only, 2.5 MB partition (3 MB preferred), Open Transport and Thread Manager
-
-keyboard shortcuts
-------------------
-| Shortcut | Action |
-|----------|--------|
-| Cmd+N | New window |
-| Cmd+T | New local shell tab |
-| Cmd+S | New SSH tab |
-| Cmd+W | Close tab/window |
-| Cmd+D | Disconnect SSH / close tab / quit |
-| Cmd+K | Connect (SSH) |
-| Cmd+1-8 | Switch tabs |
-| Cmd+C/V | Copy/paste |
-| Shift+PgUp/PgDn | Scroll through history |
-
-color themes
-------------
-SevenTTY supports custom color palettes via `.sttheme` files (16 ANSI colors plus background, foreground, and cursor). Use the **Preferences → Theme...** button to load a theme, or select the built-in **Dark** (Tango palette) or **Light** modes.
-
-To convert an iTerm2 color scheme:
-
-```bash
-python3 tools/itermcolors2sttheme.py MyTheme.itermcolors > MyTheme.sttheme
-```
-
-Copy the `.sttheme` file to your Mac and load it from the preferences dialog. The theme persists across launches.
-
-Hundreds of iTerm2 themes are available at [iterm2colorschemes.com](https://iterm2colorschemes.com/).
+* **CPU**: PowerPC (there is no 68K build)
+* **System**: Mac OS 9, with Open Transport and the Thread Manager
+* **Memory**: 3 MB partition preferred, 2.5 MB minimum (not yet measured
+  under load)
+* **Network**: a home network or a VPN
 
 build
 -----
-Requires [Retro68](https://github.com/autc04/Retro68/) with Universal Headers and cmake.
-
-Dependencies (mbedtls, libssh2, libvterm) are pulled in as submodules and built automatically.
-
-This fork builds PPC only:
+Requires [Retro68](https://github.com/autc04/Retro68/) built with Apple's
+Universal Interfaces (the free Multiversal headers lack `Threads.h`,
+`Folders.h` and others), and cmake. There are no submodules.
 
 ```bash
 RETRO68_PATH=/path/to/Retro68-build ./build-ppc.bash
 ```
 
-`build-ppc.bash` deletes and rebuilds `build-ppc/`, which holds both
-applications, `SevenTTY` and the background sshd `SevenTTYd`. It checks both
-with `tools/check_no_setup_block.sh` and `tools/check_host_paths.sh` and prints
-both sha256 sums. Use `--strict` for a build you publish: it checks host paths
-without `tools/host_paths_allow.txt`. Every daemon link also runs
-`tools/check_daemon_link.sh`, which fails on dialog, window or menu calls and on
-undefined symbols. By hand:
+`build-ppc.bash` deletes and rebuilds `build-ppc/`, which then holds
+`SevenTTYd.bin` (MacBinary), `SevenTTYd.dsk` (HFS disk image) and
+`SevenTTYd.APPL`. It checks the build with `tools/check_no_setup_block.sh`
+and `tools/check_host_paths.sh` and prints the sha256 sum. Use `--strict`
+for a build you publish: it checks host paths without
+`tools/host_paths_allow.txt`, which needs a toolchain built under a folder
+that names no user (see `CLAUDE.md`). Every link also runs
+`tools/check_daemon_link.sh`, which fails on dialog, window or menu calls
+and on undefined symbols. By hand:
 
 ```bash
 mkdir build-ppc && cd build-ppc
@@ -128,16 +85,52 @@ cmake .. -DCMAKE_TOOLCHAIN_FILE=/path/to/Retro68-build/toolchain/powerpc-apple-m
 cmake --build . --parallel
 ```
 
-This builds both applications but skips the release checks: run
-`tools/check_no_setup_block.sh` and `tools/check_host_paths.sh` (without
-`--allow`) on both `.bin` files before you hand a build out.
+This skips the release checks: run `tools/check_no_setup_block.sh` and
+`tools/check_host_paths.sh` (without `--allow`) on the `.bin` before you
+hand a build out.
 
-The 68K build (`retro68.toolchain.cmake` from the `m68k-apple-macos` folder)
-and the fat binary from `build-fat.bash` (both toolchains, `RETRO68_PATH` set)
-are upstream's and untested here.
+install
+-------
+There is nothing to type at the Mac. The first install is a copy of the
+build with a setup block: it adds your key, mixes in a fresh random seed
+(so the Mac can make its host key), turns on sshd and its startup item,
+and reports the Mac's address and host key to your computer.
+
+```bash
+python3 -I tools/setup_block.py add build-ppc/SevenTTYd.bin SevenTTYd-setup.bin \
+    --key ~/.ssh/id_ed25519.pub --hello <your computer's IPv4>:8001
+python3 -I tools/setup_block.py wait-hello --port 8001 --known-hosts ~/.ssh/known_hosts
+```
+
+Copy `SevenTTYd-setup.bin` to the Mac, unpack it with StuffIt Expander and
+open it while `wait-hello` runs. The Mac shows the host key fingerprint in a note; compare it with the
+one `wait-hello` prints. Then `ssh mac@<address>` works with your key. A
+file with a setup block lets anyone who launches it in, so keep it to
+yourself and delete it after the install. Details, other options, updates
+and recovery: [SSHD.md](SSHD.md).
+
+status
+------
+The server engine comes from SevenTTY v1.2.0-sshd, which was tested on
+Mac OS 9.2. SevenTTYd 2.0.0 itself has not run on a Mac yet. Open until it
+has (MACTEST.md):
+
+* the partition size under load (an Argon2 login plus a transfer);
+* how long Open Transport takes to come up when SevenTTYd starts from
+  Startup Items;
+* the delay of a first answer while idle (8 ticks between events);
+* whether a note goes away cleanly after its alert (`nmResp` -1);
+* the move from an older SevenTTY with its own sshd: when that copy held
+  port 22 (and no other SevenTTYd runs), SevenTTYd asks it to quit once it
+  is reachable itself, and it replaces the old `SevenTTY sshd` alias in
+  Startup Items.
+
+Classic Mac OS has no memory protection: a crash in a test-bench command
+takes sshd down, often the whole Mac.
 
 license
 -------
 Licensed under the BSD 2 clause license, see `LICENSE` file.
 
-Based on ssheven by [cy384](https://github.com/cy384/ssheven).
+Based on SevenTTY by [LXXero](https://github.com/LXXero/SevenTTY) and
+ssheven by [cy384](https://github.com/cy384/ssheven).

@@ -1,6 +1,7 @@
 # sshd-core
 
-Tiny portable SSH-2 server engine used by SevenTTY's `sshd` command.
+Tiny portable SSH-2 server engine of SevenTTYd, the background sshd for
+classic Mac OS.
 
 - kex: curve25519-sha256 (+ strict kex), host key: ssh-ed25519,
   cipher: chacha20-poly1305@openssh.com, auth: password / ssh-ed25519 keys
