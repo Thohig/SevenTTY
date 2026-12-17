@@ -23,6 +23,8 @@ relay_proto.c
 relay_proto.h
 setup_parse.c
 setup_parse.h
+selftest.c
+selftest.h
 nc.c
 nc.h
 input.c

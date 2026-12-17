@@ -76,4 +76,8 @@ t "$O/t" unit
 step "setup block reader"
 $C -o "$O/t" tools/test_setup_parse.c setup_parse.c cfg_file.c sshd-core/pwhash.c sshd-core/monocypher.c
 t "$O/t"
+step "selftest (as sshd selftest on the Mac)"
+$C -o "$O/t" tools/test_selftest.c selftest.c relay_proto.c cfg_file.c net_parse.c shell_parse.c \
+  sshd-core/sha256.c sshd-core/pwhash.c sshd-core/monocypher.c sshd-core/monocypher-ed25519.c
+t "$O/t"
 echo "all unit tests passed"

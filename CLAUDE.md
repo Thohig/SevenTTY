@@ -50,7 +50,14 @@ PowerPC only: `CMakeLists.txt` stops with an error for any other toolchain.
 `build-ppc.bash` requires `RETRO68_PATH`, deletes and rebuilds
 `build-ppc/`, runs `tools/check_no_setup_block.sh` and
 `tools/check_host_paths.sh` (with `tools/host_paths_allow.txt`; `--strict`
-without it) on `SevenTTYd.bin` and prints its sha256 sum.
+without it) on `SevenTTYd.bin` and prints its sha256 sum. It builds with
+`-DSEVENTTY_STACK_REPORT=ON` (`-fstack-usage -fcallgraph-info=su`, same
+code), fails on any compiler warning (`build-ppc/build.log`), then runs
+`tools/stack_report.py` (deepest stack per thread against its stack size,
+16 KB margin) and `tools/mem_report.sh` (code, data and a busy heap
+against `DAEMON_MINIMUM_PARTITION`); either fails the build. A new pointer
+call (callback) must be added to `INDIRECT` in `stack_report.py`, or it is
+counted as the deepest function and reported.
 
 ```bash
 RETRO68_PATH=~/Retro68-build ./build-ppc.bash
@@ -119,7 +126,7 @@ on such a file; `build-ppc.bash` runs it on its output. Run it, and
 | `constants.r` | ~40 | Shared by C and Rez: version, `DAEMON_CREATOR`, `DAEMON_*_PARTITION`, `NC_BUFFER_SIZE`, thread stack sizes, `APP_ICON` |
 | `app.h` | ~110 | `struct session`, `sessions[]`, `exit_requested`, the enums, and the session slot functions of `session.c` |
 | `session.c` | ~280 | Session slots: `sessions[]`, `exit_requested`, `init_session`, `find_free_session_slot`, thread reaping, `session_teardown()` (worker wait, free), `new_headless_session(history)`, `end_session()` |
-| `shell.c` | ~13900 | The shell of every login: many commands (ls, cd, cat, cp, mv, rm, mkdir, ps, free, df, etc.), wildcards, `;`/`&&`/`\|\|` lists, tab completion, history, ftp client, wget (http and ftp), nc, hashes (sha256sum, sha512sum, crc32), test-bench commands (peek/poke, pcicfg, membuf, rlist, osa, ...), `printf_s`, `shell_read_line` |
+| `shell.c` | ~13450 | The shell of every login: many commands (ls, cd, cat, cp, mv, rm, mkdir, ps, free, df, etc.), wildcards, `;`/`&&`/`\|\|` lists, tab completion, history, ftp client, wget (http and ftp), nc, hashes (sha256sum, sha512sum, crc32), test-bench commands (peek/poke, pcicfg, membuf, rlist, osa, ...), `printf_s`, `shell_read_line` |
 | `shell.h` | ~65 | Shell interface for `sshd_mac.c`, `nc.c`, `session.c` and `daemon_main.c` |
 | `sshd_mac.c` | ~3100 | sshd on Mac OS: Open Transport listener, server thread, headless login sessions, `sshd` command, settings and keys, setup block, relay link, handover, migration from an old SevenTTY, startup item, activity file, relay icon, boot retries |
 | `sshd_mac.h` | ~50 | sshd interface for the shell, `session.c` and `daemon_main.c` |
@@ -132,18 +139,28 @@ on such a file; `build-ppc.bash` runs it on its output. Run it, and
 | `nc.c`, `nc.h` | ~540, ~10 | nc (raw TCP) for the shell: OT connection with a connect deadline, read thread, `lf_to_crlf`, `nc_raw_read` |
 | `input.c` | ~280 | Synthetic mouse/keyboard (`mouse`, `click`, `drag`, `key`): a step script run by a Time Manager task, so a press is released even while the front app tracks the mouse. Moves via `CursorDeviceMoveTo` (Menu Manager tracking ignores the low-memory globals alone; needs `CursorDevicesGlue`), buttons via `MBState` + `PPostEvent` with our own where/modifiers |
 | `runlog.c` | ~300 | Run log `SevenTTY sshd run log` with BEGIN/END lines and crash analysis (`lastrun`) |
+| `shell_parse.c`, `shell_parse.h` | ~240, ~50 | The shell's parsers: arguments and quotes (`sp_parse_args`), wildcards (`sp_glob_match`, linear), `;`/`&&`/`\|\|` lists (`sp_chain_next`), `$?` and `$membuf...` (`sp_expand_vars`, with a lookup callback), numbers and sizes, `sym+off` addresses; no Toolbox calls, host test `tools/test_shell_parse.c` |
+| `net_parse.c`, `net_parse.h` | ~330, ~70 | wget and ftp: HTTP status, headers, Content-Length, redirects, the download name (`np_download_name`, `np_hfs_name`: no `:`, no leading `.`, 31 characters), PASV, ftp URLs and replies; no Toolbox calls, host test and fuzzer `tools/test_net_parse.c` |
+| `relay_proto.c`, `relay_proto.h` | ~75, ~60 | The Mac's side of the relay handshake and keepalives (`rp_byte`), `hmac_sha256`; `relay_poll()` in `sshd_mac.c` does the OT part. Tested against the real `tools/relay.py` by `tools/test_relay.sh` |
+| `setup_parse.c`, `setup_parse.h` | ~80, ~45 | The setup block: finding it (`sb_find`) and its lines (`sb_parse`); `apply_setup()` in `sshd_mac.c` applies them. `tools/test_setup_block.py` checks it reads every line `setup_block.py` writes |
+| `selftest.c`, `selftest.h` | ~260, ~20 | `sshd selftest`: known-answer tests (FIPS 180-2, RFC 4231, 7748, 8032, 8439, 9106, the pwhash line, settings round trip, parsers) on the Mac's own build; also `tools/test_selftest.c` and the big-endian CI run |
 | `lineprompt.c`, `lineprompt.h` | ~105, ~30 | Line editor for prompts read from an ssh client (passwords, yes/no): Return/Enter, Ctrl-C/Esc, backspace, Ctrl-U, no echo for secrets. No Toolbox calls; host test in `tools/test_lineprompt.c` |
 | `macbinary.c`, `binhex.c`, `rsrcfork.c` | ~105-220 | MacBinary, BinHex 4.0 and resource fork parsers (host tests in `tools/test_*.c`) |
 | `CMakeLists.txt` | ~40 | The one target `SevenTTYd`, `-ffile-prefix-map`, the POST_BUILD link check |
-| `build-ppc.bash` | ~50 | Clean PPC build, setup block and host path checks, sha256 |
+| `build-ppc.bash` | ~60 | Clean PPC build that fails on warnings, stack and memory reports, setup block and host path checks, sha256 |
+| `tools/stack_report.py`, `tools/mem_report.sh` | ~250, ~50 | Stack depth per thread from GCC's call graphs (`INDIRECT` maps pointer calls to their targets) and the memory estimate; run by `build-ppc.bash` |
 | `tools/check_no_setup_block.sh` | ~20 | Exit status 1 if a file carries a setup block |
 | `tools/check_no_dialogs.sh`, `tools/daemon_sources.txt` | ~40, ~40 | Exit status 1 if a file in the list calls the Dialog Manager, TEInit, an alert, Standard File or Navigation Services (CI). The list names every file the program compiles: add each new one |
 | `tools/check_daemon_link.sh` | ~80 | After each link (CMake POST_BUILD): exit status 1 if the linked xcoff holds Dialog, Window, Menu, TextEdit or font glue, Standard File or Navigation Services, or leaves a symbol undefined that no import library in the toolchain's `powerpc-apple-macos/lib` provides (a few Retro68 runtime names are allowed; skipped without that folder). CI tests it with a stand-in nm and toolchain folder |
 | `tools/check_host_paths.sh` | ~50 | Exit status 1 if a file holds a home folder path of the build host; `--allow tools/host_paths_allow.txt` accepts the toolchain's newlib paths |
 | `tools/host_paths_allow.txt` | ~10 | Newlib paths `tools/check_host_paths.sh --allow` accepts in development builds |
-| `tools/setup_block.py` | ~340 | Writes a setup block into a copy of `SevenTTYd.bin`; receives the first-install hello (Python 3, stdlib). Its block format must match `apply_setup()` in `sshd_mac.c`; tests in `tools/test_setup_block.py` |
-| `tools/relay.py` | ~230 | Relay server for `sshd relay` (Python 3, asyncio); its protocol must match `relay_poll()` in `sshd_mac.c` |
-| `.github/workflows/host-tests.yml` | ~140 | CI: the engine and parser host tests below (plus `-Wall -Wextra -Werror` on `sshd.c` and `pwhash.c`), the check scripts with stand-ins, `tools/test_setup_block.py` and a compile of `tools/relay.py`, on every push |
+| `tools/setup_block.py` | ~340 | Writes a setup block into a copy of `SevenTTYd.bin`; receives the first-install hello (Python 3, stdlib). Its block format must match `setup_parse.c`; tests in `tools/test_setup_block.py` (with `tools/test_setup_parse.c`, both sides) |
+| `tools/relay.py` | ~230 | Relay server for `sshd relay` (Python 3, asyncio); its protocol must match `relay_proto.c` (`tools/test_relay.sh` runs both) |
+| `tools/run_unit_tests.sh` | ~80 | Builds and runs every unit test with `$CC` and `$RUN`; CI runs it as big-endian PowerPC Linux binaries under qemu-user |
+| `tools/test_openssh.sh` | ~110 | The engine (`sshd-core/test_linux.c`) against the OpenSSH client: logins, refusals, exec, 300 KB out, 4 MB in with rekeying, an aborted transfer |
+| `tools/mactest.sh` | ~150 | The checks of `MACTEST.md` that need no one at the Mac, over ssh, PASS/FAIL (`sshd selftest` first) |
+| `.github/workflows/host-tests.yml` | ~250 | CI on every push: the host tests below with sanitizers and `-Werror` (the portable files also as C89), the relay and setup block against the Python tools, the OpenSSH test, the big-endian run, clang's static analyzer (any finding fails), the check scripts with stand-ins |
+| `.github/workflows/fuzz-nightly.yml` | ~60 | Nightly (and by hand): four shards of a million engine connections and 20 million parser inputs, new seeds per run; GitHub stops scheduled runs after 60 days without a push |
 | `SSHD.md` | | User documentation. Update it with any change to `sshd` commands or the relay |
 | `MACTEST.md` | | Checklist of tests on a real Mac: steps and expected results only, no results or machine details |
 | `README.md` | | Project overview, build, history |
@@ -350,8 +367,8 @@ cc -g -fsanitize=address,undefined -o /tmp/test_pwhash test_pwhash.c pwhash.c mo
 cc -O2 -o /tmp/test_sshd test_linux.c sshd.c sha256.c monocypher.c monocypher-ed25519.c   # OpenSSH test server, 127.0.0.1:2222
 ```
 
-If port 2222 is taken (an emulator's port forward, say), change the port in a
-copy of `test_linux.c`. The test server writes `hostkey.seed` in
+If port 2222 is taken (an emulator's port forward, say), set another with
+`SSHD_TEST_PORT` (`tools/test_openssh.sh` picks a free one). The test server writes `hostkey.seed` in
 the current folder. Check rekeying with `ssh -o RekeyLimit=16K ... sink`.
 
 ## Sessions and the shell
@@ -471,7 +488,9 @@ All constants live in `constants.r` (shared by C code and Rez resources):
 Nothing has been tested on a real Mac yet; `MACTEST.md` lists the tests.
 
 - Partition: 3 MB preferred, 2.5 MB minimum (`DAEMON_*_PARTITION`), a
-  first guess. Measure with `free` during Argon2 logins and a transfer.
+  first guess. Measure with `free` during Argon2 logins and a transfer
+  (`sshd selftest` and `tools/mactest.sh` print free memory and the time
+  of a password check).
 - Idle latency: the loop sleeps 8 ticks when idle, so an idle login waits
   up to that long for its first answer. An OT notifier with
   `WakeUpProcess` is left until this is measured.

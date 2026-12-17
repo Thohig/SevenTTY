@@ -110,6 +110,7 @@ other unknown form prints the usage (exit status 2).
 | `sshd note [-ok\|-warn\|-fail] <text>` | A line of its own in the activity file, for scripts |
 | `sshd activity [summary] [YYYY-MM-DD]` | What sshd did that day (default today) |
 | `sshd log [on\|off]` | Show the end of the debug log, or turn it on or off (default on) |
+| `sshd selftest` | Known-answer tests of the crypto (SHA-256, HMAC, X25519, Ed25519, ChaCha20-Poly1305, Argon2id) and parsers as built for this Mac; prints free memory and how long a password check takes. Status 1 if a test fails |
 
 `sshd hw on|off` works only in a direct login, never through the relay.
 Even with `hw on`, a write is allowed only from a private address

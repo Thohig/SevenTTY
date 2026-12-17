@@ -14,6 +14,24 @@ your own. `<Preferences>` is the path of the Mac's Preferences folder
 (for example `"Macintosh HD:System Folder:Preferences"`; `df` lists the
 disk's name).
 
+## Smoke test (first thing on a new build or Mac)
+
+After the install line (below), from the host:
+
+```bash
+sh tools/mactest.sh mac --bin build-ppc/SevenTTYd.bin
+MACTEST_PW=<pw> sh tools/mactest.sh mac --password   # with a password set
+```
+
+It runs `sshd selftest` (known-answer tests of the crypto and parsers on
+the Mac's own CPU and byte order: a FAIL there explains logins that never
+work) and the checks of this file that need no one at the Mac: exec and
+exit status, removed commands, wget https, notes and activity, the install
+path, password logins, a quick reconnect and 30 execs in a row, with free
+memory before and after and the times. Each line is PASS or FAIL; it exits
+1 if any failed. Its numbers go into your notes like the rest. The
+sections below still hold every step it does not cover.
+
 ## Common routines
 
 **Install line.** Every test that installs a build over ssh uses one exec

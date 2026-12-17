@@ -61,6 +61,7 @@ INDIRECT = [
     ("derive", r"pw_yield"),
     ("keydec_byte", r"shell_unicode_to_macroman"),
     ("act_day_lines", r"act_out_line"),
+    ("selftest_run", r"selftest_out"),
     ("put_byte", r"hqx_on_.*"),
     ("sp_expand_vars", r"expand_var"),
     ("hw_exception", None),

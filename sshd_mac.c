@@ -47,6 +47,7 @@
 #include "keydecode.h"
 #include "relay_proto.h"
 #include "setup_parse.h"
+#include "selftest.h"
 #include "daemon.h"
 
 #define TX_SIZE      65536u   /* encrypted bytes waiting for OTSnd */
@@ -2677,7 +2678,50 @@ static void usage(int idx)
 	         "       sshd relay on | off [-f] | forget   use the saved relay / pause it / delete it\r\n"
 	         "       sshd seed <text>        mix extra randomness into the pool\r\n"
 	         "       sshd hostkey            show the public host key\r\n"
-	         "       sshd log [on|off]       show the end of the debug log / turn it on or off\r\n");
+	         "       sshd log [on|off]       show the end of the debug log / turn it on or off\r\n"
+	         "       sshd selftest           known-answer tests of the crypto and parsers here\r\n");
+}
+
+static void selftest_out(void* ctx, const char* text)
+{
+	int idx = *(int*)ctx;
+	out(idx, text);
+	out(idx, "\r\n");
+}
+
+/* sshd selftest: the crypto and parsers on this Mac's compiler output,
+   CPU and byte order; also how long a password check takes and the
+   free memory, for the partition size (exit status 1 on a failure) */
+static void selftest_cmd(int idx)
+{
+	static const uint8_t salt[PWHASH_SALT] = { 0 };
+	char line[120];
+	Ptr work = NewPtr((Size)selftest_work_size());
+	int fails;
+	long t0, ticks;
+	pwhash h;
+
+	sprintf(line, "SevenTTYd %s, free %ld KB, largest block %ld KB\r\n", APP_VERSION,
+	        (long)FreeMem() / 1024, (long)MaxBlock() / 1024);
+	out(idx, line);
+	fails = selftest_run(selftest_out, &idx, work);
+	if (work)
+	{
+		h.blocks = PWHASH_BLOCKS;
+		h.passes = PWHASH_PASSES;
+		t0 = TickCount();
+		pwhash_set(&h, "selftest", salt, work, pw_yield);
+		ticks = TickCount() - t0;
+		sprintf(line, "time a password check takes: %ld ms\r\n", ticks * 1000L / 60);
+		out(idx, line);
+		DisposePtr(work);
+	}
+	if (fails)
+	{
+		sprintf(line, "selftest: %d FAILED\r\n", fails);
+		fail(idx, line);
+	}
+	else out(idx, "selftest: all passed\r\n");
 }
 
 /* nothing at the Mac can start sshd again: only a launch of SevenTTYd
@@ -3026,5 +3070,6 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		out(idx, line);
 		out(idx, "\r\n");
 	}
+	else if (strcmp(sub, "selftest") == 0 && argc == 2) selftest_cmd(idx);
 	else { usage(idx); shell_set_status(idx, 2); }
 }
