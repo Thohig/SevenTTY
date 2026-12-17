@@ -8,8 +8,8 @@ daemon, `SevenTTYd`, which makes no startup item yet (`DAEMON_STARTITEM`
 daemon through `ssh` to 127.0.0.1 instead of Apple events, which is still
 untested. Of step 8 the activity view from the file is built; the server
 stays in the terminal until the daemon has proven itself (MACTEST.md M5,
-then two weeks without an unclean `lastrun`); the removal waits on the
-branch `terminal-without-sshd`.
+then two weeks without an unclean `lastrun`); the removal waits on a
+branch, `terminal-without-sshd`, not yet published or merged.
 
 ## Goal
 
@@ -195,16 +195,23 @@ Interfaces) and a test on a Mac before the next one starts.
      `window_for_session`, `find_window_context`, `active_session_global`,
      `new_session`, `close_session`, `close_window`,
      `hide_window_of_session`, `window_end_session`, `draw_screen`,
-     `draw_tab_bar`, `ssh_disconnect`, the four dialogs (0, cancel) and
-     `printf_i` (to the sshd log). `printf_s` moved to `shell.c`. In
+     `draw_tab_bar`, `ssh_disconnect`, the four dialogs (0, cancel),
+     `save_prefs` (a no-op: the daemon never writes the terminal's
+     preferences file; only net.c's `read_thread`, which the daemon never
+     starts, calls it) and `printf_i` (to the sshd log). `printf_s` moved to `shell.c`. In
      `sshd_mac.c`, `SSHD_DAEMON` opens logins without a tab, writes the
      activity to the file only, and names the startup item `SevenTTY sshd
      daemon`; the run log is `SevenTTY sshd run log`. The menu calls in
      `net.c` and `telnet.c` are left out of the daemon build.
    - [x] `tools/check_daemon_link.sh` runs after every daemon link and
      fails on reachable Dialog, Window, Menu, TextEdit and font calls,
-     Standard File and Navigation Services. It also prints the stub
-     surface.
+     Standard File and Navigation Services. It also fails on a symbol the
+     link leaves undefined that no import library in the toolchain's
+     `powerpc-apple-macos/lib` provides (the XCOFF link accepts it, MakePEF
+     drops it, a call crashes the Mac), apart from a few Retro68 runtime
+     names every build has; without that folder this part is skipped. CI
+     tests both parts with a stand-in nm and toolchain folder. It also
+     prints the stub surface.
    - [ ] A Startup Items alias of its own (`DAEMON_STARTITEM` 1), once
      MACTEST.md M4.6 and M4.7 have passed.
 
@@ -292,9 +299,10 @@ Interfaces) and a test on a Mac before the next one starts.
    - [ ] The server out of the terminal: only after two weeks on every
      Mac without an unclean `lastrun` in the daemon and at least one
      handover between daemons, with `SevenTTY-good` kept as the fallback.
-     The work is done and waits, unmerged, on the local branch
+     The work is done and waits, not yet published or merged, on a branch
      `terminal-without-sshd` (shared `sshd_config.c` and `sshd_files.c`,
-     the terminal's `sshd_ctl.c` and `sshd_stub.c`, MACTEST.md M6) until
+     the terminal's `sshd_ctl.c` and `sshd_stub.c`, and its own tests, M6
+     in that branch's MACTEST.md) until
      the daemon has met that criterion. It also needs the daemon's own
      startup item (`DAEMON_STARTITEM` 1): without a server in the
      terminal, the old `SevenTTY sshd` alias brings sshd back after a
@@ -321,9 +329,11 @@ Interfaces) and a test on a Mac before the next one starts.
   in the reply) on 8.6 to 9.2: the legacy quit of step 7 depends on it.
   If it does not, an older terminal is not quit and must be quit by hand.
 
-Answered: `-Wl,-gc-sections` does not hide undefined references. A test
-link of the daemon's objects gives the same undefined list with and without
-it (25 symbols after step 3 without the stubs, none with them), so the
-linker reports every missing function that code reachable from `main`
-calls. It does drop Toolbox glue nobody calls, which is what
-`tools/check_daemon_link.sh` relies on.
+Answered: the XCOFF link does not fail on an undefined symbol, with or
+without `-Wl,-gc-sections`: it accepts it, and MakePEF drops it, so a call
+to it would crash the Mac. A test link after step 3 left 25 undefined
+without the stubs; `save_prefs` was found undefined later.
+`tools/check_daemon_link.sh` therefore fails on any undefined symbol that
+no import library of the toolchain provides. `-Wl,-gc-sections` drops
+Toolbox glue nobody calls, which the script's dialog and window check
+relies on.
