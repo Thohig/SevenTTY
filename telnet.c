@@ -8,6 +8,7 @@
 #include "telnet.h"
 #include "console.h"
 #include "debug.h"
+#include "shell.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -683,8 +684,10 @@ static void nc_raw_read(int session_idx)
 		FSWrite(s->redir_refnum, &count, fixup);
 	}
 
+	/* to the vterm and an ssh client; the redirect file is written above
+	   only, and the peer's data never sets nc's exit status */
 	if (!s->redir_quiet)
-		vterm_input_write(s->vterm, fixup, fixup_len);
+		shell_term_out(session_idx, fixup, (size_t)fixup_len, 0);
 }
 
 /* ------------------------------------------------------------------ */

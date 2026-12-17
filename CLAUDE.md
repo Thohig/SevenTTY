@@ -272,7 +272,7 @@ windows[MAX_WINDOWS=8]        sessions[MAX_SESSIONS=8]
 
 - Each window has its own tab bar and can hold multiple sessions
 - Sessions are `SESSION_SSH`, `SESSION_TELNET`, `SESSION_NETCAT` (threaded network I/O) or `SESSION_LOCAL` (shell interpreter)
-- Telnet opens in a new tab; nc runs inline in the local shell session (same vterm, thread reads into it)
+- Telnet opens in a new tab; nc runs inline in the local shell session (same vterm, thread reads into it). `nc_raw_read()` writes the redirect file itself, then passes the data to `shell_term_out()` (judge 0), so an ssh client sees it too
 - Convenience macros: `ACTIVE_WIN`, `ACTIVE_S` — use these to access current window/session
 - Helper functions: `find_window_context(WindowPtr)`, `window_for_session(idx)`, `active_session_global()`
 
