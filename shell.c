@@ -1650,14 +1650,27 @@ static int shell_more_prompt(int idx)
 /* paginated write: outputs lines with --more-- prompt every screenful */
 static void shell_paged_write(int idx, const char** lines, int nlines)
 {
-	struct window_context* wc = window_for_session(idx);
-	int page_size = wc ? wc->size_y - 2 : 22; /* leave room for prompt */
+	int page_size = 22;
 	int line_count = 0;
 	int i;
 	/* ssh exec ("ssh mac help | grep x") has no terminal to page on */
 	int paged = sessions[idx].remote != 2;
 
-	for (i = 0; i < nlines; i++)
+	/* leave room for the prompt; a remote session pages by the height of
+	   the client's terminal, not of the Mac's window */
+	if (sessions[idx].remote)
+	{
+		int rows = sshd_mac_rows(idx);
+		if (rows > 3) page_size = rows - 2;
+	}
+	else
+	{
+		struct window_context* wc = window_for_session(idx);
+		if (wc) page_size = wc->size_y - 2;
+	}
+	if (page_size < 1) page_size = 1;
+
+	for (i = 0; i < nlines && !exit_requested; i++)
 	{
 		vt_write(idx, lines[i]);
 		vt_write(idx, "\r\n");
