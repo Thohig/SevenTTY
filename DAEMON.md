@@ -1,8 +1,8 @@
 # Plan: sshd as a background-only application
 
-Status: step 1 (remote hazards in the current app) is done in code and
-waits for its test on a Mac (MACTEST.md, M1 and M2). Steps 2 to 8 are not
-built yet.
+Status: steps 1 to 3 are done in code and wait for their tests on a Mac
+(MACTEST.md, M1 to M3). Headless exec (step 2) is behind a setting that is
+off by default (`sshd exec headless on`). Steps 4 to 8 are not built yet.
 
 ## Goal
 
@@ -50,10 +50,11 @@ close to headless; the work is elsewhere.
   events with `find_window_context()`/`draw_screen()`, acts on the quit
   Apple event, leaves on `exit_requested` or a lost client, and drops
   keys typed at the Mac for remote sessions (fixed in step 1).
-- **Session and window lifecycle.** `exit`, `quit` and Ctrl-D close tabs or
-  windows or set `exit_requested` (`shell_close_tab()`); `cmd_ssh` and
-  friends call `new_session()`; `shell_paged_write()` reads the window
-  height.
+- **Session and window lifecycle.** Slots and `session_teardown()` live
+  in `session.c`, without window code. In a remote session `exit`, `quit`
+  and Ctrl-D call `end_session()`, which never quits; local ones still
+  close tabs or windows or set `exit_requested` (`shell_close_tab()`).
+  `shell_paged_write()` reads the window height for local sessions only.
 - **Dialogs.** All in `app.c`: `password_dialog()` (ftp, scp),
   `key_dialog()`, `scp_auth_dialog()` and `new_host_dialog()`. Remote
   sessions never reach them: scp, ftp and known hosts ask the client
@@ -67,7 +68,7 @@ close to headless; the work is elsewhere.
   (fixed in step 1).
 - **`sshd_mac.c`** is mostly UI-free (server thread, OT listener, engine
   glue, config and keys, relay). The UI parts: the session tab per
-  login, the activity tab, `restore_prev_tab`, the window-title status,
+  login (an exec has none with `sshd exec headless on`), the activity tab, `restore_prev_tab`, the window-title status,
   the Notification Manager icon, `sshd_mac_local_key`, and
   `sshd_mac_idle()` being called from the `app.c` event loop.
 - **Shared files.** `sshd_mac_init()` creates the startup alias
@@ -125,12 +126,34 @@ Interfaces) and a test on a Mac before the next one starts.
    vterm and no tab. This tests the headless path on real hardware long
    before the daemon exists, and removes the orphan tab `exec` can leave
    when `close_session()` refuses a window's last tab.
+   - [x] `new_headless_session()` (`session.c`): a slot with
+     `window_id = -1` and no vterm, scrollback, history or tab.
+   - [x] `open_exec_session()` in `sshd_mac.c` uses it when the settings
+     file has `exec-headless 1` (`sshd exec headless on|off`). Default
+     **off**: exec is the install path. Make it the default only after a
+     full update round with it on, on every Mac (MACTEST.md M3.4).
+   - [x] At quit, sessions without a window are torn down after the
+     windows, with the same 2 s worker deadline.
 
 3. **Split session teardown from tab closing** (`session_teardown()` out of
    `close_session()`), so a remote `exit` can end any session, also a
    window's last tab. Audit callers that keep running after a session is
    freed inside `shell_execute()`: chain stepping and the exec path in
    `sshd_mac_idle()`.
+   - [x] `session.c` holds `sessions[]`, `exit_requested`, slot search,
+     thread reaping, `FSpPathFromLocation` and `session_teardown()`;
+     `close_session()` and `close_window()` call it. `close_window()` and
+     quit share one 2 s deadline for workers.
+   - [x] Teardown hooks: `shell_session_closed()` (redirect file, script,
+     list, run log) and `sshd_mac_session_closed()` (sets `S.ended`; sshd
+     no longer polls `in_use`, which missed a reused slot).
+     `glob_run_each` stops when its session is gone.
+   - [x] `end_session()`: a remote `exit`, Ctrl-D, finished exec or lost
+     connection ends the session; a window's last tab gets a fresh local
+     tab in another slot (callers up the stack see the old slot free).
+     `exit` returns the status of the command before it.
+   - Not changed: Cmd-D and Ctrl-] in an ssh-client or telnet tab that is
+     the last tab of the last window still quit SevenTTY from `app.c`.
 
 4. **Daemon target.** A second `add_application` in `CMakeLists.txt`,
    built with `-DSSHD_DAEMON`:
@@ -153,7 +176,10 @@ Interfaces) and a test on a Mac before the next one starts.
      it) and stub the GUI functions: `window_for_session`,
      `find_window_context`, `draw_screen`, `draw_tab_bar`,
      `close_session`, `close_window`, `hide_window_of_session`,
-     `new_session`, `password_dialog`, `key_dialog`, `scp_auth_dialog`,
+     `new_session`, `window_end_session` (called by `end_session` in
+     `session.c` only for a session with a window), `ssh_disconnect`
+     (`session_teardown` calls it for SSH client sessions, which the
+     daemon never makes), `password_dialog`, `key_dialog`, `scp_auth_dialog`,
      `new_host_dialog` (all returning 0, cancel), `save_prefs` (a no-op
      that never writes the terminal's preferences file),
      `active_session_global`, `set_window_title`,

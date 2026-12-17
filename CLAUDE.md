@@ -124,7 +124,7 @@ Do NOT modify files inside these submodule directories.
 | File | Lines | Purpose |
 |------|-------|---------|
 | `app.c` | ~2900 | Main event loop, windows and tabs (`new_session`, `close_session`, `close_window`), menus, preferences, dialogs, ssh client connection, key batching |
-| `session.c` | ~430 | Session slots without windows: `sessions[]`, `exit_requested`, `init_session`, thread reaping, `session_teardown()` (disconnect, worker wait, free; no window work), `FSpPathFromLocation`. Linked by the future daemon too |
+| `session.c` | ~460 | Session slots without windows: `sessions[]`, `exit_requested`, `init_session`, thread reaping, `session_teardown()` (disconnect, worker wait, free; no window work), `end_session()`, `new_headless_session()`, `FSpPathFromLocation`. Linked by the future daemon too |
 | `app.h` | ~300 | All shared types: `struct session` (incl. `thread_id`), `struct window_context`, `struct console_metrics`, `struct preferences` |
 | `console.c` | ~2300 | Terminal drawing (color + fast mode), symbol font, 256-color/RGB, font metrics, scrollback, cursor, mouse selection, tab bar |
 | `console.h` | ~42 | Console function prototypes (incl. `output_callback`) |
@@ -161,7 +161,7 @@ Do NOT modify files inside these submodule directories.
 | `tools/relay.py` | ~230 | Relay server for `sshd relay` (Python 3, asyncio); its protocol must match `relay_poll()` in `sshd_mac.c` |
 | `SSHD.md` | | User documentation for sshd and the relay. Update it with any change to `sshd` commands or the relay |
 | `MACTEST.md` | | Checklist of tests on a real Mac, per milestone: steps and expected results only, no results or machine details |
-| `DAEMON.md` | | Plan for running sshd as a separate background-only application (not built yet) |
+| `DAEMON.md` | | Plan for running sshd as a separate background-only application (steps 1-3 in code; no daemon built yet) |
 
 ## sshd Architecture (this fork)
 
@@ -176,8 +176,12 @@ Do NOT modify files inside these submodule directories.
 - **Server thread** (`sshd_mac.c`): a cooperative Thread Manager thread that
   only moves bytes between Open Transport and the engine and queues requests.
 - **Main thread**: all shell work happens in `sshd_mac_idle()`, called from
-  the event loop in `app.c`. A login opens a local shell tab; its output is
-  mirrored to the client. `exit`, Ctrl-D and a lost connection end it with
+  the event loop in `app.c`. A shell login opens a local shell tab; its
+  output is mirrored to the client. An exec does the same, or, with the
+  settings line `exec-headless 1` (`sshd exec headless on`, default off),
+  runs in a headless session (`open_exec_session`, `new_headless_session`:
+  no window, vterm, scrollback, history or tab; output only to the client).
+  At quit `main()` tears down windowless sessions after the windows. `exit`, Ctrl-D and a lost connection end it with
   `end_session()` (session.c): close the tab, or give a window's last tab a
   fresh local tab (`window_end_session`, in another slot, so callers up the
   stack of `exit` see the old slot free). `session_teardown()` calls
