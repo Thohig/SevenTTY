@@ -153,6 +153,7 @@ Do NOT modify files inside these submodule directories.
 | `tools/generate_unicode_table.py` | ~370 | Generates `unicode.h` translation table |
 | `tools/itermcolors2sttheme.py` | ~36 | Converts iTerm2 color schemes to `.sttheme` format |
 | `tools/check_no_setup_block.sh` | ~20 | Exit status 1 if a file carries a setup block |
+| `tools/check_no_dialogs.sh`, `tools/daemon_sources.txt` | ~45, ~35 | Exit status 1 if a file in the list calls the Dialog Manager, TEInit, an alert, Standard File or Navigation Services (CI). The list names the files the future daemon compiles: add each new one. Dialogs live in `app.c` (`password_dialog`, `key_dialog`, `scp_auth_dialog`, `new_host_dialog`) |
 | `tools/check_host_paths.sh` | ~45 | Exit status 1 if a file holds a home folder path of the build host; `--allow tools/host_paths_allow.txt` accepts the toolchain's newlib paths |
 | `tools/setup_block.py` | ~330 | Writes a setup block into a copy of a MacBinary build; receives the first-install hello (Python 3, stdlib). Its block format must match `apply_setup()` in `sshd_mac.c`; tests in `tools/test_setup_block.py` |
 | `.github/workflows/host-tests.yml` | ~80 | CI: the host tests below plus the parser and line prompt tests in `tools/`, on every push |
