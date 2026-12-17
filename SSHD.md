@@ -51,6 +51,33 @@ ssh mac@<address> 'sshd status'      # now with the key
 
 Keep the password as a fallback, or turn it off with `sshd password -`.
 
+### First install without typing (setup block)
+
+`tools/setup_block.py` writes a copy of a build that sets itself up at its
+first launch: it adds your key, turns on autostart, mixes in a fresh random
+seed (so it can make its host key) and starts sshd. With `--hello` it also
+reports its address and host key to your computer.
+
+```bash
+python3 -I tools/setup_block.py add build-ppc/SevenTTY.bin SevenTTY-setup.bin \
+    --key ~/.ssh/id_ed25519.pub --startitem --hello <your computer's IPv4>:8001
+python3 -I tools/setup_block.py wait-hello --port 8001 --known-hosts ~/.ssh/known_hosts
+```
+
+Copy `SevenTTY-setup.bin` to the Mac and launch it while `wait-hello` runs.
+The Mac shows the host key fingerprint on screen; compare it with the one
+`wait-hello` prints, since the hello itself is not authenticated. Then
+`ssh mac@<address>` works with your key.
+
+Other options: `--password-off` (turn off password login), `--no-autostart`,
+`--key` more than once (up to 8 ed25519 keys). `setup_block.py show <file>`
+prints a block, without the seed. A block is applied once per id: launching
+the same file again changes nothing.
+
+The file with a block works for anyone who launches it, so keep it to
+yourself and delete it after the install. `tools/check_no_setup_block.sh`
+refuses such a file, and `build-fat.bash` runs it on every build.
+
 ## sshd commands
 
 | Command | |

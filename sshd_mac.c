@@ -528,7 +528,7 @@ static struct
 static int in_dispatch;
 static struct { int on; long until; long quit_at; } SB;   /* handover standby ("sshd handover") */
 static void flush_output(void);
-static int hello_pending;          /* first install: report to deploy.sh */
+static int hello_pending;          /* first install: report to setup_block.py */
 static void send_hello(void);
 
 static void set_error_quiet(const char* msg) { strncpy(S.last_error, msg, sizeof(S.last_error) - 1); }
@@ -2213,7 +2213,7 @@ static void status_poll(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* handover between versions ("sshd handover", deploy.sh)              */
+/* handover between versions ("sshd handover", update scripts)        */
 /* ------------------------------------------------------------------ */
 
 /* The old copy stops its server after logout but keeps running.  The new
@@ -2507,10 +2507,10 @@ static int startitem_exists(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* first install (deploy.sh --first)                                   */
+/* first install (tools/setup_block.py)                                */
 /* ------------------------------------------------------------------ */
 
-/* deploy.sh --first appends a text block to the end of the app's data
+/* tools/setup_block.py add appends a text block to the end of the app's data
    fork, after the code fragment (the Code Fragment Manager loads the
    fragment by the offsets in 'cfrg' and ignores what follows):
 
@@ -2521,11 +2521,12 @@ static int startitem_exists(void)
      startitem 1
      password -                    (no password login)
      seed 9c1f...                  (randomness for the host key)
-     hello 192.168.1.23 8001       (report IP and host key there)
+     hello 192.0.2.10 8001         (report IP and host key there)
      #end
 
    So the first launch needs no typing: keys, settings and host key are
-   set up, sshd starts, and deploy.sh learns the address and host key. */
+   set up, sshd starts, and "setup_block.py wait-hello" learns the
+   address and host key. */
 
 #define SETUP_MARK "#SevenTTY-setup-1"
 #define SETUP_MAX  4096
@@ -2658,7 +2659,7 @@ static void url_encode(const char* in, char* out, size_t max)
 	out[o] = 0;
 }
 
-/* report our address and host key to deploy.sh (server thread, once) */
+/* report our address and host key to setup_block.py wait-hello (server thread, once) */
 static void send_hello(void)
 {
 	InetInterfaceInfo info;
@@ -2794,7 +2795,7 @@ static void print_status(int idx)
 	         S.conn ? (sshd_is_authenticated(S.conn) ? ", client logged in" : ", client connecting") : "");
 	out(idx, line);
 	{
-		/* which copy is running (SevenTTY-002 ...) - deploy.sh checks this */
+		/* which copy is running (SevenTTY-002 ...) - update scripts check this */
 		ProcessSerialNumber psn;
 		ProcessInfoRec info;
 		FSSpec app;

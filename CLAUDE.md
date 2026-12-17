@@ -70,7 +70,10 @@ A running SevenTTY with sshd can take a new copy over ssh:
 `sshd handover` lets the new copy take over port 22 (see below).
 
 A setup block appended to the application's data fork (`sshd_mac.c`,
-"setup block") installs a key and settings on first launch. Never hand out a
+"setup block") installs a key and settings on first launch.
+`tools/setup_block.py add` writes one into a copy of a build (with a fresh
+id and seed), `wait-hello` receives the Mac's address and host key, `show`
+prints a block; see `SSHD.md`. Never hand out a
 build that carries one: whoever launches it turns on sshd with that key.
 `tools/check_no_setup_block.sh <files>` fails on such a file; `build-fat.bash`
 runs it on its outputs. Run it by hand on any file before a release.
@@ -127,6 +130,7 @@ Do NOT modify files inside these submodule directories.
 | `tools/generate_unicode_table.py` | ~370 | Generates `unicode.h` translation table |
 | `tools/itermcolors2sttheme.py` | ~36 | Converts iTerm2 color schemes to `.sttheme` format |
 | `tools/check_no_setup_block.sh` | ~20 | Exit status 1 if a file carries a setup block |
+| `tools/setup_block.py` | ~330 | Writes a setup block into a copy of a MacBinary build; receives the first-install hello (Python 3, stdlib). Its block format must match `apply_setup()` in `sshd_mac.c`; tests in `tools/test_setup_block.py` |
 | `.github/workflows/host-tests.yml` | ~70 | CI: the host tests below plus the parser tests in `tools/`, on every push |
 | `tools/relay.py` | ~230 | Relay server for `sshd relay` (Python 3, asyncio); its protocol must match `relay_poll()` in `sshd_mac.c` |
 | `SSHD.md` | | User documentation for sshd and the relay. Update it with any change to `sshd` commands or the relay |
@@ -149,7 +153,7 @@ Do NOT modify files inside these submodule directories.
   it is accepted on a spare endpoint and gets an unencrypted SSH DISCONNECT 12
   ("busy: ..."). Without this the caller sat in the OT queue with no banner
   until the client timed out (fixed in 244abec). Rejecting at once broke
-  `deploy.sh`'s quick reconnect, hence the wait. A relay client that
+  quick reconnects of update scripts, hence the wait. A relay client that
   arrives during a local login waits up to 15 s (`RELAY_GO_WAIT`) and is
   then dropped.
 - `sshd relay <ip> <port> <secret>`: the server thread also keeps one
@@ -163,7 +167,7 @@ Do NOT modify files inside these submodule directories.
   `sshd relay off` keeps address and secret (saved as a `relay-off` line,
   which older versions ignore); `on` resumes, `forget` deletes. Through the
   relay `off` needs `-f`. Backoff 5 s doubling to 60 s.
-- `sshd handover [s]` (used by deploy scripts): after logout the old copy stops
+- `sshd handover [s]` (for updates over ssh): after logout the old copy stops
   its server but keeps running (`standby_begin`). The new copy, whose bind
   of port 22 needed retries (`S.took_over`), asks other SSH7 processes to
   quit once it is reachable (relay link up if one is on). If nobody takes
