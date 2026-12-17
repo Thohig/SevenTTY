@@ -11,7 +11,7 @@ project(SevenTTY)
 # binary. Before add_application, so that our own sources get it too.
 add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.)
 add_application(SevenTTY CREATOR "SSH7" app.c console.c resources.r symbolfont.r net.c telnet.c debug.c shell.c
-    macbinary.c binhex.c rsrcfork.c runlog.c input.c sshd_mac.c sshd-core/sshd.c sshd-core/pwhash.c sshd-core/sha256.c sshd-core/monocypher.c sshd-core/monocypher-ed25519.c)
+    macbinary.c binhex.c rsrcfork.c runlog.c input.c lineprompt.c sshd_mac.c sshd-core/sshd.c sshd-core/pwhash.c sshd-core/sha256.c sshd-core/monocypher.c sshd-core/monocypher-ed25519.c)
 
 # set up and build mbedtls
 set(ENABLE_PROGRAMS OFF CACHE BOOL "disable mbedtls programs" FORCE)

@@ -133,6 +133,7 @@ Do NOT modify files inside these submodule directories.
 | `sshd-core/pwhash.c` | ~180 | Argon2id password hash for the settings file (`pwhash` line), conversion of old clear-text `password` lines |
 | `input.c` | ~280 | Synthetic mouse/keyboard (`mouse`, `click`, `drag`, `key`): a step script run by a Time Manager task, so a press is released even while the front app tracks the mouse. Moves via `CursorDeviceMoveTo` (Menu Manager tracking ignores the low-memory globals alone; needs `CursorDevicesGlue`), buttons via `MBState` + `PPostEvent` with our own where/modifiers |
 | `runlog.c` | ~300 | Run log with BEGIN/END lines and crash analysis (`lastrun`) |
+| `lineprompt.c`, `lineprompt.h` | ~100 | Line editor for prompts read from an ssh client (passwords, yes/no): Return/Enter, Ctrl-C/Esc, backspace, Ctrl-U, no echo for secrets. No Toolbox calls; host test in `tools/test_lineprompt.c` |
 | `macbinary.c`, `binhex.c`, `rsrcfork.c` | ~100-220 | MacBinary, BinHex 4.0 and resource fork parsers (host tests in `tools/test_*.c`) |
 | `shell.h` | ~37 | Shell function prototypes |
 | `telnet.c` | ~1070 | Telnet and raw TCP (nc): OT connection, telnet IAC negotiation, read threads, inline nc |
