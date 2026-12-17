@@ -270,11 +270,13 @@ Do NOT modify files inside these submodule directories.
   a terminal runs (`BIND_TRIES_HANDOVER`). After a takeover it sends
   `S7sd`/`yild` to each terminal with a 3 s reply wait
   (`terminals_yield`): a current terminal ends its standby at once
-  (`ae_has_server`, `yield_to_daemon`; it quits if its last window is
-  hidden, `app_window_hidden`); one without the handler
+  (`ae_has_server`, `yield_to_daemon`; it keeps running, also with its
+  last window hidden, as the fallback `daemon_poll` starts after 3
+  minutes without a daemon); the wait's idle proc yields to the server
+  thread, and both sends use `kAENeverInteract`. One without the handler
   (errAEEventNotHandled) is older and gets a quit, only at the daemon's
   first launch (no marker yet) with no other daemon running
-  (`legacy_quit_ok`). Quit events are never filtered by sender.
+  (`legacy_quit_ok`, cleared at the first bind or takeover). Quit events are never filtered by sender.
   A copy launched while another copy runs (`other_copies(0)` in
   `sshd_mac_init`) does not repoint the startup item at launch
   (`S.alias_pending`): `alias_poll()` does it after the first authenticated
@@ -291,7 +293,9 @@ Do NOT modify files inside these submodule directories.
   (`sshd_mac_local_key`, called from `shell_input`). The tab is a SESSION_LOCAL
   tab with `log_only` set (no banner or prompt, `shell_input` ignores it).
   Relay logins bring it to the front unless a key was typed at the Mac in
-  the last minute (`shell_last_local_key`); ssh tabs return the window to
+  the last minute (a terminal following the daemon's file: any line of
+  the source `relay: `; the bytes of its own last append are skipped,
+  `own_from`/`own_to`) (`shell_last_local_key`); ssh tabs return the window to
   the tab that was active before (`restore_prev_tab`). `status_poll()` keeps
   `sshd_mac_title_status()`, which `set_window_title()` in app.c appends to
   every window title, and a Notification Manager icon (an SICN built in

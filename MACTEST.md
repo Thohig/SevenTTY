@@ -810,8 +810,12 @@ B. [ ] A SevenTTY of this version, opened by hand (a window shown): right
        took over; not taking it back`, and it keeps running with its
        windows. Its `sshd status` shows `background sshd: running`.
 C. [ ] A SevenTTY of this version whose last window was closed while it
-       served (window hidden): after the move it quits by itself (sshd
-       log: `no window is shown, SevenTTY quits`).
+       served (window hidden): after the move it keeps running (`ps`
+       in a login to the daemon lists it), its sshd log says `the
+       background sshd took over; not taking it back`, and the window
+       stays hidden. Then `quit S7sd`: after about 3 minutes the hidden
+       SevenTTY serves sshd (`ssh mac 'sshd status'` answers from it).
+       Open the daemon again to move back.
 D. [ ] Second launch of the daemon (marker present) with an older
        SevenTTY open by hand: the daemon sends it no quit; the older
        SevenTTY keeps running (it fails to bind port 22 after its 30 s,
@@ -826,6 +830,14 @@ F. [ ] Only once `DAEMON_STARTITEM` is 1 (a later build): after the
        startitem on` afterwards brings `SevenTTY sshd` back: the
        daemon's `sshd status` warns about it, and `sshd startitem on` in
        the daemon removes it.
+G. [ ] While the daemon tells the terminals (a SevenTTY open but busy,
+       for example with a modal dialog up): the relay link of the daemon
+       does not drop, and an `ssh mac true` started at that moment is
+       served once the daemon is done (at most about 3 s later).
+H. [ ] First launch of the daemon (no marker) with no SevenTTY serving,
+       so it binds port 22 at once. Then open an older SevenTTY by hand
+       at the Mac: it keeps running, and for the rest of the daemon's
+       run its sshd log has no `asked the older SevenTTY to quit` line.
 
 ### M5.5 activity summaries after the move to act_file.c
 
@@ -849,7 +861,11 @@ Daemon running, a SevenTTY open at the Mac:
        press a key: no `[since ...]` line for work from before the launch.
 3. [ ] A relay login with no key typed at the Mac for a minute: the
        activity tab comes to the front. Type a key, log in through the
-       relay again: it does not jump.
+       relay again: it does not jump. With no key typed for a minute,
+       `ssh <relay> true` (an exec through the relay, no shell): about
+       10 s later the `relay: true, status 0` line appears and the tab
+       comes to the front. `relay connected` / `relay lost` lines do
+       not bring it to the front.
 4. [ ] Trim: make the activity file larger than 128 KB (for example
        many `sshd note` lines in a loop), then quit and open the daemon:
        the tab shows `--- activity file trimmed ---` and today's lines,

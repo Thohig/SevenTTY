@@ -259,8 +259,10 @@ Interfaces) and a test on a Mac before the next one starts.
    - [x] After a takeover the daemon sends `S7sd`/`yild` to every
      terminal and waits up to 3 s for each reply (`terminals_yield`). A
      terminal with this code ends its standby at once (`ae_has_server`,
-     `yield_to_daemon`) and quits if its last window is hidden (it only
-     ran for sshd). One without a handler (errAEEventNotHandled) is older
+     `yield_to_daemon`) and keeps running, also with its last window
+     hidden, as the fallback server after 3 minutes without a daemon
+     (quitting it there left a headless Mac without sshd if the new
+     daemon died). One without a handler (errAEEventNotHandled) is older
      and gets a quit, but only at the daemon's first launch (the marker
      was missing) when no other daemon ran (`legacy_quit_ok`). No answer:
      left alone.
@@ -282,7 +284,8 @@ Interfaces) and a test on a Mac before the next one starts.
      expected summaries taken from the code before the move.
    - [x] The terminal follows the activity file while a daemon is
      installed (`act_tail`): new whole lines go into its activity tab,
-     a trimmed file reloads it, relay logins bring it to the front, and
+     a trimmed file reloads it, relay lines (login, logout, commands)
+     bring it to the front, and
      the `[since ...]` line counts the daemon's lines. That line now
      starts at the terminal's launch, not at midnight.
    - [ ] The server out of the terminal: only after two weeks on every

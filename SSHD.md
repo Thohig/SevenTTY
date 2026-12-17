@@ -286,9 +286,11 @@ What happens:
 - Once the daemon is reachable (relay link up, if a relay is on), it tells
   every running SevenTTY that it has the server. A SevenTTY of this
   version or later ends its handover wait at once and leaves the server,
-  the settings and the startup item to the daemon. If it ran only for
-  sshd (its last window hidden), it quits; with a window it stays open as
-  a terminal and ssh client.
+  the settings and the startup item to the daemon. It keeps running, also
+  with its last window hidden: the daemon has not served a login yet, and
+  if it quits or dies, that SevenTTY serves sshd again after 3 minutes
+  without a daemon (with autostart on). Once the daemon has proven
+  itself, quit it with `quit SSH7` in a login if you do not want it.
 - An older SevenTTY does not understand that message. Left alone, it
   would try to take the server back when its handover time is over (and
   fail, as the daemon holds port 22). At the daemon's first launch (no
@@ -303,8 +305,10 @@ What happens:
   activity. The daemon keeps its own run log (`lastrun`).
 - Log in again: `sshd status` says `background sshd: this program`.
 
-If the daemon has quit or died by the end of the handover time, a current
-SevenTTY takes the server back after all (not its startup item).
+If the daemon never became reachable within the handover time, a current
+SevenTTY takes the server back after all (not its startup item). If the
+daemon was reachable and quits or dies later, a current SevenTTY that is
+still open serves sshd again once no daemon has run for 3 minutes.
 
 **Startup items.** The daemon makes no startup item yet. The old alias
 `SevenTTY sshd` stays in Startup Items and starts SevenTTY at boot, which
@@ -390,8 +394,9 @@ daemon does, as it did for its own server:
   runs;
 - the `sshd activity` tab, which follows the activity file: new lines
   appear within a second or two, and the tab opens on the first one. A
-  relay login brings it to the front, unless a key was typed at the Mac
-  in the last minute;
+  relay login, logout or command brings it to the front, unless a key was
+  typed at the Mac in the last minute. Commands through the relay come
+  grouped, so their line appears about 10 s after the last one;
 - the `[since ...]` line at the first key after remote work;
 - the menu bar icon during a relay login comes from the daemon itself.
 
@@ -444,8 +449,10 @@ to it:
 
 1. Wait 2–3 minutes. If the new copy did not take over within the
    handover time, the old one (daemon or SevenTTY) takes the server back.
-2. If a SevenTTY is open at the Mac, it serves sshd itself once no daemon
-   has run for 3 minutes (with autostart on). Log in to it and open the
+2. If a SevenTTY is open at the Mac (also one whose last window is
+   hidden: a SevenTTY that handed the server to the daemon keeps
+   running), it serves sshd itself once no daemon has run for 3 minutes
+   (with autostart on). Log in to it and open the
    old daemon again (`open SevenTTYd`), or go back to the terminal as
    above.
 3. If only the relay answers: the same through the relay.
