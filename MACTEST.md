@@ -318,9 +318,9 @@ Keep a copy of the Mac's `known_hosts` (Preferences folder) before M2.7.
 1. [ ] [at the Mac] In an ssh login: `echo x > q.txt`, then `rm -i q.txt`
        and leave it at the question. At the Mac, send a quit from Script
        Editor: `tell application "SevenTTY" to quit` (use the name of the
-       running copy, e.g. `SevenTTY-test`). Expected: the client shows `n`,
-       the connection closes, SevenTTY quits, and after a relaunch
-       `q.txt` is still there. Do not use Shut Down from afar for this.
+       running copy, e.g. `SevenTTY-test`). Expected: the connection
+       closes (the client may show `n` first), SevenTTY quits, and after
+       a relaunch `q.txt` is still there. Do not use Shut Down from afar for this.
        If SevenTTY does not quit, note it: then `EventAvail` does not
        report the quit on this system version.
 2. [ ] [at the Mac] The same with `help` waiting at `--more--`: the pager
