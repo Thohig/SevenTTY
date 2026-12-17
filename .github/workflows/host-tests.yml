@@ -1,13 +1,11 @@
 name: host tests
 
-# Runs the tests that build on Linux: the sshd engine (hardening checks
-# and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer,
-# and a -Werror compile), the password hashes, the run log, the MacBinary
-# round trip, the prompt line editor, the activity file summaries, the key
-# decoder, the settings file, the shell, wget and ftp parsers, the relay
-# protocol (against tools/relay.py) and the setup block reader (against
-# tools/setup_block.py);
-# the engine against the OpenSSH client; all unit tests again as 32-bit
+# Runs every host unit test (tools/run_unit_tests.sh: the sshd engine with
+# a short fuzz run, the password hash and every parser) with
+# AddressSanitizer, UndefinedBehaviorSanitizer and -Werror, and the
+# portable files compiled as C89; then the engine against the OpenSSH
+# client, the relay protocol against tools/relay.py and the setup block
+# reader against tools/setup_block.py; all unit tests again as 32-bit
 # big-endian PowerPC binaries under qemu-user (the Mac's byte order);
 # clang's static analyzer on the portable files;
 # tests the release check scripts (setup block, host paths, no dialogs in
@@ -20,122 +18,39 @@ on:
   pull_request:
 
 jobs:
-  sshd-core:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: sshd-core
-    steps:
-      - uses: actions/checkout@v5
-      - name: Hardening checks
-        run: |
-          cc -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o test_hardening test_hardening.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
-          ./test_hardening
-      - name: Fuzz (short run)
-        run: |
-          cc -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o fuzz_sshd fuzz_sshd.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
-          ./fuzz_sshd 20000
-      - name: Password hash
-        run: |
-          cc -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o test_pwhash test_pwhash.c pwhash.c monocypher.c
-          ./test_pwhash
-      - name: Warnings
-        run: |
-          cc -Wall -Wextra -Werror -c sshd.c -o /dev/null
-          cc -Wall -Wextra -Werror -c pwhash.c -o /dev/null
-
-  parsers:
+  unit:
     runs-on: ubuntu-latest
     env:
-      # The test programs keep their input buffers until exit.
+      # the test programs keep their input buffers until exit
       ASAN_OPTIONS: detect_leaks=0
     steps:
       - uses: actions/checkout@v5
-      - name: Run log
+      - name: Portable files as C89, engine warnings
         run: |
-          cc -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -DRUNLOG_HOST_TEST -o test_runlog tools/test_runlog.c runlog.c
-          ./test_runlog
-      - name: MacBinary round trip
+          for f in lineprompt.c act_file.c keydecode.c cfg_file.c shell_parse.c net_parse.c \
+                   relay_proto.c setup_parse.c; do
+            cc -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror -c "$f" -o /dev/null
+          done
+          # includes Monocypher's headers, which use // comments
+          cc -std=gnu89 -Wall -Wextra -Werror -Wdeclaration-after-statement -c selftest.c -o /dev/null
+          cc -Wall -Wextra -Werror -c sshd-core/sshd.c -o /dev/null
+          cc -Wall -Wextra -Werror -c sshd-core/pwhash.c -o /dev/null
+      - name: Unit tests (sanitizers)
         run: |
-          F="-g -fsanitize=address,undefined -fno-sanitize-recover=all"
-          cc $F -o test_macbin_encode tools/test_macbin_encode.c macbinary.c
-          cc $F -o test_macbinary tools/test_macbinary.c macbinary.c
-          head -c 3001 /dev/urandom > data.in
-          head -c 701 /dev/urandom > rsrc.in
-          ./test_macbin_encode data.in rsrc.in out.bin
-          ./test_macbinary out.bin back
-          cmp data.in back.data
-          cmp rsrc.in back.rsrc
-      - name: Line prompt
+          OUT=bin FUZZ_N=20000 \
+          CFLAGS="-std=gnu99 -Wall -Wextra -Wno-unused-parameter -Werror -fsanitize=address,undefined -fno-sanitize-recover=all" \
+            sh tools/run_unit_tests.sh
+      - name: OpenSSH client
         run: |
-          cc -g -std=c89 -pedantic -Wall -Wextra -Werror \
-            -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o test_lineprompt tools/test_lineprompt.c lineprompt.c
-          ./test_lineprompt
-      - name: Activity file
-        run: |
-          cc -g -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror \
-            -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o test_act_file tools/test_act_file.c act_file.c
-          ./test_act_file
-      - name: Key decoder
-        run: |
-          cc -std=c89 -pedantic -Wall -Wextra -Werror -c keydecode.c -o /dev/null
-          cc -g -std=c99 -Wall -Wextra -Werror \
-            -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o test_keydecode tools/test_keydecode.c keydecode.c
-          ./test_keydecode
-      - name: Settings file
-        run: |
-          cc -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror -c cfg_file.c -o /dev/null
-          cc -g -std=c99 -Wall -Wextra -Werror \
-            -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o test_cfg_file tools/test_cfg_file.c cfg_file.c sshd-core/pwhash.c sshd-core/monocypher.c
-          ./test_cfg_file
-      - name: Shell parsers
-        run: |
-          cc -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror -c shell_parse.c -o /dev/null
-          cc -g -std=c99 -Wall -Wextra -Werror \
-            -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o test_shell_parse tools/test_shell_parse.c shell_parse.c
-          ./test_shell_parse
-      - name: wget and ftp parsers
-        run: |
-          cc -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror -c net_parse.c -o /dev/null
-          cc -g -std=c99 -Wall -Wextra -Werror \
-            -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o test_net_parse tools/test_net_parse.c net_parse.c
-          ./test_net_parse 20000
+          ssh -V
+          sh tools/test_openssh.sh bin/test_sshd
       - name: Relay protocol against relay.py
         run: |
           python3 -I -m py_compile tools/relay.py
-          cc -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror -c relay_proto.c -o /dev/null
-          cc -g -std=c99 -Wall -Wextra -Werror \
-            -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o test_relay tools/test_relay.c relay_proto.c sshd-core/sha256.c
-          ./test_relay unit
-          sh tools/test_relay.sh ./test_relay
-      - name: Setup block reader
-        run: |
-          cc -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror -c setup_parse.c -o /dev/null
-          cc -g -std=c99 -Wall -Wextra -Werror \
-            -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o test_setup_parse tools/test_setup_parse.c setup_parse.c cfg_file.c \
-            sshd-core/pwhash.c sshd-core/monocypher.c
-          ./test_setup_parse
-      - name: Selftest (sshd selftest)
-        run: |
-          cc -std=gnu89 -Wall -Wextra -Werror -Wdeclaration-after-statement -c selftest.c -o /dev/null
-          cc -g -std=c99 -Wall -Wextra -Werror \
-            -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o test_selftest tools/test_selftest.c selftest.c relay_proto.c cfg_file.c net_parse.c \
-            shell_parse.c sshd-core/sha256.c sshd-core/pwhash.c sshd-core/monocypher.c \
-            sshd-core/monocypher-ed25519.c
-          ./test_selftest
+          sh tools/test_relay.sh bin/test_relay
+      - name: Setup block tool and reader
+        # what setup_block.py writes, the Mac's reader reads
+        run: python3 -I tools/test_setup_block.py bin/test_macbin_encode bin/test_macbinary bin/test_setup_parse
       - name: Setup block check
         run: |
           printf 'code' > clean.bin
@@ -195,26 +110,6 @@ jobs:
           sh tools/check_daemon_link.sh fake.xcoff tc/bin/nm
           printf '         U .InitGraf\n         U .no_such_function\n' > syms.txt
           if sh tools/check_daemon_link.sh fake.xcoff tc/bin/nm; then exit 1; fi
-      - name: Setup block tool
-        # uses the MacBinary test programs built in the round trip step and
-        # the setup block reader: what setup_block.py writes, the Mac reads
-        run: python3 -I tools/test_setup_block.py ./test_macbin_encode ./test_macbinary ./test_setup_parse
-
-  openssh:
-    # the engine in its Linux test server against the real ssh client
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - name: Build the test server
-        working-directory: sshd-core
-        run: |
-          cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -o test_sshd test_linux.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
-      - name: OpenSSH client
-        run: |
-          ssh -V
-          sh tools/test_openssh.sh sshd-core/test_sshd
-
   big-endian:
     # every unit test as a 32-bit big-endian PowerPC Linux binary, as the
     # Mac's byte order is; no sanitizers there

@@ -156,10 +156,11 @@ on such a file; `build-ppc.bash` runs it on its output. Run it, and
 | `tools/host_paths_allow.txt` | ~10 | Newlib paths `tools/check_host_paths.sh --allow` accepts in development builds |
 | `tools/setup_block.py` | ~340 | Writes a setup block into a copy of `SevenTTYd.bin`; receives the first-install hello (Python 3, stdlib). Its block format must match `setup_parse.c`; tests in `tools/test_setup_block.py` (with `tools/test_setup_parse.c`, both sides) |
 | `tools/relay.py` | ~230 | Relay server for `sshd relay` (Python 3, asyncio); its protocol must match `relay_proto.c` (`tools/test_relay.sh` runs both) |
-| `tools/run_unit_tests.sh` | ~80 | Builds and runs every unit test with `$CC` and `$RUN`; CI runs it as big-endian PowerPC Linux binaries under qemu-user |
+| `tools/run_unit_tests.sh` | ~110 | Builds and runs every unit test with `$CC`, `$CFLAGS` and `$RUN`; `$OUT` keeps the programs for the integration tests. CI runs it with sanitizers and as big-endian PowerPC under qemu-user |
+| `tools/make_test_forks.py` | ~150 | A resource fork and a BinHex file with known content, for `test_rsrcfork` and `test_binhex` (written from the formats, not from our parsers) |
 | `tools/test_openssh.sh` | ~110 | The engine (`sshd-core/test_linux.c`) against the OpenSSH client: logins, refusals, exec, 300 KB out, 4 MB in with rekeying, an aborted transfer |
 | `tools/mactest.sh` | ~150 | The checks of `MACTEST.md` that need no one at the Mac, over ssh, PASS/FAIL (`sshd selftest` first) |
-| `.github/workflows/host-tests.yml` | ~250 | CI on every push: the host tests below with sanitizers and `-Werror` (the portable files also as C89), the relay and setup block against the Python tools, the OpenSSH test, the big-endian run, clang's static analyzer (any finding fails), the check scripts with stand-ins |
+| `.github/workflows/host-tests.yml` | ~170 | CI on every push, three jobs: `unit` (the portable files as C89, `run_unit_tests.sh` with sanitizers and `-Werror`, the OpenSSH, relay and setup block integration tests, the check scripts with stand-ins), `big-endian` (`run_unit_tests.sh` under qemu-ppc) and `analyzer` (clang's static analyzer, any finding fails) |
 | `.github/workflows/fuzz-nightly.yml` | ~60 | Nightly (and by hand): four shards of a million engine connections and 20 million parser inputs, new seeds per run; GitHub stops scheduled runs after 60 days without a push |
 | `SSHD.md` | | User documentation. Update it with any change to `sshd` commands or the relay |
 | `MACTEST.md` | | Checklist of tests on a real Mac: steps and expected results only, no results or machine details |
@@ -248,12 +249,10 @@ for MACTEST.md (`tools/ftp_test_server.py`).
   what to send and what happened. Handshake: HMAC-SHA256 of the relay's challenge line;
   then "." keepalives both ways, and "G"/"g" hands the link over as a plain
   ssh connection (`S.via_relay`: no password auth). IPv4 only (no DNS).
-  One Mac per relay secret. `sshd relay off` keeps address and secret
-  (saved as a `relay-off` line, which older versions ignore); `on`
-  resumes, `forget` deletes. Through the relay `off` needs `-f`. Backoff
-  5 s doubling to 60 s. A Notification Manager icon (an SICN built in
-  code) blinks in the menu bar during and 30 s after a relay login
-  (`relay_icon_poll`).
+  `sshd relay off` is saved as a `relay-off` line, which older versions
+  ignore. Backoff 5 s doubling to 60 s. A Notification Manager icon (an
+  SICN built in code) blinks in the menu bar during and 30 s after a
+  relay login (`relay_icon_poll`). Commands and options: SSHD.md, Relay.
 - **Trust rules.** Every session is remote; nothing counts as typed at the
   Mac. Hardware reads (peek, poll, pcicfg reads, vramdump) are always
   allowed. Writes (poke, membuf, pcicfg write) need `sshd hw on`, a
@@ -357,18 +356,18 @@ for MACTEST.md (`tools/ftp_test_server.py`).
   (`cfg.seeded`, saved as `seeded 1`). The seed file is no such sign: it
   is written at every quit and after every connection.
 
-Host tests. `sh tools/run_unit_tests.sh` builds and runs all unit tests
-(no sanitizers; CI also runs it as big-endian PowerPC under qemu-user).
-`.github/workflows/host-tests.yml` shows each with sanitizers
-(`-fno-sanitize-recover=all`), and the C89 compile of each portable file
-(`-std=c89 -pedantic`; `selftest.c`, which includes Monocypher's headers
-with `//` comments, as `-std=gnu89 -Wdeclaration-after-statement`).
-Integration tests from the top folder: `tools/test_openssh.sh <test_sshd>`
-(the engine against the OpenSSH client), `tools/test_relay.sh
-<test_relay>` (relay_proto.c against relay.py), `python3 -I
-tools/test_setup_block.py <encoder> <decoder> <test_setup_parse>`
-(setup_parse.c against setup_block.py). The engine's own tests, run from
-`sshd-core/` (see `sshd-core/README.md`):
+Host tests. `sh tools/run_unit_tests.sh` builds and runs all unit tests;
+CI's `unit` job shows the flags (sanitizers, `-Werror`) and the C89
+compile of each portable file (`-std=c89 -pedantic`; `selftest.c`, which
+includes Monocypher's headers with `//` comments, as `-std=gnu89
+-Wdeclaration-after-statement`). With `OUT=<folder>` it keeps the
+programs for the integration tests: `tools/test_openssh.sh
+<folder>/test_sshd` (the engine against the OpenSSH client),
+`tools/test_relay.sh <folder>/test_relay` (relay_proto.c against
+relay.py), `python3 -I tools/test_setup_block.py
+<folder>/test_macbin_encode <folder>/test_macbinary
+<folder>/test_setup_parse` (setup_parse.c against setup_block.py). The
+engine's tests by hand, from `sshd-core/` (see `sshd-core/README.md`):
 
 ```bash
 cc -g -fsanitize=address,undefined -o /tmp/test_hardening test_hardening.c sshd.c sha256.c monocypher.c monocypher-ed25519.c && /tmp/test_hardening
@@ -470,30 +469,6 @@ threads. Thread lifecycle is tracked per session via `thread_id`
 `thread_id == kNoThreadID`. The event loop calls `reap_detached_sessions()`
 to clean up sessions whose threads finished after the session was closed.
 
-## Classic Mac OS API Quick Reference
-
-### Memory Manager (used by `free` command)
-- `ApplicationZone()`, `SystemZone()` — heap zone pointers
-- `FreeMem()`, `FreeMemSys()` — free bytes in app/system heap
-- `MaxBlock()` — largest contiguous free block
-- `TempFreeMem()` — temporary memory (outside app heap)
-
-### Process Manager (used by `ps`, `quit` and the handover)
-- `GetNextProcess(&psn)` — iterate running processes
-- `GetProcessInformation(&psn, &info)` — get ProcessInfoRec
-- `MacGetCurrentProcess(&psn)` — identify self
-
-### File Manager (used by shell file commands)
-- `PBHGetVInfo()` — volume info (for `df`)
-- `PBGetCatInfoSync()` — file/folder metadata
-- `HCreate()`, `HDelete()` — file operations
-- `FSSpec` + `vRefNum`/`dirID` — how classic Mac OS identifies files
-
-### Open Transport (networking)
-- `OTOpenEndpoint()` — create TCP endpoint
-- `OTConnect()` — TCP connect
-- `OTSnd()` / `OTRcv()` — send/receive data
-
 ## Constants Naming Convention
 
 All constants live in `constants.r` (shared by C code and Rez resources):
@@ -548,7 +523,7 @@ sshd down, often the whole Mac.
   (parsers, protocols, formats) goes into a file with a host test, as
   `shell_parse.c`, `net_parse.c` or `relay_proto.c`; add it to
   `CMakeLists.txt`, `tools/daemon_sources.txt`, `tools/run_unit_tests.sh`,
-  the CI workflow and the analyzer list there
+  and the C89 and analyzer lists in the CI workflow
 - **cmake cache after renames**: Always nuke `build-ppc/` when renaming
   source files or the cmake target
 - **`constants.r` and Rez**: `daemon.r` is not rebuilt when `constants.r`
