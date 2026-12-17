@@ -123,7 +123,10 @@ jobs:
       - name: Unit tests on big-endian PowerPC
         run: |
           set -o pipefail
-          CC="powerpc-linux-gnu-gcc -static" RUN=qemu-ppc sh tools/run_unit_tests.sh | tee be.log
+          # -Werror here too: 32-bit long shows bugs a 64-bit host hides
+          CC="powerpc-linux-gnu-gcc -static" RUN=qemu-ppc \
+          CFLAGS="-std=gnu99 -Wall -Wextra -Wno-unused-parameter -Werror" \
+            sh tools/run_unit_tests.sh | tee be.log
           grep -qx big-endian be.log
 
   analyzer:

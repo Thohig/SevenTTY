@@ -33,7 +33,11 @@ static int io_send(void *ctx, const uint8_t *b, size_t n)
 }
 static void io_random(void *ctx, uint8_t *o, size_t n)
 {
-	(void)ctx; FILE *f = fopen("/dev/urandom", "rb"); fread(o, 1, n, f); fclose(f);
+	FILE *f = fopen("/dev/urandom", "rb");
+	(void)ctx;
+	/* no randomness: stop rather than make keys from zeros */
+	if (!f || fread(o, 1, n, f) != n) { perror("/dev/urandom"); abort(); }
+	fclose(f);
 }
 static int auth_pw(void *ctx, const char *u, const char *p)
 { (void)ctx; return strcmp(u, "mac") == 0 && strcmp(p, "os9") == 0; }
@@ -102,7 +106,10 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);   /* a client that hangs up must not end the server */
 	f = fopen("hostkey.seed", "rb");
 	if (!f || fread(seed, 1, 32, f) != 32) {
-		io_random(0, seed, 32); f = fopen("hostkey.seed", "wb"); fwrite(seed, 1, 32, f);
+		if (f) fclose(f);
+		io_random(0, seed, 32);
+		f = fopen("hostkey.seed", "wb");
+		if (!f || fwrite(seed, 1, 32, f) != 32) { perror("hostkey.seed"); return 1; }
 	}
 	fclose(f);
 	if (argc > 1) { /* hex of trusted ed25519 public key */

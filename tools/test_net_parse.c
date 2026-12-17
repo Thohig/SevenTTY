@@ -208,7 +208,8 @@ static const char* seeds[] = {
 	"//h/x",
 };
 
-static unsigned long rnd_state = 1;
+/* 64-bit state: unsigned long is 32 bits on PowerPC */
+static unsigned long long rnd_state = 1;
 static unsigned long rnd(void)
 {
 	rnd_state = rnd_state * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -284,7 +285,7 @@ static void fuzz(long n)
 int main(int argc, char** argv)
 {
 	long n = argc > 1 ? atol(argv[1]) : 20000;
-	if (argc > 2) rnd_state = strtoul(argv[2], NULL, 10);
+	if (argc > 2) rnd_state = strtoull(argv[2], NULL, 10);
 	test_http();
 	test_names();
 	test_ftp();
