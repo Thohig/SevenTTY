@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Relay for SevenTTY's "sshd relay": lets you ssh to a Mac behind NAT.
+# Relay for SevenTTYd's "sshd relay": lets you ssh to a Mac behind NAT.
 #
 # The Mac dials out to the relay's agent port and proves it knows the shared
 # secret (HMAC challenge; the secret never crosses the wire).  A client that

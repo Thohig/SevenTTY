@@ -1,5 +1,5 @@
-build-fat/
-build-m68k/
 build-ppc/
 build/
 .vscode/
+.DS_Store
+__pycache__/

@@ -35,10 +35,9 @@ void act_fmt_minutes(char* out, size_t n, long secs);
 
 /* What happened on day ("YYYY-MM-DD") from since_tod (seconds of the
    day) on, in len bytes of the file at buf: installs, test rounds,
-   shell logins, commands, notes, relay outages. remote_only: leave out
-   the relay's own state. out gets "" when there was nothing. Reading
+   shell logins, commands, notes, relay outages. out gets "" when there was nothing. Reading
    stops at a NUL. */
-void act_summarize(const char* buf, long len, const char* day, long since_tod, int remote_only,
+void act_summarize(const char* buf, long len, const char* day, long since_tod,
                    char* out, size_t outn);
 
 /* the lines of one day, in order: fn gets each of the last max of them

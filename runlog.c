@@ -137,14 +137,10 @@ int runlog_analyze(const char* buf, long len, char* summary, int summary_max, lo
 #include <LowMem.h>
 #include <Processes.h>
 
-#ifdef SSHD_DAEMON
-/* the background sshd keeps a log of its own: both programs may run */
+/* the name SevenTTYd has always used (SevenTTY's own log was
+   "SevenTTY run log") */
 #define RUNLOG_FILE  "SevenTTY sshd run log"
 #define RUNLOG_OLD   "SevenTTY sshd run log.old"
-#else
-#define RUNLOG_FILE  "SevenTTY run log"
-#define RUNLOG_OLD   "SevenTTY run log.old"
-#endif
 #define RUNLOG_MAX   (64L * 1024)     /* moved to .old at launch when larger */
 #define TAIL_MAX     6144
 
@@ -153,8 +149,8 @@ static char prev_summary[256] = "no earlier run log";
 static char prev_tail[TAIL_MAX + 1];
 static char app_name[32];
 
-/* another running process with our signature: an older SevenTTY that has
-   not quit yet (deploy starts the new copy first) */
+/* another running process with our signature: an older SevenTTYd that
+   has not quit yet (an update over ssh starts the new copy first) */
 static int other_copy_running(char* name, int max)
 {
 	ProcessSerialNumber me, psn;

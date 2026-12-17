@@ -11,7 +11,7 @@
 
 /* building a script: clear, add steps, start. Steps run from a Time
    Manager task, so a press is always released even when the front
-   application tracks the mouse and SevenTTY gets no time. */
+   application tracks the mouse and SevenTTYd gets no time. */
 void input_clear(void);
 int  input_move(short h, short v, short ms);       /* 0 ok, -1 full */
 int  input_button(int down, unsigned short mods, short ms);

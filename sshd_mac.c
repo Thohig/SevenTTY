@@ -1,10 +1,11 @@
 /*
- * SevenTTY sshd - SSH server for classic Mac OS 7.6.1 - 9.2.2
+ * SevenTTYd - SSH server for classic Mac OS 7.6.1 - 9.2.2
  *
  * Runs the portable sshd core (sshd-core/) on top of Open Transport, in a
- * cooperative Thread Manager thread.  An accepted login opens a new local
- * shell tab in SevenTTY; everything written to that tab is mirrored to the
- * SSH client and the client's keystrokes are fed into the shell.
+ * cooperative Thread Manager thread, inside the background-only program
+ * SevenTTYd.  Every login or exec runs in a headless shell session
+ * (new_headless_session); its output goes only to the SSH client, and the
+ * client's keystrokes are fed into the shell.
  *
  * Threading rule: sshd_* engine calls never yield, so the main thread and
  * the server thread can't interleave inside the engine.  The server thread
@@ -37,15 +38,12 @@
 #include "app.h"
 #include "shell.h"
 #include "sshd_mac.h"
-#include "console.h"
 #include "runlog.h"
 #include "sshd-core/sshd.h"
 #include "sshd-core/sha256.h"
 #include "sshd-core/pwhash.h"
 #include "act_file.h"
-#ifdef SSHD_DAEMON
 #include "daemon.h"
-#endif
 
 #define TX_SIZE      65536u   /* encrypted bytes waiting for OTSnd */
 #define TX_RESERVE   24576u   /* free tx space required before sshd_write */
@@ -133,7 +131,6 @@ static struct
 	unsigned short relay_port;
 	char relay_secret[72];
 	int relay_on;           /* "sshd relay off" keeps address and secret */
-	int exec_headless;      /* "sshd exec headless on": exec without a tab */
 } cfg;
 
 #define RELAY_ACTIVE (cfg.relay_ip && cfg.relay_on)
@@ -210,89 +207,14 @@ static int write_file(const char* name, const void* buf, long len, OSType type)
 	FSSpec spec; short ref; long n = len; OSErr err;
 	err = pref_spec(name, &spec);
 	if (err != noErr && err != fnfErr) return -1;
-	/* creator 'SSH7' in the daemon too: until the terminal gives up its
-	   server (DAEMON.md step 8) both use one set of files */
-	if (err == fnfErr) FSpCreate(&spec, 'SSH7', type, smSystemScript);
+	/* text files (the settings) open in SimpleText on a double-click;
+	   the others keep the creator older versions gave them */
+	if (err == fnfErr) FSpCreate(&spec, type == 'TEXT' ? 'ttxt' : 'SSH7', type, smSystemScript);
 	if (FSpOpenDF(&spec, fsRdWrPerm, &ref) != noErr) return -1;
 	SetEOF(ref, 0);
 	err = FSWrite(ref, &n, buf);
 	FSClose(ref);
 	return err == noErr ? 0 : -1;
-}
-
-#ifndef SSHD_DAEMON
-/* length and modification date (seconds) of a file in Preferences,
-   without opening it; 0 if it is not there (the terminal's look at the
-   background sshd's files) */
-static int pref_info(const char* name, long* len, unsigned long* mdat)
-{
-	FSSpec spec;
-	CInfoPBRec pb;
-	if (pref_spec(name, &spec) != noErr) return 0;
-	memset(&pb, 0, sizeof(pb));
-	pb.hFileInfo.ioNamePtr = spec.name;
-	pb.hFileInfo.ioVRefNum = spec.vRefNum;
-	pb.hFileInfo.ioDirID = spec.parID;
-	pb.hFileInfo.ioFDirIndex = 0;
-	if (PBGetCatInfoSync(&pb) != noErr) return 0;
-	*len = pb.hFileInfo.ioFlLgLen;
-	*mdat = pb.hFileInfo.ioFlMdDat;
-	return 1;
-}
-#endif
-
-/* ------------------------------------------------------------------ */
-/* the background sshd (SevenTTYd, DAEMON.md step 4)                   */
-/* ------------------------------------------------------------------ */
-
-/* The daemon writes this file at every launch.  It marks an installed
-   daemon: older versions never touch it (a line in the settings file
-   would be dropped by their save_config).  While it exists, or while a
-   daemon runs, the terminal leaves the shared sshd files alone (see
-   files_owned).  "sshd daemon forget" deletes it. */
-#define DAEMON_MARK_FILE "SevenTTY sshd daemon"
-
-/* the terminal's creator: the files the sshd code creates carry it, and
-   an old SevenTTY with its own server runs with it */
-#define TERMINAL_CREATOR 'SSH7'
-
-int sshd_daemon_present(void)
-{
-	ProcessSerialNumber psn;
-	ProcessInfoRec info;
-	FSSpec spec;
-
-	psn.highLongOfPSN = 0;
-	psn.lowLongOfPSN = kNoProcess;
-	while (GetNextProcess(&psn) == noErr)
-	{
-		memset(&info, 0, sizeof(info));
-		info.processInfoLength = sizeof(info);
-		if (GetProcessInformation(&psn, &info) != noErr) continue;
-		if (info.processSignature == DAEMON_CREATOR &&
-		    (info.processMode & modeOnlyBackground) != 0)
-			return 2;
-	}
-	return pref_spec(DAEMON_MARK_FILE, &spec) == noErr ? 1 : 0;
-}
-
-/* 1 = this program is the background sshd */
-static int daemon_self(void)
-{
-#ifdef SSHD_DAEMON
-	return 1;
-#else
-	return 0;
-#endif
-}
-
-/* 1 = this program may write the shared sshd files (settings, host key,
-   seed, log and activity trims, startup item).  The daemon always may;
-   the terminal only while no daemon is installed or running.  Asked
-   afresh each time: a daemon can be launched or quit meanwhile. */
-static int files_owned(void)
-{
-	return daemon_self() || sshd_daemon_present() == 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -475,7 +397,6 @@ static void load_config(void)
 			else if (strncmp(line, "hw ", 3) == 0) cfg.hw = atoi(line + 3);
 			else if (strncmp(line, "log ", 4) == 0) log_enabled = atoi(line + 4);
 			else if (strcmp(line, "seeded 1") == 0) cfg.seeded = 1;
-			else if (strcmp(line, "exec-headless 1") == 0) cfg.exec_headless = 1;
 			else if (strncmp(line, "setup ", 6) == 0) { strncpy(cfg.setupid, line + 6, sizeof(cfg.setupid) - 1); }
 			else if (strncmp(line, "relay ", 6) == 0 || strncmp(line, "relay-off ", 10) == 0)
 			{
@@ -506,9 +427,7 @@ static void load_config(void)
 	}
 
 	cfg.have_hostkey = read_file(HKEY_FILE, cfg.hostkey, 32) == 32;
-	if (migrated && !files_owned())
-		sshd_log("password: old clear-text setting left as it is (the background sshd owns the settings)");
-	else if (migrated)
+	if (migrated)
 	{
 		if (save_config() == 0)
 			sshd_log("password: old clear-text setting replaced by a hash (%lu ms, %lu KiB, %lu pass%s)",
@@ -554,8 +473,6 @@ static int save_config(void)
 	p += sprintf(p, "hw %d\r", cfg.hw);
 	p += sprintf(p, "log %d\r", log_enabled);
 	if (cfg.seeded) p += sprintf(p, "seeded 1\r");
-	/* only when on: older versions skip the line and keep the exec tab */
-	if (cfg.exec_headless) p += sprintf(p, "exec-headless 1\r");
 	if (cfg.setupid[0]) p += sprintf(p, "setup %s\r", cfg.setupid);
 	if (cfg.relay_ip)
 		p += sprintf(p, "%s %lu.%lu.%lu.%lu %u %s\r", cfg.relay_on ? "relay" : "relay-off", cfg.relay_ip >> 24, (cfg.relay_ip >> 16) & 255,
@@ -578,22 +495,13 @@ static void save_seed(void)
 	write_file(SEED_FILE, seed, 32, 'rand');
 }
 
-/* the routine saves (after a connection, at quit): not while the
-   background sshd owns the seed file; explicit ones ('sshd seed',
-   starting the server) always save */
-static void save_seed_owned(void)
-{
-	if (files_owned()) save_seed();
-}
-
 /* ------------------------------------------------------------------ */
 /* server state                                                        */
 /* ------------------------------------------------------------------ */
 
-#define BIND_TRIES        30    /* s; a handover must finish within this */
-#define BIND_TRIES_DAEMON 120
-#define BIND_TRIES_HANDOVER 180 /* daemon, while another copy runs: its
-                                   handover default (120 s) and a minute */
+#define BIND_TRIES_DAEMON 120   /* s the server thread retries a busy port */
+#define BIND_TRIES_HANDOVER 180 /* while another copy runs: its handover
+                                   default (120 s) and a minute */
 
 static struct
 {
@@ -605,14 +513,14 @@ static struct
 	char peer[32];
 	unsigned long peer_ip;
 
-	int session_idx;        /* SevenTTY session for this login, -1 = none */
-	int opening;            /* inside new_session(): adopt the remote tab */
+	int session_idx;        /* shell session of this login, -1 = none */
+	int opening;            /* inside new_headless_session(): adopt its output */
 	int want_shell, want_exec, exec_mode, exec_running;
 	int has_pty, cols, rows;  /* the client asked for a pty, and its size */
 	char exec_cmd[512];
 	int closed_pending;     /* connection ended, main thread must clean up */
-	int ended;              /* the login's session was ended ("exit", tab closed) */
-	int ended_status;       /* its last exit status (0 if closed at the Mac) */
+	int ended;              /* the login's session was ended ("exit", Ctrl-D) */
+	int ended_status;       /* its last exit status (0 if ended otherwise) */
 	int shell_exit;         /* the session is ending by "exit" or Ctrl-D */
 	int stdin_eof;          /* client sent EOF on the channel (end of stdin) */
 	int exec_status;        /* exit status sent when the exec command ends */
@@ -627,44 +535,39 @@ static struct
 
 	char last_error[96];
 	long connections;
-	int quit_after;         /* "sshd quit": leave SevenTTY when the client is gone */
+	int quit_after;         /* "sshd quit": quit SevenTTYd when the client is gone */
 	int via_relay;          /* this login came through sshd relay */
 	long handover_after;    /* "sshd handover": stand by this many s after logout */
-	long login_t0;          /* activity tab: when the current connection came in */
+	long login_t0;          /* activity file: when the current connection came in */
 	char act_src[24];       /* "relay" or the client's address */
 	char act_name[32];      /* exec: the command name */
-	int prev_sid;           /* the window's active tab before the ssh tab opened */
 	int act_shell;          /* a shell login is open: log its logout */
 	int act_quiet;          /* this exec was "sshd note": no line of its own */
 	int took_over;          /* port 22 was busy at start: an older copy handed over */
+	int old_terminal;       /* at start an old SevenTTY ran and no other copy of us */
+	int port_held;          /* the bind found port 22 in use (not just TCP/IP starting) */
 	int listening;          /* port bound, the listener loop runs */
 	long listen_since;      /* TickCount when the port was bound */
 	int alias_pending;      /* launched beside another copy: startup item not yet moved */
 	int bind_tries;         /* seconds the server thread retries a busy port 22 */
 } S = {
-	.bind_tries = BIND_TRIES,
+	.bind_tries = BIND_TRIES_DAEMON,
 	.tid = kNoThreadID,
 	.listener = kOTInvalidEndpointRef,
 	.ep = kOTInvalidEndpointRef,
 	.session_idx = -1,
-	.prev_sid = -1,
 };
 
 static int in_dispatch;
-static int daemon_wait;            /* terminal: a background sshd is installed or ran (daemon_poll) */
-static long daemon_absent_since;   /* terminal: TickCount since when none runs; 0 = one runs */
-static int daemon_no_fallback;     /* terminal: "sshd stop" typed: no fallback server */
-#ifdef SSHD_DAEMON
 static long boot_t0;               /* TickCount at launch */
-static int legacy_quit_ok;         /* first daemon launch (no marker yet), no other daemon */
-#endif
 static struct { int on; long until; long quit_at; } SB;   /* handover standby ("sshd handover") */
 static void flush_output(void);
 static int hello_pending;          /* first install: report to setup_block.py */
+static char hello_note[200];       /* first install: daemon_note on the main thread, "" = none */
 static void send_hello(void);
 
 static void set_error_quiet(const char* msg) { strncpy(S.last_error, msg, sizeof(S.last_error) - 1); }
-static int boot_retrying;           /* daemon: retries after boot log each error once */
+static int boot_retrying;           /* retries after boot log each error once */
 static void set_error(const char* msg)
 {
 	if (!boot_retrying || strcmp(msg, S.last_error) != 0) sshd_log("error: %s", msg);
@@ -964,14 +867,13 @@ static void busy_poll(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* activity tab: what sshd does, one timestamped line per event        */
+/* activity file: what sshd does, one timestamped line per event       */
 /* ------------------------------------------------------------------ */
 
 /* Lines are queued (the server thread produces some of them).  On the
    main thread sshd_mac_idle() appends them to Preferences:SevenTTY
-   activity, a text file that keeps the history across launches, and
-   writes them into a tab of their own, colored by kind.  A new tab shows
-   today's lines from the file first.
+   activity, a text file that keeps the history across launches;
+   'sshd activity' prints them, colored by kind.
 
    File line: "2026-12-01 10:12:42 +* text": the kind (' ' info, '+' ok,
    '~' warning, '!' failure) and '*' for a note from "sshd note" (bold). */
@@ -979,15 +881,12 @@ static void busy_poll(void)
 #define ACT_MAX   (128L * 1024)   /* at launch: keep the last ACT_KEEP when larger */
 #define ACT_KEEP  (64L * 1024)
 #define ACT_QUEUE 24
-#define ACT_SHOW  150             /* at most this many of today's lines in a new tab */
 
 static struct
 {
 	char q[ACT_QUEUE][ACT_WIDTH];   /* "2026-12-01 10:12:42 +* text" */
 	int n;
-	int tab;
-	int front;
-} A = { .tab = -1 };
+} A;
 
 static void act_add_at(unsigned long secs, int kind, int note, const char* text)
 {
@@ -1002,7 +901,7 @@ static void act_add_at(unsigned long secs, int kind, int note, const char* text)
 	if (n < 0 || n >= ACT_WIDTH) n = 0;
 	/* the text is cut to fit; no control characters (a note or a command
 	   name from a client): a CR would start a line of its own in the file,
-	   an ESC would reach the activity tab's terminal */
+	   an ESC would reach the terminal of whoever runs 'sshd activity' */
 	for (; *text && n < ACT_WIDTH - 1; text++, n++)
 		line[n] = ((unsigned char)*text < 0x20 || *text == 0x7f) ? '?' : *text;
 	line[n] = 0;
@@ -1036,8 +935,6 @@ static void group_flush(void)
 	G.count = 0;
 	act_add_at(G.first, K_INFO, 0, text);
 }
-
-static int A_remote_seen;   /* remote work since the last local key (see sshd_mac_local_key) */
 
 static void act_exec(const char* src, const char* name, int status)
 {
@@ -1073,7 +970,6 @@ static void act_exec(const char* src, const char* name, int status)
 	if (status) G.nonzero++;
 	G.last_status = status;
 	G.last = TickCount();
-	A_remote_seen = 1;
 }
 
 static void act_add(int kind, int note, const char* text)
@@ -1146,17 +1042,6 @@ static void act_trim(void)
 	FlushVol(NULL, spec.vRefNum);
 }
 
-#ifndef SSHD_DAEMON
-/* terminal: bytes of the activity file shown so far while it follows the
-   file for a background sshd (act_tail); -1 = not following */
-static long tail_pos = -1;
-/* the bytes of our own last append [own_from, own_to): the tail skips
-   lines that start there, even when it had not reached the end of the
-   file before the append (act_append) */
-static long own_from = -1, own_to = -1;
-#define ACT_OWN(off) ((off) >= own_from && (off) < own_to)
-#endif
-
 static void act_append(void)
 {
 	FSSpec spec; short ref; long eof = 0, n; OSErr err;
@@ -1173,12 +1058,6 @@ static void act_append(void)
 		n = 1;
 		FSWrite(ref, &n, "\r");
 	}
-#ifndef SSHD_DAEMON
-	/* our own lines go to the tab directly: the tail skips them */
-	own_from = eof;
-	if (GetEOF(ref, &own_to) != noErr) own_to = own_from;
-	if (tail_pos == eof) tail_pos = own_to;
-#endif
 	FSClose(ref);
 	FlushVol(NULL, spec.vRefNum);
 }
@@ -1227,221 +1106,23 @@ static int act_print_day(int idx, const char* day, int max, int full)
 
 /* What happened on day (YYYY-MM-DD) from since_tod (seconds of the day)
    on (act_summarize).  "" when nothing. */
-static void act_summary(const char* day, long since_tod, int remote_only, char* out, size_t outn)
+static void act_summary(const char* day, long since_tod, char* out, size_t outn)
 {
 	long n;
 	char* buf = act_read(&n);
 	out[0] = 0;
 	if (!buf) return;
-	act_summarize(buf, n, day, since_tod, remote_only, out, outn);
+	act_summarize(buf, n, day, since_tod, out, outn);
 	DisposePtr(buf);
 }
 
-#ifdef SSHD_DAEMON
-
-/* the background sshd has no windows: the queued lines go to the
-   activity file only ('sshd activity' prints them) */
+/* the queued lines go to the activity file ('sshd activity' prints them) */
 static void act_flush(void)
 {
 	if (A.n == 0) return;
 	act_append();
 	A.n = 0;
-	A.front = 0;
 }
-
-#else
-
-static int pick_window(void);
-
-/* make a tab the window's active one and redraw it all */
-static void act_show(struct window_context* wc, int sid)
-{
-	if (wc->session_ids[wc->active_session_idx] != sid) switch_session(wc, sid);
-	set_window_title(wc->win, sessions[sid].tab_label, strlen(sessions[sid].tab_label));
-	console_mark_full_dirty(sid);
-	sessions[sid].scrollbar_dirty = 1;
-	SetPort(wc->win);
-	InvalRect(&wc->win->portRect);
-	wc->needs_redraw = 1;
-}
-
-static int act_tab_open(void)
-{
-	return A.tab >= 0 && sessions[A.tab].in_use && sessions[A.tab].log_only;
-}
-
-/* today's lines from the file, and what they add up to */
-static void act_fill_tab(void)
-{
-	char day[11];
-	char sum[ACT_WIDTH], line[ACT_WIDTH + 48];
-	act_today(day);
-	act_print_day(A.tab, day, ACT_SHOW, 0);
-	act_summary(day, 0, 0, sum, sizeof(sum));
-	snprintf(line, sizeof(line), "\033[36m--- today so far: %s ---\033[0m\r\n", sum[0] ? sum : "nothing yet");
-	shell_write(A.tab, line);
-}
-
-/* (re)open the tab with today's lines from the file, then give the
-   window back its active tab (unless A.front).  0 = no tab. */
-static int act_open_tab(void)
-{
-	int wid = pick_window();
-	int prev;
-	struct window_context* wc;
-	A.tab = -1;
-	if (wid < 0) return 0;
-	wc = &windows[wid];
-	prev = wc->num_sessions > 0 ? wc->session_ids[wc->active_session_idx] : -1;
-	shell_next_session_log(1);
-	A.tab = new_session(wc, SESSION_LOCAL);
-	shell_next_session_log(0);
-	if (A.tab < 0) return 0;
-	snprintf(sessions[A.tab].tab_label, sizeof(sessions[A.tab].tab_label), "sshd activity");
-	shell_write(A.tab, "\033[?25l");   /* no cursor: nothing is typed here */
-	act_fill_tab();
-	if (prev >= 0 && sessions[prev].in_use && !A.front) act_show(wc, prev);
-	return 1;
-}
-
-/* through the relay: show the tab, unless someone is typing at the Mac
-   (a key in the last minute) or a remote shell tab is open */
-static void act_front(void)
-{
-	unsigned long k = shell_last_local_key();
-	struct window_context* wc = A.tab >= 0 ? window_for_session(A.tab) : NULL;
-	A.front = 0;
-	if (wc && S.session_idx < 0 && (k == 0 || TickCount() - k > 60L * 60))
-		act_show(wc, A.tab);
-}
-
-/* While a background sshd is installed (daemon_wait) the terminal
-   follows the activity file, which the daemon writes: once a second
-   (force: now) new whole lines go into the tab, which opens on the
-   first.  A last line without its CR yet waits.  A file that shrank was
-   trimmed (the daemon does that at launch): the tab shows today again.
-   A relay login, logout or command line brings the tab to the front,
-   as for our own logins (commands come grouped, after GROUP_GAP).
-   Lines written before the terminal followed the file are shown only
-   when the tab opens. */
-#define TAIL_POLL  60L      /* ticks */
-#define TAIL_CHUNK 4096L    /* bytes read at a time */
-static long tail_next;
-
-/* one look; 1 = it read lines and more are waiting */
-static int act_tail_step(int force)
-{
-	long now = TickCount(), len, n, used = 0, start;
-	unsigned long mdat;
-	FSSpec spec;
-	short ref;
-	char* buf;
-	int front = 0, any = 0;
-
-	if (!daemon_wait) { tail_pos = -1; return 0; }
-	if (!force && now - tail_next < 0) return 0;
-	tail_next = now + TAIL_POLL;
-	if (!pref_info(ACT_FILE, &len, &mdat)) len = 0;
-	if (tail_pos < 0) { tail_pos = len; return 0; }   /* from now on */
-	if (len < tail_pos)
-	{
-		tail_pos = len;
-		own_from = own_to = -1;
-		if (act_tab_open())
-		{
-			shell_write(A.tab, "\033[H\033[2J\033[36m--- activity file trimmed ---\033[0m\r\n");
-			act_fill_tab();
-		}
-		return 0;
-	}
-	if (len == tail_pos) return 0;
-	n = len - tail_pos > TAIL_CHUNK ? TAIL_CHUNK : len - tail_pos;
-	if (pref_spec(ACT_FILE, &spec) != noErr || FSpOpenDF(&spec, fsRdPerm, &ref) != noErr) return 0;
-	buf = NewPtr(n + 1);
-	if (!buf) { FSClose(ref); return 0; }
-	start = tail_pos;
-	SetFPos(ref, fsFromStart, start);
-	if (FSRead(ref, &n, buf) != noErr && n <= 0) n = 0;
-	FSClose(ref);
-	buf[n] = 0;
-
-	/* the whole lines in it; used = bytes up to the last CR */
-	{
-		long i, b = 0;
-		for (i = 0; i < n; i++)
-			if (buf[i] == '\r' || buf[i] == 0)
-			{
-				buf[i] = 0;
-				if (i - b >= ACT_MIN_LINE && !ACT_OWN(start + b))
-				{
-					any = 1;
-					/* the relay source's lines (login, logout, commands),
-					   as remote_session_opened does for our own; not
-					   the link's state ("relay connected") */
-					if (strncmp(buf + b + 23, "relay: ", 7) == 0 &&
-					    !strstr(buf + b + 23, "turned away")) front = 1;
-				}
-				used = i + 1;
-				b = i + 1;
-			}
-		/* a full chunk without a line end is no activity line: skip it */
-		if (used == 0 && n == TAIL_CHUNK) used = n;
-	}
-	tail_pos = start + used;
-	if (any)
-	{
-		A_remote_seen = 1;      /* someone else wrote it: work since the last key */
-		if (front) A.front = 1;
-		if (!act_tab_open())
-		{
-			act_open_tab();     /* shows today's lines, these with them */
-			tail_pos = len;
-		}
-		else
-		{
-			long b = 0;
-			while (b < used)
-			{
-				long e = b;
-				while (e < used && buf[e]) e++;
-				if (e - b >= ACT_MIN_LINE && !ACT_OWN(start + b)) act_write_line(A.tab, buf + b, 0);
-				b = e + 1;
-			}
-		}
-		if (A.front) act_front();
-	}
-	DisposePtr(buf);
-	return used > 0 && tail_pos >= 0 && tail_pos < len;
-}
-
-/* force: now, and all of it (act_flush needs the tail at the end) */
-static void act_tail(int force)
-{
-	int k;
-	if (!act_tail_step(force) || !force) return;
-	for (k = 0; k < 64 && act_tail_step(1); k++) {}
-}
-
-static void act_flush(void)
-{
-	int i;
-	if (A.n == 0) return;
-	/* the daemon's lines first: ours then follow them in the file, and
-	   the tail does not read ours back (act_append) */
-	if (tail_pos >= 0) act_tail(1);
-	act_append();
-	if (!act_tab_open())
-	{
-		/* the queue is in the file now: the new tab shows it */
-		if (!act_open_tab()) { A.n = 0; return; }
-	}
-	else
-		for (i = 0; i < A.n; i++) act_write_line(A.tab, A.q[i], 0);
-	A.n = 0;
-	if (A.front) act_front();
-}
-
-#endif /* SSHD_DAEMON */
 
 static void act_duration(char* out, size_t n, long ticks)
 {
@@ -1455,7 +1136,7 @@ static void act_duration(char* out, size_t n, long ticks)
 /* sshd relay: dial out to a relay server and serve ssh over that link */
 /* ------------------------------------------------------------------ */
 
-/* For a Mac behind NAT.  SevenTTY keeps one outgoing TCP connection to
+/* For a Mac behind NAT.  SevenTTYd keeps one outgoing TCP connection to
    the relay (tools/relay.py):
 
      relay -> Mac   "SEVENTTY-RELAY1 <nonce>\n"
@@ -1468,12 +1149,12 @@ static void act_duration(char* out, size_t n, long ticks)
 
    The secret never crosses the wire.  SSH itself is end to end, so the
    relay only sees encrypted bytes.  Logins through the relay never take
-   the password, and hardware commands treat them as not local. */
+   the password and never get hardware writes. */
 #define RELAY_BACKOFF_MIN (5L * 60)       /* ticks */
 #define RELAY_BACKOFF_MAX (60L * 60)        /* back within a minute after an outage */
 #define RELAY_HANDSHAKE   (20L * 60)      /* connect + challenge */
 #define RELAY_SILENCE     (100L * 60)     /* no keepalive from the relay */
-#define RELAY_GO_WAIT     (15L * 60)      /* "G" seen but busy with a local login */
+#define RELAY_GO_WAIT     (15L * 60)      /* "G" seen but busy with a direct login */
 
 enum { R_OFF, R_IDLE, R_CONNECTING, R_CHALLENGE, R_WAIT_OK, R_WAITING, R_GO, R_SERVING };
 static struct
@@ -1487,7 +1168,7 @@ static struct
 	char line[96];
 	int line_len;
 	char status[64];
-	int up;                 /* link announced in the activity tab */
+	int up;                 /* link announced in the activity file */
 } R = { .ep = kOTInvalidEndpointRef };
 
 static void hmac_sha256(const uint8_t* key, size_t klen, const uint8_t* msg, size_t mlen, uint8_t out[32])
@@ -1808,10 +1489,11 @@ static pascal void* server_thread(void* arg)
 	req.addr.len = sizeof(addr);
 	req.addr.maxlen = sizeof(addr);
 	req.qlen = 1;
-	/* the port may still be held by the previous SevenTTY version that is
-	   quitting (see "sshd quit"): retry once a second for S.bind_tries s
-	   (30; the daemon 120, as TCP/IP may still be starting at boot).  OT
-	   may also bind a different port than asked, so check what we got. */
+	/* the port may still be held by the previous copy that is quitting
+	   (see "sshd handover"), or by an old SevenTTY with its own server, and
+	   TCP/IP may still be starting at boot: retry once a second for
+	   S.bind_tries s.  OT may also bind a different port than asked, so
+	   check what we got. */
 	for (tries = 0; ; tries++)
 	{
 		TBind ret;
@@ -1825,13 +1507,9 @@ static pascal void* server_thread(void* arg)
 		if (err == noErr && raddr.fPort == cfg.port)
 		{
 			if (tries > 0) S.took_over = 1;
-#ifdef SSHD_DAEMON
-			/* bound at once: nobody handed the port over, and no later
-			   takeover in this process is a first launch */
-			else legacy_quit_ok = 0;
-#endif
 			break;
 		}
+		if (err == kOTAddressBusyErr || err == noErr) S.port_held = 1;
 		if (err == noErr) OTUnbind(S.listener);
 		if (S.stop || tries >= S.bind_tries) { set_error("could not bind port (in use?)"); goto out; }
 		if (tries == 0) { sshd_log("OTBind err %ld, got port %u", (long)err, (unsigned)raddr.fPort); set_error("port busy, retrying"); }
@@ -2009,11 +1687,16 @@ static int make_hostkey(void)
 static int other_copies(int ask_quit);
 static int copies_of(OSType sig, int background, int ask_quit);
 
+/* creator of an old SevenTTY (the terminal), which ran its own sshd and
+   held port 22 while it did */
+#define OLD_TERMINAL_CREATOR 'SSH7'
+#define SEED_ERROR "no host key, and no seed was ever given"
+
 static int server_start(void)
 {
 	OSErr err;
 	if (S.running) return 1;
-	/* the rest of SevenTTY initializes OT lazily per command; we must too,
+	/* the shell initializes OT lazily per command; we must too,
 	   before the thread touches any OT call (also covers autostart) */
 	if (InitOpenTransport() != noErr) { set_error("Open Transport not available"); return 0; }
 	if (!buffers_ok()) { set_error("out of memory"); return 0; }
@@ -2021,7 +1704,7 @@ static int server_start(void)
 	{
 		/* the pool holds only timing until someone adds real randomness;
 		   a host key made from that could be guessed */
-		set_error("no host key, and sshd seed has never run");
+		set_error(SEED_ERROR);
 		return 0;
 	}
 	if (!cfg.have_hostkey)
@@ -2029,12 +1712,16 @@ static int server_start(void)
 		sshd_log("generating host key");
 		if (!make_hostkey()) { set_error("could not save host key"); return 0; }
 	}
-#ifdef SSHD_DAEMON
-	/* another daemon or a terminal (an old one with its own server) runs:
-	   it may hold port 22 until its "sshd handover" login ends */
-	S.bind_tries = other_copies(0) > 0 || copies_of(TERMINAL_CREATOR, 0, 0) > 0
-	               ? BIND_TRIES_HANDOVER : BIND_TRIES_DAEMON;
-#endif
+	/* another copy, or an old SevenTTY with its own server, runs: it may
+	   hold port 22 until its "sshd handover" login ends or it is quit */
+	{
+		int copies = other_copies(0), old = copies_of(OLD_TERMINAL_CREATOR, 0, 0);
+		S.bind_tries = copies > 0 || old > 0 ? BIND_TRIES_HANDOVER : BIND_TRIES_DAEMON;
+		/* only an old SevenTTY that holds the port is asked to quit
+		   (handover_poll); one kept as an ssh client is left alone */
+		S.old_terminal = old > 0 && copies == 0;
+		S.port_held = 0;
+	}
 	sshd_log("starting server (port %u, %d keys, password %s, port retries %d s)", (unsigned)cfg.port,
 	         cfg.nkeys, cfg.have_pw ? "set" : "none", S.bind_tries);
 	S.stop = 0;
@@ -2175,21 +1862,28 @@ int sshd_mac_stdin(int session_idx, unsigned char* buf, size_t max)
 	return S.stdin_eof ? -1 : 0;
 }
 
+static int sshd_mac_is_remote(int session_idx);
+
 /* Hardware commands over ssh. Reads (peek, poll, pcicfg reads, vramdump)
-   are always allowed, at the Mac, from the LAN and through the relay: a
-   key holder can run any program anyway, so a gate only guards against
-   mistakes, and those are writes. Writes (poke, membuf, pcicfg write)
-   over ssh need "sshd hw on", set at the Mac, and a private address;
-   never through the relay. */
+   are always allowed, from the LAN and through the relay: a key holder
+   can run any program anyway, so a gate only guards against mistakes,
+   and those are writes. Writes (poke, membuf, pcicfg write) need "sshd hw
+   on" (typed in a direct login) and a private address; never through the
+   relay, and never for a session that is not the current login (one
+   whose client is gone). */
 int sshd_mac_hw_allowed(int session_idx, int write, char* why, size_t why_len)
 {
 	unsigned long ip = S.peer_ip;
 	int lan;
-	if (!sshd_mac_is_remote(session_idx)) return 1;
 	if (!write) return 1;
+	if (!sshd_mac_is_remote(session_idx))
+	{
+		snprintf(why, why_len, "writes only for the current ssh login");
+		return 0;
+	}
 	if (!cfg.hw)
 	{
-		snprintf(why, why_len, "writes over ssh are off; turn them on at the Mac with 'sshd hw on'");
+		snprintf(why, why_len, "writes over ssh are off; turn them on with 'sshd hw on' (not through the relay)");
 		return 0;
 	}
 	if (S.via_relay)
@@ -2211,8 +1905,6 @@ int sshd_mac_hw_allowed(int session_idx, int write, char* why, size_t why_len)
 
 void sshd_mac_logline(const char* msg) { sshd_log("%s", msg); }
 
-const char* sshd_mac_last_error(void) { return S.last_error; }
-
 /* configured to serve: autostart on and a password or key set */
 int sshd_mac_wants_server(void) { return cfg.autostart && (cfg.have_pw || cfg.nkeys > 0); }
 
@@ -2225,8 +1917,8 @@ int sshd_mac_active(void) { return S.conn != NULL || S.closed_pending; }
 
 /* session_teardown(): a session is going away. For the login's own
    session sshd_mac_idle ends the login on its next pass; this replaces
-   polling in_use, which missed a slot that new_session() had already
-   handed out again. Safe to call twice. */
+   polling in_use, which missed a slot that had already been handed out
+   again. Safe to call twice. */
 void sshd_mac_session_closed(int session_idx)
 {
 	if (session_idx < 0) return;
@@ -2234,22 +1926,19 @@ void sshd_mac_session_closed(int session_idx)
 	{
 		S.session_idx = -1;
 		S.ended = 1;
-		/* "exit" and Ctrl-D return the last status; a tab closed at
-		   the Mac (Cmd-W, close box) returns 0 */
+		/* "exit" and Ctrl-D return the last status; any other end
+		   (quit) returns 0 */
 		S.ended_status = S.shell_exit ? shell_get_status(session_idx) : 0;
 		S.shell_exit = 0;
 	}
-	if (session_idx == A.tab) A.tab = -1;
 }
 
-/* shell_close_tab(): the login's session ends by "exit" or Ctrl-D, so
-   its teardown reports the last status to the client */
+/* shell_end_session() in shell.c: the login's session ends by "exit"
+   or Ctrl-D, so its teardown reports the last status to the client */
 void sshd_mac_shell_exit(int session_idx)
 {
 	if (session_idx >= 0 && session_idx == S.session_idx) S.shell_exit = 1;
 }
-
-int sshd_mac_running(void) { return S.running; }
 
 int sshd_mac_has_tty(int session_idx)
 {
@@ -2262,7 +1951,8 @@ int sshd_mac_rows(int session_idx)
 	return S.rows;
 }
 
-int sshd_mac_is_remote(int session_idx)
+/* 1 = this session is the current login's (its client is connected) */
+static int sshd_mac_is_remote(int session_idx)
 {
 	return session_idx >= 0 && session_idx == S.session_idx;
 }
@@ -2296,7 +1986,8 @@ static int push_output(const char* utf8, size_t len);
 
 void sshd_mac_output(int session_idx, const char* utf8, size_t len)
 {
-	/* shell_init() prints banner + prompt before new_session() returns */
+	/* shell_init() prints banner + prompt before new_headless_session()
+	   returns */
 	if (S.opening && S.session_idx < 0 && session_idx >= 0 && sessions[session_idx].remote)
 		S.session_idx = session_idx;
 	if (session_idx != S.session_idx || session_idx < 0) return;
@@ -2339,60 +2030,12 @@ static int push_output(const char* utf8, size_t len)
 	return 0;
 }
 
-#ifdef SSHD_DAEMON
-
-/* no tabs in the background sshd: nothing to give back */
-static void restore_prev_tab(void)
-{
-	S.prev_sid = -1;
-}
-
-#else
-
-static int pick_window(void)
-{
-	if (num_windows > 0 && windows[active_window].in_use) return active_window;
-	{
-		int i;
-		for (i = 0; i < MAX_WINDOWS; i++) if (windows[i].in_use) return i;
-	}
-	return new_window();
-}
-
-/* after an ssh tab closed: back to the tab that was active before it */
-static void restore_prev_tab(void)
-{
-	int sid = S.prev_sid;
-	struct window_context* wc;
-	S.prev_sid = -1;
-	if (sid < 0 || !sessions[sid].in_use) return;
-	wc = window_for_session(sid);
-	if (wc) act_show(wc, sid);
-}
-
-#endif /* SSHD_DAEMON */
-
-/* both kinds of login session are open: the activity bookkeeping */
-static void remote_session_opened(int exec_mode)
-{
-	/* an address fits; %.*s tells the compiler so */
-	snprintf(S.act_src, sizeof(S.act_src), "%.*s", (int)sizeof(S.act_src) - 1, S.via_relay ? "relay" : S.peer);
-	S.act_name[0] = 0;
-	if (!exec_mode) { actk(K_INFO, "%s: login, shell", S.act_src); S.act_shell = 1; }
-	A_remote_seen = 1;
-	if (S.via_relay) A.front = 1;
-}
-
-#ifdef SSHD_DAEMON
-
-/* the background sshd: shell logins and exec commands both run in a
-   session without window, tab, vterm or scrollback; a shell login gets
-   a command history */
+/* Shell logins and exec commands both run in a headless session;
+   a shell login gets a command history. */
 static void open_remote_session(int exec_mode)
 {
 	int idx;
 	sshd_log("opening %s session", exec_mode ? "exec" : "shell");
-	S.prev_sid = -1;
 	S.shell_exit = 0;
 	shell_next_session_remote(exec_mode ? 2 : 1);
 	S.opening = 1;
@@ -2401,116 +2044,15 @@ static void open_remote_session(int exec_mode)
 	shell_next_session_remote(0);
 	if (idx < 0) { sshd_log("no free session"); S.session_idx = -1; sshd_disconnect(S.conn, "no free session"); return; }
 	S.session_idx = idx;
-	snprintf(sessions[idx].tab_label, sizeof(sessions[idx].tab_label), "ssh %s", S.peer);
-	remote_session_opened(exec_mode);
-}
-
-#else
-
-static void open_remote_session(int exec_mode)
-{
-	int wid = pick_window();
-	int idx;
-	if (wid < 0) { sshd_log("could not open a window"); sshd_disconnect(S.conn, "could not open a window"); return; }
-	sshd_log("opening %s tab", exec_mode ? "exec" : "shell");
-	S.prev_sid = windows[wid].num_sessions > 0 ? windows[wid].session_ids[windows[wid].active_session_idx] : -1;
-
-	shell_next_session_remote(exec_mode ? 2 : 1);
-	S.shell_exit = 0;
-	S.opening = 1;
-	idx = new_session(&windows[wid], SESSION_LOCAL);
-	S.opening = 0;
-	shell_next_session_remote(0);
-	if (idx < 0) { sshd_log("no free session"); S.session_idx = -1; sshd_disconnect(S.conn, "no free session"); return; }
-	S.session_idx = idx;
-	snprintf(sessions[idx].tab_label, sizeof(sessions[idx].tab_label),
-	         "ssh %s", S.peer);
-	/* new_session() titled the window with the tab's first name */
-	if (windows[wid].session_ids[windows[wid].active_session_idx] == idx)
-		set_window_title(windows[wid].win, sessions[idx].tab_label, strlen(sessions[idx].tab_label));
-	windows[wid].needs_redraw = 1;
-	remote_session_opened(exec_mode);
-}
-
-#endif /* SSHD_DAEMON */
-
-/* "sshd exec headless on": an exec runs in a session without window,
-   tab, vterm or scrollback; its output goes only to the client, and
-   the activity tab gets its line as before. No window is needed. */
-static void open_exec_session(void)
-{
-	int idx;
-	sshd_log("opening exec (no tab)");
-	S.prev_sid = -1;   /* no tab of ours to give back */
-
-	S.shell_exit = 0;
-	shell_next_session_remote(2);
-	S.opening = 1;
-	idx = new_headless_session(0);
-	S.opening = 0;
-	shell_next_session_remote(0);
-	if (idx < 0) { sshd_log("no free session"); S.session_idx = -1; sshd_disconnect(S.conn, "no free session"); return; }
-	S.session_idx = idx;
-	remote_session_opened(1);
+	/* an address fits; %.*s tells the compiler so */
+	snprintf(S.act_src, sizeof(S.act_src), "%.*s", (int)sizeof(S.act_src) - 1, S.via_relay ? "relay" : S.peer);
+	S.act_name[0] = 0;
+	if (!exec_mode) { actk(K_INFO, "%s: login, shell", S.act_src); S.act_shell = 1; }
 }
 
 /* ------------------------------------------------------------------ */
-/* window titles and the blinking menu bar icon                        */
+/* the blinking menu bar icon                                          */
 /* ------------------------------------------------------------------ */
-
-static char title_status[48];
-
-const char* sshd_mac_title_status(void) { return title_status; }
-
-/* The first key typed at the Mac after remote work: a line above the
-   prompt with what happened since the last local key (or today), so whoever
-   sits at the Mac sees it.  Only at an empty prompt, so nothing being typed
-   is disturbed; otherwise it waits for the next empty prompt. */
-static long away_since_tod;    /* seconds of the day of the last local key (or launch), 0 = midnight */
-static char away_day[11];
-
-/* at launch: the first summary starts here, not at midnight (lines from
-   an earlier run, or from a daemon before this launch, are not news) */
-static void away_reset(void)
-{
-	unsigned long secs;
-	DateTimeRec d;
-	GetDateTime(&secs);
-	SecondsToDate(secs, &d);
-	act_today(away_day);
-	away_since_tod = d.hour * 3600L + d.minute * 60L + d.second;
-}
-
-void sshd_mac_local_key(int idx)
-{
-	unsigned long secs;
-	DateTimeRec d;
-	char day[11];
-	GetDateTime(&secs);
-	SecondsToDate(secs, &d);
-	act_today(day);
-	if (strcmp(day, away_day) != 0) { strcpy(away_day, day); away_since_tod = 0; }
-#ifndef SSHD_DAEMON
-	act_tail(0);
-#endif
-	if (A_remote_seen)
-	{
-		char sum[ACT_WIDTH], line[ACT_WIDTH + 96];
-		if (sessions[idx].shell_line_len != 0 || sessions[idx].worker_mode != WORKER_NONE) return;
-		group_flush();
-		act_flush();
-		act_summary(day, away_since_tod, 1, sum, sizeof(sum));
-		A_remote_seen = 0;
-		if (sum[0])
-		{
-			snprintf(line, sizeof(line), "\r\033[K\033[36m[since %02ld:%02ld over ssh: %s. See the sshd activity tab.]\033[0m\r\n",
-			         away_since_tod / 3600, (away_since_tod / 60) % 60, sum);
-			shell_write(idx, line);
-			shell_prompt(idx);
-		}
-	}
-	away_since_tod = d.hour * 3600L + d.minute * 60L + d.second;
-}
 
 /* 16x16 'SICN': a mast with radio waves, blinks in the menu bar (by the
    application menu) while someone uses the Mac through the relay */
@@ -2524,95 +2066,13 @@ static Handle nm_icon;
 static int nm_on;
 static long relay_seen;          /* TickCount of the last relay login, 0 = none */
 
-/* The background sshd writes its title status to this file (one line,
-   empty when there is nothing to say, and at quit); a terminal under it
-   shows the text in its window titles. */
-#define STATUS_FILE "SevenTTY sshd status"
-
-#ifndef SSHD_DAEMON
-
-static char ext_status[48];      /* the background sshd's status, "" = none */
-static long ext_next;            /* TickCount of the next look at the file */
-static long ext_len = -1;        /* the file as last read: length, */
-static unsigned long ext_mdat;   /* modification date */
-static unsigned long ext_read_at;  /* and when it was read (GetDateTime) */
-
-/* once a second while a background sshd is installed: its status file,
-   read again only when it changed.  "" when no daemon runs, so one that
-   quit or crashed leaves no stale "relay connected" behind. */
-static void ext_status_poll(void)
+/* the menu bar icon: blinks during and BLINK_AFTER after a relay login,
+   the sign at the Mac that someone uses it from afar */
+static void relay_icon_poll(void)
 {
-	long now = TickCount(), len, n;
-	unsigned long mdat;
-	char buf[sizeof(ext_status)];
-	if (now - ext_next < 0) return;
-	ext_next = now + 60;
-	if (!daemon_wait || sshd_daemon_present() != 2 || !pref_info(STATUS_FILE, &len, &mdat))
-	{
-		ext_status[0] = 0;
-		ext_len = -1;
-		return;
-	}
-	/* the date counts whole seconds: a read in the second of the last
-	   write may have come before it, so read again then */
-	if (len == ext_len && mdat == ext_mdat && ext_read_at > mdat) return;
-	GetDateTime(&ext_read_at);
-	ext_len = len;
-	ext_mdat = mdat;
-	n = len > 0 ? read_file(STATUS_FILE, buf, sizeof(buf) - 1) : 0;
-	if (n < 0) n = 0;
-	buf[n] = 0;
-	for (n = 0; buf[n]; n++)
-		if ((unsigned char)buf[n] < ' ') { buf[n] = 0; break; }
-	strcpy(ext_status, buf);
-}
-
-/* every window's title again, with the current status */
-static void titles_refresh(void)
-{
-	int i;
-	for (i = 0; i < MAX_WINDOWS; i++)
-		if (windows[i].in_use && windows[i].win && windows[i].num_sessions > 0)
-		{
-			int sid = windows[i].session_ids[windows[i].active_session_idx];
-			set_window_title(windows[i].win, sessions[sid].tab_label, strlen(sessions[sid].tab_label));
-		}
-}
-
-#endif /* !SSHD_DAEMON */
-
-static void status_poll(void)
-{
-	char now_status[48];
 	long now = TickCount();
 	int want;
 
-	/* title */
-	if (S.conn && S.session_idx >= 0)
-		snprintf(now_status, sizeof(now_status), S.via_relay ? "ssh login via relay" : "ssh login from %s", S.peer);
-	else if (S.running && RELAY_ACTIVE)
-		snprintf(now_status, sizeof(now_status), "%s", R.up ? "relay connected" : "relay not connected");
-	else if (SB.on)
-		snprintf(now_status, sizeof(now_status), "handing over to a newer copy");
-	else now_status[0] = 0;
-#ifndef SSHD_DAEMON
-	/* nothing of its own: the background sshd's, while it runs */
-	ext_status_poll();
-	if (!now_status[0]) strcpy(now_status, ext_status);
-#endif
-	if (strcmp(now_status, title_status) != 0)
-	{
-		strcpy(title_status, now_status);
-#ifdef SSHD_DAEMON
-		/* no windows here: the terminal reads it (ext_status_poll) */
-		if (write_file(STATUS_FILE, title_status, (long)strlen(title_status), 'TEXT') != 0)
-			sshd_log("could not write the status file");
-#else
-		titles_refresh();
-#endif
-	}
-
-	/* menu bar icon */
 	if (S.conn && S.via_relay) relay_seen = now;
 	want = relay_seen && now - relay_seen < BLINK_AFTER;
 	if (want && !nm_on)
@@ -2655,33 +2115,20 @@ static void status_poll(void)
 #define HANDOVER_QUIT_WAIT (20L * 60)
 
 
-/* the Startup Items alias (startitem_create, further down) */
-#ifdef SSHD_DAEMON
-/* its own name: older terminals only repoint an alias named
-   "SevenTTY sshd".  DAEMON_STARTITEM 0: the daemon makes no startup
-   item until its boot behaviour has passed its tests on a Mac
-   (MACTEST.md M4.6 and M4.7) */
+/* the Startup Items alias (startitem_create, further down); "daemon"
+   tells it from the alias an older SevenTTY made for itself */
 #define STARTITEM_NAME "SevenTTY sshd daemon"
-#ifndef DAEMON_STARTITEM
-#define DAEMON_STARTITEM 0
-#endif
-#else
-#define STARTITEM_NAME "SevenTTY sshd"
-#define DAEMON_STARTITEM 1
-#endif
 static int startitem_exists(void);
 static OSErr startitem_create(void);
 
 /* The alias an older SevenTTY made, "SevenTTY sshd", while it ran sshd
-   itself.  In the daemon: 1 = it is in Startup Items and is an alias to
-   a SevenTTY (the Finder and startitem_create give an alias the creator
-   of what it points at; the file is not resolved, so no volume is
-   mounted and no dialog can come up).  spec may be NULL.  Always 0 in
-   the terminal, where that name is its own alias. */
+   itself: 1 = it is in Startup Items and is an alias to a SevenTTY (the
+   Finder and startitem_create give an alias the creator of what it
+   points at; the file is not resolved, so no volume is mounted and no
+   dialog can come up).  spec may be NULL. */
 #define LEGACY_STARTITEM "SevenTTY sshd"
 static int legacy_alias(FSSpec* spec)
 {
-#ifdef SSHD_DAEMON
 	short vref;
 	long dir;
 	Str255 pname;
@@ -2692,15 +2139,11 @@ static int legacy_alias(FSSpec* spec)
 	c2pstr_n(pname, LEGACY_STARTITEM);
 	if (FSMakeFSSpec(vref, dir, pname, spec) != noErr) return 0;
 	if (FSpGetFInfo(spec, &fi) != noErr) return 0;
-	return (fi.fdFlags & kIsAlias) != 0 && fi.fdCreator == TERMINAL_CREATOR;
-#else
-	(void)spec;
-	return 0;
-#endif
+	return (fi.fdFlags & kIsAlias) != 0 && fi.fdCreator == OLD_TERMINAL_CREATOR;
 }
 
-/* once the daemon's own alias is made: the old one goes, or the Mac
-   would start the terminal at boot too */
+/* once our own alias is made: the old one goes, or the Mac would start
+   the old SevenTTY at boot too, and its server would take port 22 */
 static void legacy_alias_remove(void)
 {
 	FSSpec spec;
@@ -2742,7 +2185,7 @@ static int copies_of(OSType sig, int background, int ask_quit)
 				if (AECreateAppleEvent(kCoreEventClass, kAEQuitApplication, &target,
 				                       kAutoGenerateReturnID, kAnyTransactionID, &ev) == noErr)
 				{
-					AESend(&ev, &reply, kAENoReply, kAENormalPriority, kAEDefaultTimeout, NULL, NULL);
+					AESend(&ev, &reply, kAENoReply | kAENeverInteract, kAENormalPriority, kAEDefaultTimeout, NULL, NULL);
 					AEDisposeDesc(&ev);
 				}
 				AEDisposeDesc(&target);
@@ -2752,12 +2195,10 @@ static int copies_of(OSType sig, int background, int ask_quit)
 	return n;
 }
 
-/* other running copies of this program: in the daemon only background
-   copies (DAEMON.md step 7: a handover never quits a terminal, even if
-   the two ever shared a creator), in the terminal only terminals */
+/* other running copies of this program (background-only, DAEMON_CREATOR) */
 static int other_copies(int ask_quit)
 {
-	return copies_of(daemon_self() ? DAEMON_CREATOR : TERMINAL_CREATOR, daemon_self(), ask_quit);
+	return copies_of(DAEMON_CREATOR, 1, ask_quit);
 }
 
 static void standby_begin(long secs)
@@ -2770,118 +2211,6 @@ static void standby_begin(long secs)
 	SB.until = TickCount() + secs * 60;
 	SB.quit_at = 0;
 }
-
-#define AE_HAS_SERVER 'yild'   /* event class DAEMON_CREATOR: "I have port 22" */
-
-#ifndef SSHD_DAEMON
-
-/* A background sshd has the server: stand by no longer and leave the
-   port, the files and the startup item to it.  SevenTTY keeps running,
-   also with its last window hidden: the daemon has not yet served a
-   login, and if it quits or dies, daemon_poll serves sshd again after
-   DAEMON_GRACE, so the Mac stays reachable. */
-static void yield_to_daemon(const char* how)
-{
-	SB.on = 0;
-	daemon_wait = 1;
-	daemon_absent_since = 0;
-	sshd_log("handover: %s; not taking it back", how);
-	runlog_line("sshd handover: %s", how);
-	actk(K_INFO, "handover: %s", how);
-}
-
-/* The daemon sends this once it has taken port 22 over and is reachable
-   (terminals_yield).  Handling it also tells the daemon that this is a
-   terminal that knows about it: an older one, which has no handler, is
-   asked to quit instead (only at the daemon's first launch). */
-static pascal OSErr ae_has_server(const AppleEvent* ev, AppleEvent* reply, long refcon)
-{
-	(void)ev; (void)reply; (void)refcon;
-	if (SB.on && !S.running) yield_to_daemon("the background sshd took over");
-	else
-	{
-		daemon_wait = 1;           /* daemon_poll stops a server of ours */
-		daemon_absent_since = 0;
-	}
-	return noErr;
-}
-
-#else /* SSHD_DAEMON */
-
-/* runs on the main thread while AESend waits: the server thread (listener,
-   relay keepalives, a new login) keeps running */
-static pascal Boolean ae_wait_idle(EventRecord* ev, long* sleep, RgnHandle* rgn)
-{
-	(void)ev;
-	YieldToAnyThread();
-	*sleep = 6;
-	*rgn = NULL;
-	return false;
-}
-
-/* After a takeover (S.took_over): tell every terminal (creator 'SSH7',
-   not background-only) that this daemon has port 22, and wait up to 3 s
-   for each answer.  A terminal with this code ends its handover standby
-   (ae_has_server).  One without a handler is older and would take the
-   server back when its standby ends; quit_old: ask it to quit (the
-   guards are the caller's).  A terminal that does not answer in time is
-   left alone. */
-static void terminals_yield(int quit_old)
-{
-	ProcessSerialNumber psn;
-	ProcessInfoRec info;
-	static AEIdleUPP idle_upp;
-	if (!idle_upp) idle_upp = NewAEIdleUPP(ae_wait_idle);
-	psn.highLongOfPSN = 0;
-	psn.lowLongOfPSN = kNoProcess;
-	while (GetNextProcess(&psn) == noErr)
-	{
-		AEAddressDesc target;
-		AppleEvent ev, reply;
-		OSErr err, herr = noErr;
-		int unhandled;
-		memset(&info, 0, sizeof(info));
-		info.processInfoLength = sizeof(info);
-		if (GetProcessInformation(&psn, &info) != noErr) continue;
-		if (info.processSignature != TERMINAL_CREATOR || (info.processMode & modeOnlyBackground) != 0) continue;
-		if (AECreateDesc(typeProcessSerialNumber, &psn, sizeof(psn), &target) != noErr) continue;
-		err = AECreateAppleEvent(DAEMON_CREATOR, AE_HAS_SERVER, &target, kAutoGenerateReturnID,
-		                         kAnyTransactionID, &ev);
-		if (err != noErr) { AEDisposeDesc(&target); continue; }
-		reply.descriptorType = typeNull;
-		reply.dataHandle = NULL;
-		err = AESend(&ev, &reply, kAEWaitReply | kAENeverInteract, kAENormalPriority, 3 * 60, idle_upp, NULL);
-		if (err == noErr)
-		{
-			DescType t;
-			Size sz;
-			long e = 0;
-			if (AEGetParamPtr(&reply, keyErrorNumber, typeLongInteger, &t, &e, sizeof(e), &sz) == noErr)
-				herr = (OSErr)e;
-		}
-		unhandled = err == errAEEventNotHandled || herr == errAEEventNotHandled;
-		sshd_log("handover: told a SevenTTY (%d): %s", (int)err,
-		         err == noErr && herr == noErr ? "it stands by no longer"
-		         : unhandled ? "older version, no answer to this" : "no answer");
-		if (unhandled && quit_old)
-		{
-			AppleEvent q, qr;
-			if (AECreateAppleEvent(kCoreEventClass, kAEQuitApplication, &target,
-			                       kAutoGenerateReturnID, kAnyTransactionID, &q) == noErr)
-			{
-				AESend(&q, &qr, kAENoReply | kAENeverInteract, kAENormalPriority, kAEDefaultTimeout, NULL, NULL);
-				AEDisposeDesc(&q);
-				sshd_log("handover: asked the older SevenTTY to quit (first launch of the background sshd)");
-				actk(K_INFO, "handover: asked the older SevenTTY to quit");
-			}
-		}
-		if (reply.descriptorType != typeNull) AEDisposeDesc(&reply);
-		AEDisposeDesc(&ev);
-		AEDisposeDesc(&target);
-	}
-}
-
-#endif /* SSHD_DAEMON */
 
 static void handover_poll(void)
 {
@@ -2899,31 +2228,21 @@ static void handover_poll(void)
 			sshd_log("handover: took over; asked %d older cop%s to quit", n, n == 1 ? "y" : "ies");
 			actk(K_OK, "handover: took over from the older copy");
 		}
-#ifdef SSHD_DAEMON
-		/* a terminal may have held the port: it stands by no longer.  An
-		   older one (no answer to this) is asked to quit only at the
-		   first launch of a daemon, when no other daemon ran: then it is
-		   the copy that handed the server over (legacy_quit_ok) */
-		terminals_yield(legacy_quit_ok);
-		legacy_quit_ok = 0;
-#endif
+		/* an old SevenTTY with its own server may have held the port (a
+		   Mac moving to SevenTTYd): asked to quit once, so its handover
+		   standby does not take the server back */
+		n = S.old_terminal && S.port_held ? copies_of(OLD_TERMINAL_CREATOR, 0, 1) : 0;
+		S.old_terminal = 0;
+		if (n)
+		{
+			sshd_log("handover: asked %d old SevenTTY cop%s to quit", n, n == 1 ? "y" : "ies");
+			actk(K_INFO, "handover: asked the old SevenTTY to quit");
+		}
 	}
 
 	/* old copy, standing by */
 	if (!SB.on) return;
-	if (S.running) { SB.on = 0; return; }   /* "sshd start" typed meanwhile */
 	if (now - SB.until < 0) return;
-#ifndef SSHD_DAEMON
-	if (!SB.quit_at && sshd_daemon_present() == 2)
-	{
-		/* a background sshd took over: it keeps the server, the settings
-		   and the startup item.  daemon_poll notices if it goes away.
-		   Only its marker left (it quit or died) is no reason to stay
-		   down: then the server is taken back below. */
-		yield_to_daemon("the background sshd has the server");
-		return;
-	}
-#endif
 	if (!SB.quit_at)
 	{
 		int n = other_copies(1);
@@ -2935,21 +2254,14 @@ static void handover_poll(void)
 	}
 	if (other_copies(0) > 0 && now - SB.quit_at < HANDOVER_QUIT_WAIT) return;
 	SB.on = 0;
-	if (DAEMON_STARTITEM && files_owned() && startitem_exists() && startitem_create() != noErr)
+	if (startitem_exists() && startitem_create() != noErr)
 		sshd_log("could not take back the startup item");
-	if (!daemon_self() && !files_owned())
-	{
-		/* a daemon is installed but does not run: serve, and leave the
-		   port to it if it runs again (daemon_poll) */
-		daemon_wait = 1;
-		daemon_absent_since = TickCount();
-	}
 	sshd_log("handover: taking the server back");
 	server_start();
 }
 
 /* A copy launched while another copy runs (an update: "sshd handover;
-   open SevenTTY-test") leaves the startup item on the old copy until it
+   open SevenTTYd-test") leaves the startup item on the old copy until it
    has shown that it works: one authenticated login, or ALIAS_PROBATION
    ticks of listening.  If it never binds the port, the alias stays on
    the copy that is known to work. */
@@ -2962,7 +2274,6 @@ static void alias_poll(void)
 	if (!(S.conn && sshd_is_authenticated(S.conn)) &&
 	    TickCount() - S.listen_since < ALIAS_PROBATION) return;
 	S.alias_pending = 0;
-	if (!files_owned()) return;        /* a daemon was installed meanwhile */
 	if (!startitem_exists() && !legacy_alias(NULL)) return;   /* removed meanwhile */
 	e = startitem_create();
 	if (e != noErr) sshd_log("could not update the startup item (%d)", (int)e);
@@ -2974,17 +2285,14 @@ static void alias_poll(void)
 	}
 }
 
-#ifdef SSHD_DAEMON
-
 /* At boot from Startup Items, Open Transport may still be loading
    TCP/IP or waiting for DHCP, so the first start can fail (no OT, no
    endpoint, port not bound in 2 minutes).  For BOOT_RETRY_SECS after
-   launch the daemon tries again every 10 s, logging each distinct error
+   launch SevenTTYd tries again every 10 s, logging each distinct error
    once; then it gives up with a note.  A missing seed is no passing
    problem: noted at once. */
 #define BOOT_RETRY_SECS  600L
 #define BOOT_RETRY_EVERY (10L * 60)   /* ticks */
-#define SEED_ERROR "no host key, and sshd seed has never run"
 static long boot_next;
 static int boot_done;
 
@@ -3003,8 +2311,8 @@ void sshd_mac_boot_retry(void)
 	{
 		boot_done = 1;
 		boot_retrying = 0;
-		daemon_note("SevenTTY sshd cannot make its host key: 'sshd seed' has never run. "
-		            "Quit it (quit S7sd), run sshd seed in SevenTTY, open it again.");
+		daemon_note("SevenTTYd cannot make its host key: it was never given a seed. "
+		            "Install it with a setup block (tools/setup_block.py add), then open that copy.");
 		return;
 	}
 	if (now - boot_t0 > BOOT_RETRY_SECS * 60)
@@ -3012,7 +2320,7 @@ void sshd_mac_boot_retry(void)
 		char m[160];
 		boot_done = 1;
 		boot_retrying = 0;
-		snprintf(m, sizeof(m), "SevenTTY sshd could not start its server in %ld minutes: %s.",
+		snprintf(m, sizeof(m), "SevenTTYd could not start its server in %ld minutes: %s.",
 		         BOOT_RETRY_SECS / 60, S.last_error[0] ? S.last_error : "unknown error");
 		daemon_note(m);
 		actk(K_FAIL, "sshd could not start: %s", S.last_error[0] ? S.last_error : "unknown error");
@@ -3029,71 +2337,8 @@ void sshd_mac_boot_retry(void)
 	server_start();
 }
 
-#endif /* SSHD_DAEMON */
-
-/* The terminal while a background sshd is installed or ran (daemon_wait:
-   set at launch and by a handover to it).  Checked every 2 s:
-   - none installed any more (it quit and its marker was deleted): sshd
-     is the terminal's again, with the settings as the daemon left them;
-   - it runs: it owns the port.  A server the terminal runs meanwhile
-     stops once no client is connected, so the daemon can bind;
-   - installed but not running for DAEMON_GRACE (it quit or crashed,
-     or nothing launched it after a restart: the daemon makes no
-     startup item yet): the terminal serves, if autostart is on, so the
-     Mac stays reachable.  The daemon still owns the files: no trims,
-     seed saves or startup item here (files_owned). */
-#define DAEMON_POLL  (2L * 60)        /* ticks */
-#define DAEMON_GRACE (3L * 60 * 60)   /* ticks: 3 minutes */
-static long daemon_poll_last;
-
-static void daemon_poll(void)
-{
-	long now = TickCount();
-	int d;
-	if (!daemon_wait || now - daemon_poll_last < DAEMON_POLL) return;
-	daemon_poll_last = now;
-	d = sshd_daemon_present();
-	if (d == 0)
-	{
-		daemon_wait = 0;
-		if (S.running)
-		{
-			/* the settings in memory stay: reloading them under a live
-			   server could change them under its thread */
-			sshd_log("the background sshd is gone: sshd belongs to SevenTTY again (server already running)");
-			return;
-		}
-		load_config();
-		sshd_log("the background sshd is gone: sshd belongs to SevenTTY again, autostart %s",
-		         cfg.autostart ? "on" : "off");
-		if (cfg.autostart && (cfg.have_pw || cfg.nkeys > 0)) server_start();
-		return;
-	}
-	if (d == 2)
-	{
-		daemon_absent_since = 0;
-		if (S.running && !S.conn && !SB.on)
-		{
-			sshd_log("the background sshd runs: leaving the server to it");
-			actk(K_INFO, "the background sshd runs: SevenTTY stops its server");
-			server_stop();
-		}
-		return;
-	}
-	/* installed, not running */
-	if (!daemon_absent_since) { daemon_absent_since = now; return; }
-	if (S.running || SB.on || daemon_no_fallback) return;
-	if (now - daemon_absent_since < DAEMON_GRACE) return;
-	daemon_absent_since = now;   /* if the start fails: again after DAEMON_GRACE */
-	if (!sshd_mac_wants_server()) return;
-	sshd_log("the background sshd is installed but has not run for %ld minutes: SevenTTY serves sshd until it runs",
-	         DAEMON_GRACE / 3600);
-	actk(K_WARN, "the background sshd does not run: SevenTTY serves sshd meanwhile");
-	server_start();
-}
-
 /* an exec command is done: its status to the client, and a line in the
-   activity tab (none for "sshd note") */
+   activity file (none for "sshd note") */
 static void exec_done(int status)
 {
 	S.exec_status = status;
@@ -3107,15 +2352,12 @@ void sshd_mac_idle(void)
 {
 	int idx;
 
-	daemon_poll();
 	handover_poll();
 	alias_poll();
+	if (hello_note[0]) { daemon_note(hello_note); hello_note[0] = 0; }
 	if (G.count && TickCount() - G.last > GROUP_GAP) group_flush();
-#ifndef SSHD_DAEMON
-	act_tail(0);     /* a background sshd's lines */
-#endif
 	act_flush();
-	status_poll();
+	relay_icon_poll();
 	idx = S.session_idx;
 
 	if (!S.running && !S.closed_pending) return;
@@ -3132,8 +2374,7 @@ void sshd_mac_idle(void)
 		{
 			S.want_exec = 0;
 			S.exec_mode = 1;
-			if (cfg.exec_headless) open_exec_session();
-			else open_remote_session(1);
+			open_remote_session(1);
 			if (S.session_idx >= 0)
 			{
 				/* only the command name: arguments may hold a password */
@@ -3152,8 +2393,8 @@ void sshd_mac_idle(void)
 	}
 	idx = S.session_idx;
 
-	/* the session ended under us ("exit", Ctrl-D, or the tab was closed
-	   at the Mac); its output is sent first, then its status */
+	/* the session ended under us ("exit", Ctrl-D); its output is sent
+	   first, then its status */
 	if (S.ended)
 	{
 		idx = -1;
@@ -3161,7 +2402,6 @@ void sshd_mac_idle(void)
 		if (!S.conn || S.tout_len == 0)
 		{
 			S.ended = 0;
-			restore_prev_tab();
 			if (S.exec_mode)
 			{
 				S.exec_running = 0;
@@ -3170,7 +2410,7 @@ void sshd_mac_idle(void)
 			}
 			else
 			{
-				sshd_log("shell tab closed");
+				sshd_log("shell session ended");
 				if (S.conn) sshd_exit(S.conn, (uint32_t)S.ended_status);
 			}
 		}
@@ -3203,7 +2443,6 @@ void sshd_mac_idle(void)
 			exec_done(shell_get_status(sid));
 			S.session_idx = -1;
 			end_session(sid);
-			restore_prev_tab();
 		}
 		else S.exec_running = 1;  /* try again next idle */
 	}
@@ -3213,16 +2452,12 @@ void sshd_mac_idle(void)
 	{
 		S.closed_pending = 0;
 		S.ended = 0;
-		save_seed_owned();
+		save_seed();
 		if (S.session_idx >= 0)
 		{
 			int sid = S.session_idx;
 			S.session_idx = -1;
-			if (sessions[sid].in_use)
-			{
-				end_session(sid);   /* also a window's last tab */
-				restore_prev_tab();
-			}
+			if (sessions[sid].in_use) end_session(sid);
 		}
 		if (S.act_shell)
 		{
@@ -3230,7 +2465,6 @@ void sshd_mac_idle(void)
 			act_duration(d, sizeof(d), TickCount() - S.login_t0);
 			actk(K_INFO, "%s: logout after %s", S.act_src, d);
 			S.act_shell = 0;
-			if (strcmp(S.act_src, "relay") == 0) A.front = 1;
 		}
 		S.want_shell = S.want_exec = S.exec_mode = S.exec_running = 0;
 		S.has_pty = S.cols = S.rows = 0;
@@ -3245,7 +2479,7 @@ void sshd_mac_idle(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Startup Items alias, so SevenTTY (and sshd) start after a power cut  */
+/* Startup Items alias, so SevenTTYd starts after a power cut          */
 /* ------------------------------------------------------------------ */
 
 static OSErr startitem_spec(FSSpec* spec)
@@ -3257,7 +2491,7 @@ static OSErr startitem_spec(FSSpec* spec)
 	return FSMakeFSSpec(vref, dir, pname, spec);
 }
 
-/* a Finder alias file pointing at the running copy of SevenTTY */
+/* a Finder alias file pointing at the running copy of SevenTTYd */
 static OSErr startitem_create(void)
 {
 	ProcessSerialNumber psn;
@@ -3268,7 +2502,6 @@ static OSErr startitem_create(void)
 	short ref;
 	OSErr err;
 
-	if (!DAEMON_STARTITEM) return unimpErr;   /* not yet in the daemon */
 	memset(&info, 0, sizeof(info));
 	info.processInfoLength = sizeof(info);
 	info.processAppSpec = &app;
@@ -3281,7 +2514,7 @@ static OSErr startitem_create(void)
 	err = NewAlias(NULL, &app, &alias);
 	if (err != noErr) return err;
 	/* an alias carries the creator of what it points at */
-	FSpCreateResFile(&spec, daemon_self() ? DAEMON_CREATOR : TERMINAL_CREATOR, 'adrp', smSystemScript);
+	FSpCreateResFile(&spec, DAEMON_CREATOR, 'adrp', smSystemScript);
 	err = ResError();
 	if (err != noErr) { DisposeHandle((Handle)alias); return err; }
 	ref = FSpOpenResFile(&spec, fsRdWrPerm);
@@ -3334,7 +2567,7 @@ static int startitem_exists(void)
 
 static unsigned long hello_ip;
 static unsigned short hello_port;
-static int hello_pending, hello_sid = -1;
+
 
 static int own_spec(FSSpec* app)
 {
@@ -3470,7 +2703,7 @@ static void send_hello(void)
 	OSStatus err;
 	TCall call;
 	InetAddress addr;
-	char ip[24] = "0.0.0.0", pk[128], pk_enc[256], fp[64], app[40], app_enc[100], req[600], msg[300];
+	char ip[24] = "0.0.0.0", pk[128], pk_enc[256], fp[64], app[40], app_enc[100], req[600];
 	long t0;
 	int connected = 0, sent = 0;
 
@@ -3482,12 +2715,8 @@ static void send_hello(void)
 		int k = p[0] < 39 ? p[0] : 39;
 		memcpy(app, p + 1, k); app[k] = 0;
 	}
-	if (hello_sid >= 0)
-	{
-		snprintf(msg, sizeof(msg), "\r\n\033[1;32m*** first install: sshd is running\r\n"
-		         "*** address:  %s\r\n*** host key: %s\033[0m\r\n", ip, fp);
-		shell_write(hello_sid, msg);
-	}
+	/* at the Mac too, to compare with what setup_block.py wait-hello got */
+	snprintf(hello_note, sizeof(hello_note), "SevenTTYd is installed and listens at %s. Host key: %s", ip, fp);
 	url_encode(pk, pk_enc, sizeof(pk_enc));
 	url_encode(app, app_enc, sizeof(app_enc));
 	snprintf(req, sizeof(req), "GET /hello?ip=%s&app=%s&key=%s HTTP/1.0\r\nHost: deploy\r\n\r\n", ip, app_enc, pk_enc);
@@ -3558,55 +2787,13 @@ void sshd_mac_init(void)
 	}
 
 	load_config();
-	away_reset();
-#ifndef SSHD_DAEMON
-	{
-		/* a background sshd that took over port 22 says so (terminals_yield) */
-		static AEEventHandlerUPP has_server_upp;
-		if (!has_server_upp) has_server_upp = NewAEEventHandlerUPP(ae_has_server);
-		AEInstallEventHandler(DAEMON_CREATOR, AE_HAS_SERVER, has_server_upp, 0, false);
-	}
-#endif
-#ifdef SSHD_DAEMON
-	S.bind_tries = BIND_TRIES_DAEMON;
 	boot_t0 = TickCount();
-	{
-		/* the move from a SevenTTY with its own server: no marker yet */
-		FSSpec mark;
-		legacy_quit_ok = pref_spec(DAEMON_MARK_FILE, &mark) == fnfErr && other_copies(0) == 0;
-	}
-	{
-		static const char mark[] = "The background sshd (SevenTTYd) is installed: SevenTTY leaves the sshd\r"
-		                           "settings to it. 'sshd daemon forget' in SevenTTY deletes this file.\r";
-		if (write_file(DAEMON_MARK_FILE, mark, sizeof(mark) - 1, 'TEXT') != 0)
-			sshd_log("could not write the daemon marker file");
-	}
-	write_file(STATUS_FILE, "", 0, 'TEXT');   /* nothing left from a crash */
-#endif
-	if (!files_owned())
-	{
-		/* a background sshd is installed or runs: it owns the files and
-		   the server.  No trims, setup block, startup item or autostart
-		   here.  daemon_poll starts the server after all if the marker
-		   is deleted, or if no daemon runs within DAEMON_GRACE (after a
-		   restart nothing may launch it) */
-		int d = sshd_daemon_present();
-		sshd_log("--- SevenTTY launched (sshd built %s %s): the background sshd %s, it owns sshd",
-		         __DATE__, __TIME__, d == 2 ? "runs" : "is installed (not running)");
-		daemon_wait = 1;
-		daemon_absent_since = d == 2 ? 0 : TickCount();
-		return;
-	}
 	log_trim();
 	act_trim();
-#ifdef SSHD_DAEMON
-	apply_setup();   /* no tab to report the hello in (hello_sid -1) */
-#else
-	if (apply_setup()) hello_sid = active_session_global();
-#endif
-	/* a new version (SevenTTY-NNN) takes over the startup item; while
+	apply_setup();
+	/* a new version (SevenTTYd-NNN) takes over the startup item; while
 	   another copy runs, only after it has served a login (alias_poll) */
-	if (DAEMON_STARTITEM && startitem_exists())
+	if (startitem_exists())
 	{
 		if (other_copies(0) > 0)
 		{
@@ -3621,27 +2808,24 @@ void sshd_mac_init(void)
 	}
 	/* moved here from a SevenTTY with its own server: its alias is
 	   replaced by ours once this copy has served a login (alias_poll) */
-	if (DAEMON_STARTITEM && legacy_alias(NULL) && !S.alias_pending)
+	if (legacy_alias(NULL) && !S.alias_pending)
 	{
 		S.alias_pending = 1;
 		sshd_log("'" LEGACY_STARTITEM "' in Startup Items starts SevenTTY: replaced by this program's alias after the first login");
 	}
-	sshd_log("--- %s launched (sshd built %s %s), autostart %s",
-	         daemon_self() ? "SevenTTY sshd" : "SevenTTY", __DATE__, __TIME__, cfg.autostart ? "on" : "off");
+	sshd_log("--- SevenTTYd launched (built %s %s), autostart %s",
+	         __DATE__, __TIME__, cfg.autostart ? "on" : "off");
 	if (cfg.autostart && (cfg.have_pw || cfg.nkeys > 0)) server_start();
 }
 
 void sshd_mac_shutdown(void)
 {
-	sshd_log("%s quitting", daemon_self() ? "SevenTTY sshd" : "SevenTTY");
+	sshd_log("SevenTTYd quitting");
 	server_stop();
 	group_flush();
 	if (A.n) { act_append(); A.n = 0; }
 	if (nm_on) { NMRemove(&nm); nm_on = 0; }
-	if (pool_samples > 0) save_seed_owned();
-#ifdef SSHD_DAEMON
-	write_file(STATUS_FILE, "", 0, 'TEXT');   /* the terminal's titles lose the suffix */
-#endif
+	if (pool_samples > 0) save_seed();
 }
 
 /* ------------------------------------------------------------------ */
@@ -3660,7 +2844,7 @@ static void print_status(int idx)
 	         S.conn ? (sshd_is_authenticated(S.conn) ? ", client logged in" : ", client connecting") : "");
 	out(idx, line);
 	{
-		/* which copy is running (SevenTTY-002 ...) - update scripts check this */
+		/* which copy is running (SevenTTYd-002 ...) - update scripts check this */
 		ProcessSerialNumber psn;
 		ProcessInfoRec info;
 		FSSpec app;
@@ -3687,26 +2871,9 @@ static void print_status(int idx)
 	         runlog_prev_state() == 0 ? "quit normally" : runlog_prev_state() == 3 ? "no log" :
 	         runlog_prev_state() == 4 ? "old copy was running" : "CRASHED ('lastrun')");
 	out(idx, line);
-	if (cfg.exec_headless && !daemon_self()) out(idx, "  exec: headless (no tab; 'sshd exec headless off' to go back)\r\n");
-	{
-		int d = sshd_daemon_present();
-		if (daemon_self())
-		{
-			out(idx, "  background sshd: this program (no windows; logins and exec run without tabs)\r\n");
-			if (legacy_alias(NULL))
-				out(idx, DAEMON_STARTITEM && !S.alias_pending
-				    ? "  warning: '" LEGACY_STARTITEM "' in Startup Items starts SevenTTY at boot too\r\n"
-				      "           ('sshd startitem on' here removes it)\r\n"
-				    : "  '" LEGACY_STARTITEM "' in Startup Items starts SevenTTY at boot; it serves sshd\r\n"
-				      "  after 3 minutes while this program does not run\r\n");
-		}
-		else if (d)
-		{
-			snprintf(line, sizeof(line), "  background sshd: %s\r\n",
-			         d == 2 ? "running, it owns the sshd settings" : "installed (not running), it owns the sshd settings");
-			out(idx, line);
-		}
-	}
+	if (legacy_alias(NULL) && !S.alias_pending)
+		out(idx, "  warning: '" LEGACY_STARTITEM "' in Startup Items starts the old SevenTTY at boot\r\n"
+		         "           ('sshd startitem on' replaces it with this program's alias)\r\n");
 	if (cfg.have_hostkey)
 	{
 		sshd_fingerprint(cfg.hostkey, fp);
@@ -3740,108 +2907,61 @@ static void print_status(int idx)
 
 static void usage(int idx)
 {
-	out(idx, "usage: sshd start | stop | status\r\n"
-	         "       sshd quit               quit SevenTTY (over ssh: after logout)\r\n"
-	         "       sshd note [-ok|-warn|-fail] <text>   a line of its own in the activity tab\r\n"
+	out(idx, "usage: sshd [status]\r\n"
+	         "       sshd quit [-f]          quit SevenTTYd after logout (through the relay: -f)\r\n"
+	         "       sshd note [-ok|-warn|-fail] <text>   a line of its own in the activity file\r\n"
 	         "       sshd activity [summary] [YYYY-MM-DD]   what sshd did that day (default today)\r\n"
-	         "       sshd handover [s]       stop the server (over ssh: after logout) and let a newer\r\n"
-	         "                               copy take over; take it back if none does in s (120)\r\n"
+	         "       sshd handover [s]       after logout stop the server and let a newer copy\r\n"
+	         "                               take over; take it back if none does in s (120)\r\n"
 	         "       sshd password <pw>      set login password (\"sshd password -\" disables)\r\n"
 	         "       sshd user <name>        set login user name (default: mac)\r\n"
 	         "       sshd port <n>           set TCP port (default: 22)\r\n"
 	         "       sshd addkey ssh-ed25519 AAAA... [comment]\r\n"
-	         "       sshd keys | delkey <n>  list / remove authorized keys\r\n"
-	         "       sshd autostart on|off   start the server when SevenTTY launches\r\n"
-	         "       sshd hw on|off          allow writes (poke/membuf/pcicfg write) over ssh (LAN only; set at the Mac)\r\n"
-	         "       sshd exec headless [on|off]   run 'ssh mac <command>' without a tab (default off)\r\n"
-	         "       sshd startitem [on|off] alias in Startup Items: start SevenTTY at boot\r\n"
+	         "       sshd keys | delkey <n> [-f]  list / remove authorized keys\r\n"
+	         "       sshd autostart on|off   start the server when SevenTTYd launches\r\n"
+	         "       sshd hw on|off          allow writes (poke/membuf/pcicfg write) over ssh (LAN only;\r\n"
+	         "                               not changed through the relay)\r\n"
+	         "       sshd startitem [on|off] alias in Startup Items: start SevenTTYd at boot\r\n"
 	         "       sshd relay <ip> <port> <secret>   also serve through a relay server\r\n"
 	         "       sshd relay on | off [-f] | forget   use the saved relay / pause it / delete it\r\n"
-	         "       sshd daemon [forget]    the background sshd (SevenTTYd): state / let SevenTTY\r\n"
-	         "                               run sshd again (delete its marker file)\r\n"
 	         "       sshd seed <text>        mix extra randomness into the pool\r\n"
 	         "       sshd hostkey            show the public host key\r\n"
 	         "       sshd log [on|off]       show the end of the debug log / turn it on or off\r\n");
 }
 
-/* subcommands that only read (or only act on this process) are allowed
-   in the terminal while the background sshd owns the files */
-static int changes_files(int argc, char* argv[])
+/* nothing at the Mac can start sshd again: only a launch of SevenTTYd
+   (the Finder, or a restart with the startup item and autostart on) */
+static void warn_no_way_back(int idx)
 {
-	const char* sub = argc > 1 ? argv[1] : "status";
-	if (strcmp(sub, "status") == 0 || strcmp(sub, "keys") == 0 || strcmp(sub, "hostkey") == 0 ||
-	    strcmp(sub, "activity") == 0 || strcmp(sub, "quit") == 0 || strcmp(sub, "stop") == 0 ||
-	    strcmp(sub, "daemon") == 0)
-		return 0;
-	if (argc == 2 && (strcmp(sub, "log") == 0 || strcmp(sub, "relay") == 0 || strcmp(sub, "startitem") == 0))
-		return 0;
-	if (argc == 3 && strcmp(sub, "exec") == 0) return 0;   /* "sshd exec headless": show */
-	return 1;
+	out(idx, "sshd: warning: nothing at the Mac can start sshd again except a launch of\r\n"
+	         "      SevenTTYd (open it in the Finder, or restart with autostart and the\r\n"
+	         "      startup item on)\r\n");
 }
 
 void sshd_mac_command(int idx, int argc, char* argv[])
 {
 	const char* sub = argc > 1 ? argv[1] : "status";
 
-	/* while the daemon runs it may write the same files any time;
-	   installed but not running, explicit changes here are allowed
-	   (to fix a daemon that cannot start), only the routine writes
-	   are skipped (files_owned) */
-	if (changes_files(argc, argv) && !daemon_self() && sshd_daemon_present() == 2)
-	{
-		char m[200];
-		snprintf(m, sizeof(m), "sshd: the background sshd runs and owns the settings; use: ssh %s@127.0.0.1,\r\n"
-		         "      then sshd %s there (or quit it first: quit S7sd)\r\n", cfg.user, sub);
-		fail(idx, m);
-		return;
-	}
-
 	if (strcmp(sub, "status") == 0) print_status(idx);
-	else if (strcmp(sub, "start") == 0)
+	else if (strcmp(sub, "help") == 0) usage(idx);
+	else if (strcmp(sub, "quit") == 0 && (argc == 2 || (argc == 3 && strcmp(argv[2], "-f") == 0)))
 	{
-		if (!cfg.have_pw && cfg.nkeys == 0)
+		/* only the current login: a session whose client is gone is no
+		   one's to act for */
+		if (!sshd_mac_is_remote(idx)) { fail(idx, "sshd: quit only from the current ssh login\r\n"); return; }
+		if (S.via_relay && argc == 2)
 		{
-			fail(idx, "sshd: set a password or add a key first (sshd password ... / sshd addkey ...)\r\n");
+			fail(idx, "sshd: you are logged in through the relay: once SevenTTYd quits, nobody\r\n"
+			          "      can get back in until it is opened at the Mac.  Add -f to do it anyway.\r\n");
 			return;
 		}
-		daemon_no_fallback = 0;
-		if (!cfg.have_hostkey && !cfg.seeded)
-		{
-			fail(idx, "sshd: no host key yet, and sshd seed has never run.\r\n"
-			          "      Classic Mac OS has no random number generator, so the host key\r\n"
-			          "      needs randomness from you first, for example from\r\n"
-			          "      'openssl rand -hex 16' on another computer:\r\n"
-			          "        sshd seed <32 random hex characters>\r\n"
-			          "      then sshd start again.\r\n");
-			return;
-		}
-		if (!cfg.have_hostkey) out(idx, "sshd: generating host key...\r\n");
-		if (server_start())
-		{
-			long t0 = TickCount();
-			while (TickCount() - t0 < 30) YieldToAnyThread(); /* let it bind */
-		}
-		print_status(idx);
-	}
-	else if (strcmp(sub, "stop") == 0)
-	{
-		if (sshd_mac_is_remote(idx)) { fail(idx, "sshd: refusing to stop from inside the ssh session\r\n"); return; }
-		daemon_no_fallback = 1;   /* no fallback server while a daemon is installed */
-		server_stop();
-		print_status(idx);
-	}
-	else if (strcmp(sub, "quit") == 0)
-	{
-		if (sshd_mac_is_remote(idx))
-		{
-			S.quit_after = 1;
-			out(idx, "sshd: SevenTTY quits when this ssh connection closes\r\n");
-		}
-		else exit_requested = 1;
+		S.quit_after = 1;
+		out(idx, "sshd: SevenTTYd quits when this ssh connection closes\r\n");
+		warn_no_way_back(idx);
 	}
 	else if (strcmp(sub, "note") == 0 && argc > 2)
 	{
-		/* a line of its own in the activity tab, for scripts: what was done */
+		/* a line of its own in the activity file, for scripts: what was done */
 		char text[ACT_WIDTH];
 		int i = 2, kind = K_INFO;
 		if (strcmp(argv[2], "-ok") == 0) { kind = K_OK; i++; }
@@ -3855,7 +2975,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			strncat(text, argv[i], sizeof(text) - strlen(text) - 1);
 		}
 		act_add(kind, 1, text);
-		if (sshd_mac_is_remote(idx)) { S.act_quiet = 1; A_remote_seen = 1; }
+		if (sshd_mac_is_remote(idx)) S.act_quiet = 1;
 	}
 	else if (strcmp(sub, "activity") == 0)
 	{
@@ -3875,7 +2995,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		if (summary)
 		{
 			char sum[ACT_WIDTH], line[ACT_WIDTH + 32];
-			act_summary(day, 0, 0, sum, sizeof(sum));
+			act_summary(day, 0, sum, sizeof(sum));
 			snprintf(line, sizeof(line), "%s: %s\r\n", day, sum[0] ? sum : "nothing");
 			out(idx, line);
 		}
@@ -3891,16 +3011,25 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		long secs = argc > 2 ? atol(argv[2]) : HANDOVER_DEFAULT;
 		char m[200];
 		if (secs < 10 || secs > 3600) { fail(idx, "sshd: handover time is 10-3600 seconds\r\n"); return; }
-		snprintf(m, sizeof(m), "sshd: %sthe server stops; a newer copy has %ld s to take over,\r\n"
-		         "      otherwise this copy takes the server back\r\n",
-		         sshd_mac_is_remote(idx) ? "when this ssh connection closes " : "", secs);
+		if (!sshd_mac_is_remote(idx)) { fail(idx, "sshd: handover only from the current ssh login\r\n"); return; }
+		snprintf(m, sizeof(m), "sshd: when this ssh connection closes the server stops; a newer copy has\r\n"
+		         "      %ld s to take over, otherwise this copy takes the server back\r\n", secs);
 		out(idx, m);
-		if (sshd_mac_is_remote(idx)) S.handover_after = secs;
-		else standby_begin(secs);
+		S.handover_after = secs;
 	}
 	else if (strcmp(sub, "password") == 0 && argc > 2)
 	{
-		if (strcmp(argv[2], "-") == 0) cfg.have_pw = 0;
+		if (strcmp(argv[2], "-") == 0)
+		{
+			/* with no key either, nobody could log in again */
+			if (cfg.nkeys == 0)
+			{
+				fail(idx, "sshd: no key is installed: without a password nobody could log in.\r\n"
+				          "      Add a key first (sshd addkey ...)\r\n");
+				return;
+			}
+			cfg.have_pw = 0;
+		}
 		else
 		{
 			/* the old version kept 63 characters; keep the same limit */
@@ -3930,27 +3059,21 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		if (p <= 0 || p > 65535) { fail(idx, "sshd: bad port\r\n"); return; }
 		cfg.port = (unsigned short)p;
 		save_config();
-		out(idx, S.running ? "sshd: port saved; restart the server to use it\r\n" : "sshd: port saved\r\n");
+		out(idx, S.running ? "sshd: port saved; used from the next launch of SevenTTYd or after sshd handover\r\n" : "sshd: port saved\r\n");
 	}
 	else if (strcmp(sub, "startitem") == 0)
 	{
 		FSSpec spec;
 		if (argc > 2 && strcmp(argv[2], "on") == 0)
 		{
-			OSErr e;
-			if (!DAEMON_STARTITEM)
-			{
-				fail(idx, "sshd: the background sshd makes no startup item yet (see SSHD.md)\r\n");
-				return;
-			}
-			e = startitem_create();
+			OSErr e = startitem_create();
 			S.alias_pending = 0;
 			if (e != noErr) { char m[80]; snprintf(m, sizeof(m), "sshd: could not create the startup item (%d)\r\n", (int)e); fail(idx, m); return; }
 			out(idx, "sshd: alias '" STARTITEM_NAME "' in Startup Items points at this copy\r\n");
 			if (legacy_alias(NULL))
 			{
 				legacy_alias_remove();
-				out(idx, "sshd: the old alias '" LEGACY_STARTITEM "' (SevenTTY) is removed\r\n");
+				out(idx, "sshd: the old alias '" LEGACY_STARTITEM "' (the old SevenTTY) is removed\r\n");
 			}
 			if (!cfg.autostart) out(idx, "sshd: note: autostart is off ('sshd autostart on')\r\n");
 		}
@@ -3959,6 +3082,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			if (startitem_spec(&spec) == noErr) FSpDelete(&spec);
 			S.alias_pending = 0;
 			out(idx, "sshd: startup item removed\r\n");
+			warn_no_way_back(idx);
 		}
 		else out(idx, !startitem_exists() ? "sshd: startup item off\r\n"
 		              : S.alias_pending ? "sshd: startup item on (older copy until a login here)\r\n"
@@ -3969,40 +3093,23 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		cfg.autostart = strcmp(argv[2], "on") == 0;
 		save_config();
 		out(idx, cfg.autostart ? "sshd: autostart on\r\n" : "sshd: autostart off\r\n");
-	}
-	else if (strcmp(sub, "exec") == 0 && argc > 2 && strcmp(argv[2], "headless") == 0)
-	{
-		if (argc > 3 && (strcmp(argv[3], "on") == 0 || strcmp(argv[3], "off") == 0))
-		{
-			int old = cfg.exec_headless;
-			cfg.exec_headless = strcmp(argv[3], "on") == 0;
-			if (save_config() != 0)
-			{
-				cfg.exec_headless = old;   /* unchanged, as the message says */
-				fail(idx, "sshd: could not save the settings\r\n");
-				return;
-			}
-			sshd_log("exec headless %s", cfg.exec_headless ? "on" : "off");
-			out(idx, cfg.exec_headless ? "sshd: exec runs without a tab, from the next command on\r\n"
-			                           : "sshd: exec opens a tab again, from the next command on\r\n");
-		}
-		else if (argc == 3)
-			out(idx, cfg.exec_headless ? "sshd: exec headless on\r\n" : "sshd: exec headless off (a tab per command)\r\n");
-		else { usage(idx); shell_set_status(idx, 2); }
+		if (!cfg.autostart) warn_no_way_back(idx);
 	}
 	else if (strcmp(sub, "hw") == 0 && argc > 2 && strcmp(argv[2], "relay") == 0)
 	{
 		/* removed: reads are always allowed now */
 		out(idx, "sshd: 'sshd hw relay' is no longer needed; hardware reads are always allowed\r\n");
 	}
-	else if (strcmp(sub, "hw") == 0 && argc > 2)
+	else if (strcmp(sub, "hw") == 0 && argc > 2 && (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "off") == 0))
 	{
-		/* only at the Mac itself: a remote user must not unlock it */
-		if (sshd_mac_is_remote(idx)) { fail(idx, "sshd: 'sshd hw' can only be changed at the Mac itself\r\n"); return; }
+		/* only in a direct login (the current one): never through the
+		   relay, which is the internet */
+		if (!sshd_mac_is_remote(idx)) { fail(idx, "sshd: 'sshd hw' only from the current ssh login\r\n"); return; }
+		if (S.via_relay) { fail(idx, "sshd: 'sshd hw' cannot be changed through the relay\r\n"); return; }
 		cfg.hw = strcmp(argv[2], "on") == 0;
 		save_config();
-		sshd_log("hardware access over ssh turned %s", cfg.hw ? "on" : "off");
-		runlog_line("sshd hw %s (at the Mac)", cfg.hw ? "on" : "off");
+		sshd_log("hardware access over ssh turned %s (from %s)", cfg.hw ? "on" : "off", S.peer);
+		runlog_line("sshd hw %s (from %s)", cfg.hw ? "on" : "off", S.peer);
 		out(idx, cfg.hw ? "sshd: hardware writes (poke/membuf/pcicfg write) allowed over ssh from the local network (kept after restart)\r\n"
 		               : "sshd: hardware writes over ssh off (reads stay allowed)\r\n");
 	}
@@ -4036,6 +3143,18 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 	{
 		int k = atoi(argv[2]) - 1;
 		if (k < 0 || k >= cfg.nkeys) { fail(idx, "sshd: no such key\r\n"); return; }
+		if (cfg.nkeys == 1 && S.via_relay && sshd_mac_is_remote(idx) && !(argc > 3 && strcmp(argv[3], "-f") == 0))
+		{
+			fail(idx, "sshd: this is the last key, and the relay takes no password: no relay login\r\n"
+			          "      would work after this.  'sshd delkey N -f' to remove it anyway\r\n");
+			return;
+		}
+		if (cfg.nkeys == 1 && !cfg.have_pw)
+		{
+			fail(idx, "sshd: this is the last key and no password is set: nobody could log in.\r\n"
+			          "      Set a password or add another key first\r\n");
+			return;
+		}
 		memmove(cfg.keys[k], cfg.keys[k + 1], (cfg.nkeys - k - 1) * 32);
 		memmove(cfg.key_comment[k], cfg.key_comment[k + 1], (cfg.nkeys - k - 1) * sizeof(cfg.key_comment[0]));
 		cfg.nkeys--;
@@ -4083,8 +3202,8 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			/* through the relay this would end the only way in */
 			if (S.via_relay && sshd_mac_is_remote(idx) && argc == 3)
 			{
-				fail(idx, "sshd: you are logged in through the relay: after logout you cannot get back in\r\n"
-				          "      until 'sshd relay on' is typed at the Mac.  Add -f to do it anyway.\r\n");
+				fail(idx, "sshd: you are logged in through the relay: after logout you can only get back\r\n"
+				          "      in on the local network ('sshd relay on' there).  Add -f to do it anyway.\r\n");
 				return;
 			}
 			cfg.relay_on = 0;
@@ -4119,45 +3238,10 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		}
 		else { usage(idx); shell_set_status(idx, 2); }
 	}
-	else if (strcmp(sub, "daemon") == 0 && argc <= 3)
-	{
-		int d = sshd_daemon_present();
-		if (argc == 3 && strcmp(argv[2], "forget") == 0)
-		{
-			FSSpec spec;
-			if (d == 2 && !daemon_self())
-			{
-				fail(idx, "sshd: the background sshd is running; quit it first\r\n"
-				          "      ('quit S7sd', or 'sshd quit' in an ssh login to it)\r\n");
-				return;
-			}
-			if (pref_spec(DAEMON_MARK_FILE, &spec) != noErr)
-			{
-				out(idx, "sshd: no marker file\r\n");
-				return;
-			}
-			if (FSpDelete(&spec) != noErr)
-			{
-				fail(idx, "sshd: could not delete the marker file\r\n");
-				return;
-			}
-			sshd_log("daemon marker deleted");
-			out(idx, daemon_self()
-			    ? "sshd: marker deleted: once this background sshd quits, SevenTTY may run sshd again\r\n"
-			      "      (the next launch of the background sshd writes it again)\r\n"
-			    : "sshd: marker deleted: SevenTTY runs sshd again ('sshd start', or autostart)\r\n");
-		}
-		else if (argc == 2)
-			out(idx, daemon_self() ? "sshd: this is the background sshd\r\n"
-			         : d == 2 ? "sshd: the background sshd is running; it owns the sshd settings\r\n"
-			         : d == 1 ? "sshd: the background sshd is installed (not running); it owns the sshd settings\r\n"
-			         : "sshd: no background sshd\r\n");
-		else { usage(idx); shell_set_status(idx, 2); }
-	}
 	else if (strcmp(sub, "hostkey") == 0)
 	{
 		char line[128];
-		if (!cfg.have_hostkey) { fail(idx, "sshd: no host key yet (run sshd start)\r\n"); return; }
+		if (!cfg.have_hostkey) { fail(idx, "sshd: no host key yet\r\n"); return; }
 		sshd_public_key_line(cfg.hostkey, line);
 		out(idx, line);
 		out(idx, "\r\n");

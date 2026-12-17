@@ -2,9 +2,9 @@
 # Refuse to hand out a build that names folders of the build host: a
 # home folder path (/Users/<name>/ or /home/<name>/) gives away a user
 # name. /Users/Shared/ is no user's folder and is accepted, so a toolchain
-# built there (a neutral folder on a Mac) passes. __FILE__ in libssh2 and mbedtls put such paths into the binary
-# until CMakeLists.txt mapped the source folder to '.'.
-#   tools/check_host_paths.sh [--allow FILE] build-ppc/SevenTTY.bin [more files...]
+# built there (a neutral folder on a Mac) passes. __FILE__ puts such
+# paths into the binary; CMakeLists.txt maps the source folder to '.'.
+#   tools/check_host_paths.sh [--allow FILE] build-ppc/SevenTTYd.bin [more files...]
 # --allow FILE: paths that contain one of its lines are accepted (one
 # fixed string per line; '#' starts a comment). tools/host_paths_allow.txt
 # lists the newlib sources compiled into the Retro68 toolchain, which

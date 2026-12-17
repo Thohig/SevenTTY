@@ -1,8 +1,7 @@
 /*
  * act_file - parsing of sshd's activity file. See act_file.h.
  *
- * Moved out of sshd_mac.c (DAEMON.md step 8), so that the terminal can
- * show the background sshd's activity from the file, and so that the
+ * Kept apart from sshd_mac.c, which does the file access, so that the
  * summaries are tested on the host (tools/test_act_file.c).
  *
  * Copyright (c) 2026 SevenTTY contributors.  BSD 2-clause (see LICENSE).
@@ -62,7 +61,7 @@ void act_fmt_minutes(char* out, size_t n, long secs)
 	else snprintf(out, n, "%ld h %ld min", secs / 3600, (secs % 3600) / 60);
 }
 
-void act_summarize(const char* buf, long len, const char* day, long since_tod, int remote_only,
+void act_summarize(const char* buf, long len, const char* day, long since_tod,
                    char* out, size_t outn)
 {
 	int installs = 0, inst_fail = 0, tests = 0, test_fail = 0, logins = 0, cmds = 0, outages = 0, notes = 0;
@@ -125,7 +124,7 @@ void act_summarize(const char* buf, long len, const char* day, long since_tod, i
 		snprintf(part, sizeof(part), "%d note%s", notes, notes == 1 ? "" : "s");
 		act_join(out, outn, part);
 	}
-	if (outages && !remote_only)
+	if (outages)
 	{
 		char d[24];
 		if (lost_at >= 0) snprintf(part, sizeof(part), "relay down %d time%s, down now", outages, outages == 1 ? "" : "s");

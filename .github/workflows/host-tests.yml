@@ -2,13 +2,12 @@ name: host tests
 
 # Runs the tests that build on Linux: the sshd engine (hardening checks
 # and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer,
-# and a -Werror compile), the password hashes, the run log (terminal and
-# daemon builds), the MacBinary round trip, the prompt line editor and
-# the activity file summaries; tests the release check scripts (setup
-# block, host paths, no dialogs in the daemon's sources, the daemon link
-# check with a stand-in nm and toolchain), the setup block tool, and
-# compiles relay.py. The Mac applications (SevenTTY, SevenTTYd) need
-# Retro68 and are not built here.
+# and a -Werror compile), the password hashes, the run log, the MacBinary
+# round trip, the prompt line editor and the activity file summaries;
+# tests the release check scripts (setup block, host paths, no dialogs in
+# the sources, the link check with a stand-in nm and toolchain), the
+# setup block tool, and compiles relay.py. The Mac application SevenTTYd
+# needs Retro68 and is not built here.
 
 on:
   push:
@@ -54,10 +53,6 @@ jobs:
           cc -g -fsanitize=address,undefined -fno-sanitize-recover=all \
             -DRUNLOG_HOST_TEST -o test_runlog tools/test_runlog.c runlog.c
           ./test_runlog
-          # the background sshd's build of the same file
-          cc -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -DRUNLOG_HOST_TEST -DSSHD_DAEMON -o test_runlog_d tools/test_runlog.c runlog.c
-          ./test_runlog_d
       - name: MacBinary round trip
         run: |
           F="-g -fsanitize=address,undefined -fno-sanitize-recover=all"
@@ -92,7 +87,7 @@ jobs:
           if sh tools/check_no_setup_block.sh dirty.bin; then exit 1; fi
       - name: Host path check
         run: |
-          printf 'code\000./opentransport-libssh2/src/misc.c\000' > clean.bin
+          printf 'code\000./sshd-core/sshd.c\000' > clean.bin
           printf 'code\000/home/someone/src/x.c\000' > dirty.bin
           printf 'code\000/home/someone/Retro68/gcc/newlib/libc/stdlib/dtoa.c\000' > newlib.bin
           sh tools/check_host_paths.sh clean.bin
@@ -106,7 +101,7 @@ jobs:
           # no file given: a usage error, not a pass
           if sh tools/check_host_paths.sh; then exit 1; fi
           if sh tools/check_host_paths.sh --allow tools/host_paths_allow.txt; then exit 1; fi
-      - name: No dialogs in daemon sources
+      - name: No dialogs in the sources
         run: |
           sh tools/check_no_dialogs.sh tools/daemon_sources.txt
           # the check must catch a call
@@ -117,7 +112,7 @@ jobs:
           printf '/* StopAlert is not called */\ny = MyAlertBox(1);\n' > nodialog.c
           printf 'nodialog.c\n' > nodialog_list.txt
           sh tools/check_no_dialogs.sh nodialog_list.txt
-      - name: Daemon link check
+      - name: Link check
         # the real check needs the linked SevenTTYd.xcoff; here a stand-in
         # nm prints a symbol list, to test the script itself
         run: |
@@ -138,7 +133,7 @@ jobs:
           chmod +x tc/bin/nm
           printf '         U .InitGraf\n         U ._ptrgl12\n00001000 T .main\n' > syms.txt
           sh tools/check_daemon_link.sh fake.xcoff tc/bin/nm
-          printf '         U .InitGraf\n         U .save_prefs\n' > syms.txt
+          printf '         U .InitGraf\n         U .no_such_function\n' > syms.txt
           if sh tools/check_daemon_link.sh fake.xcoff tc/bin/nm; then exit 1; fi
       - name: Setup block tool
         # uses the MacBinary test programs built in the round trip step

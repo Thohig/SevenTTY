@@ -4,8 +4,8 @@
    Manager task, one step per firing with the step's delay in between.
    That matters for clicks: once the front application gets a mouseDown
    it may track the mouse (MenuSelect, TrackControl, DragWindow) without
-   calling WaitNextEvent, and then SevenTTY gets no time. A release
-   queued in SevenTTY's own loop would never come and the Mac would hang
+   calling WaitNextEvent, and then SevenTTYd gets no time. A release
+   queued in SevenTTYd's own loop would never come and the Mac would hang
    with the button held. The timer fires anyway, like a mouse driver.
 
    Mouse position: the low-memory globals a mouse driver writes (MTemp,

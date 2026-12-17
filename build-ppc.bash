@@ -1,12 +1,11 @@
 #!/bin/bash
-# PPC build of this fork, with the checks a release needs.
+# Build of SevenTTYd (PowerPC), with the checks a release needs.
 #   RETRO68_PATH=~/Retro68-build ./build-ppc.bash [--strict]
 # RETRO68_PATH: the root of your Retro68 build folder (with the PPC
 # toolchain, built with Apple's Universal Interfaces).
 # This deletes build-ppc/ first, including any logs you kept there.
 # Then: cmake, build, tools/check_no_setup_block.sh,
-# tools/check_host_paths.sh and the sha256 sums of SevenTTY.bin and
-# SevenTTYd.bin (the background sshd).
+# tools/check_host_paths.sh and the sha256 sum of SevenTTYd.bin.
 # --strict: check host paths without tools/host_paths_allow.txt. A build
 # to publish must pass it, which needs a toolchain built under a neutral
 # folder; without --strict the build may carry the toolchain's folder.
@@ -30,21 +29,20 @@ then
   BUILD_PARALLEL="--parallel $(sysctl -n hw.ncpu)"
 fi
 
-echo "building PPC..."
+echo "building SevenTTYd (PPC)..."
 rm -rf build-ppc
 mkdir build-ppc
 cmake -S . -B build-ppc -DCMAKE_TOOLCHAIN_FILE="$RETRO68_PATH/toolchain/powerpc-apple-macos/cmake/retroppc.toolchain.cmake"
 cmake --build build-ppc $BUILD_PARALLEL
 
 echo "checking..."
-sh tools/check_no_setup_block.sh build-ppc/SevenTTY.bin build-ppc/SevenTTYd.bin
-sh tools/check_host_paths.sh $ALLOW build-ppc/SevenTTY.bin
+sh tools/check_no_setup_block.sh build-ppc/SevenTTYd.bin
 sh tools/check_host_paths.sh $ALLOW build-ppc/SevenTTYd.bin
 
 if command -v shasum >/dev/null 2>&1
 then
-  shasum -a 256 build-ppc/SevenTTY.bin build-ppc/SevenTTYd.bin
+  shasum -a 256 build-ppc/SevenTTYd.bin
 else
-  sha256sum build-ppc/SevenTTY.bin build-ppc/SevenTTYd.bin
+  sha256sum build-ppc/SevenTTYd.bin
 fi
 echo "done."

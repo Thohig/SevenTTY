@@ -80,30 +80,24 @@ static void make_sample(void)
 	}
 }
 
-struct scase { const char* day; long since; int remote_only; };
+struct scase { const char* day; long since; };
 static const struct scase cases[] = {
-	{ "2026-12-01", 0, 0 },
-	{ "2026-12-01", 0, 1 },
-	{ "2026-12-01", 9L * 3600 + 10 * 60, 0 },
-	{ "2026-12-01", 9L * 3600 + 10 * 60, 1 },
-	{ "2026-12-01", 13L * 3600, 0 },
-	{ "2026-12-01", 13L * 3600 + 1, 0 },
-	{ "2026-12-02", 0, 0 },
-	{ "2026-12-02", 0, 1 },
-	{ "2026-12-02", 8L * 3600 + 5, 0 },
-	{ "2026-11-30", 0, 0 },
-	{ "2026-12-03", 0, 0 },
+	{ "2026-12-01", 0 },
+	{ "2026-12-01", 9L * 3600 + 10 * 60 },
+	{ "2026-12-01", 13L * 3600 },
+	{ "2026-12-01", 13L * 3600 + 1 },
+	{ "2026-12-02", 0 },
+	{ "2026-12-02", 8L * 3600 + 5 },
+	{ "2026-11-30", 0 },
+	{ "2026-12-03", 0 },
 };
 
 static const char* const want[] = {
 	"2 installs (1 failed), 2 test rounds (1 failed), 3 shell logins (1 h 34 min), 11 commands, 1 note, relay down 2 times, down now",
-	"2 installs (1 failed), 2 test rounds (1 failed), 3 shell logins (1 h 34 min), 11 commands, 1 note",
 	"2 shell logins (1 h 30 min), 11 commands, relay down 2 times, down now",
-	"2 shell logins (1 h 30 min), 11 commands",
 	"relay down 1 time, down now",
 	"",
 	"2 installs, 2 shell logins (2 min), 1 command, relay down 1 time (40 s)",
-	"2 installs, 2 shell logins (2 min), 1 command",
 	"2 installs, 2 shell logins (2 min)",
 	"1 shell login (1 h 3 min)",
 	"",
@@ -131,23 +125,23 @@ int main(void)
 	/* summaries, as before the move */
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
 	{
-		act_summarize(sample, len, cases[i].day, cases[i].since, cases[i].remote_only, out, sizeof(out));
+		act_summarize(sample, len, cases[i].day, cases[i].since, out, sizeof(out));
 		check_str(__LINE__, out, want[i]);
 	}
 	/* a short out: parts that do not fit are left out, later ones may fit */
-	act_summarize(sample, len, "2026-12-01", 0, 0, out, 40);
+	act_summarize(sample, len, "2026-12-01", 0, out, 40);
 	check_str(__LINE__, out, "2 installs (1 failed), 11 commands");
 	/* len is respected: the buffer is not read past it */
 	{
 		const char* cut = strstr(sample, "2026-12-02");
-		act_summarize(sample, (long)(cut - sample), "2026-12-02", 0, 0, out, sizeof(out));
+		act_summarize(sample, (long)(cut - sample), "2026-12-02", 0, out, sizeof(out));
 		check_str(__LINE__, out, "");
 		/* a copy without a NUL after it (ASan sees a read past the end) */
 		{
 			char* copy = malloc((size_t)len);
 			memcpy(copy, sample, (size_t)len);
-			act_summarize(copy, len, "2026-12-02", 0, 0, out, sizeof(out));
-			check_str(__LINE__, out, want[6]);
+			act_summarize(copy, len, "2026-12-02", 0, out, sizeof(out));
+			check_str(__LINE__, out, want[4]);
 			free(copy);
 		}
 	}
@@ -156,13 +150,13 @@ int main(void)
 		static const char nul[] = "2026-12-01 09:11:00    192.0.2.7: ls, status 0\r"
 		                          "\0"
 		                          "2026-12-01 09:12:00    192.0.2.7: cat, status 0\r";
-		act_summarize(nul, (long)sizeof(nul) - 1, "2026-12-01", 0, 0, out, sizeof(out));
+		act_summarize(nul, (long)sizeof(nul) - 1, "2026-12-01", 0, out, sizeof(out));
 		check_str(__LINE__, out, "1 command");
 	}
 	/* an empty file, and one of short lines only */
-	act_summarize("", 0, "2026-12-01", 0, 0, out, sizeof(out));
+	act_summarize("", 0, "2026-12-01", 0, out, sizeof(out));
 	check_str(__LINE__, out, "");
-	act_summarize("2026-12-01 09:\r\r\rx", 19, "2026-12-01", 0, 0, out, sizeof(out));
+	act_summarize("2026-12-01 09:\r\r\rx", 19, "2026-12-01", 0, out, sizeof(out));
 	check_str(__LINE__, out, "");
 
 	/* the day filter: all, the last few, none */

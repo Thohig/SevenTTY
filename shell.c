@@ -1,8 +1,9 @@
 /*
- * SevenTTY - local shell command interpreter
+ * SevenTTYd - shell command interpreter of the background sshd
  *
  * Maps Unix-like commands to classic Mac OS Toolbox equivalents.
- * Runs inside a vterm session tab with no network connection.
+ * Every session is an ssh login or exec: output goes to the ssh
+ * client and to the redirect file of "> file".
  *
  * Copyright (c) 2020 by cy384 <cy384@cy384.com>
  * See LICENSE file for details
@@ -14,10 +15,7 @@
 #include "macbinary.h"
 #include "binhex.h"
 #include "rsrcfork.h"
-#include "console.h"
-#include "debug.h"
-#include "net.h"
-#include "telnet.h"
+#include "nc.h"
 #include "runlog.h"
 #include "input.h"
 #include "lineprompt.h"
@@ -46,10 +44,8 @@
 #include <PCI.h>
 #include <stdarg.h>
 
-#include <mbedtls/md5.h>
-#include <mbedtls/sha1.h>
-#include <mbedtls/sha256.h>
-#include <mbedtls/sha512.h>
+#include "sshd-core/sha256.h"
+#include "sshd-core/monocypher-ed25519.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -96,14 +92,13 @@ static void ls_show_dir(int idx, short vRef, long dID, int long_fmt, int show_al
 static int local_shell_worker_active(const struct session* s);
 
 /* ------------------------------------------------------------------ */
-/* utility: write a C string into the session's vterm                 */
+/* utility: write a C string to the ssh client                        */
 /* ------------------------------------------------------------------ */
 
-/* Mac Roman bytes 0x80-0xFF to Unicode codepoints.
-   Used to convert local shell output to UTF-8 for vterm. */
 static int g_next_remote = 0;
-static int g_next_log = 0;
-static unsigned long g_last_local_key = 0;   /* someone typing at the Mac itself */
+
+/* Mac Roman bytes 0x80-0xFF to Unicode codepoints.
+   Used to convert shell output to UTF-8 for the client. */
 
 static const unsigned short mac_roman_to_unicode[128] = {
 	0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1,
@@ -198,37 +193,32 @@ int shell_get_status(int idx)
 	return st[idx].status;
 }
 
-/* terminal output goes to the local vterm and, for ssh-server sessions,
-   to the remote client as well */
-static void term_write(int idx, VTerm* vt, const char* buf, size_t len)
+/* terminal output goes to the ssh client; the exit-status rule
+   watches it */
+static void term_write(int idx, const char* buf, size_t len)
 {
 	st_watch(idx, buf, len);
-	if (vt) vterm_input_write(vt, buf, len);
 	if (sessions[idx].remote) sshd_mac_output(idx, buf, len);
 }
 
-/* term_write() for other files: console printf_s and nc's received data.
+/* term_write() for other files: printf_s and nc's received data.
    buf holds terminal bytes already (no Mac Roman conversion). The caller
    writes the redirect file and tests redir_quiet; judge = 0 keeps the
    bytes away from the exit-status rule (data from an nc peer). */
 void shell_term_out(int idx, const char* buf, size_t len, int judge)
 {
-	VTerm* vt;
 	if (idx < 0 || idx >= MAX_SESSIONS || buf == NULL || len == 0) return;
-	vt = sessions[idx].vterm;
-	if (!vt && !sessions[idx].remote) return;
+	if (!sessions[idx].remote) return;
 	if (judge)
 	{
-		term_write(idx, vt, buf, len);
+		term_write(idx, buf, len);
 		return;
 	}
-	if (vt) vterm_input_write(vt, buf, len);
-	if (sessions[idx].remote) sshd_mac_output(idx, buf, len);
+	sshd_mac_output(idx, buf, len);
 }
 
-/* formatted output to a session (console.h): the redirect file, then
-   the terminal and the ssh client.  Here rather than in console.c, so
-   the background sshd, which has no console.c, shares it. */
+/* formatted output to a session for other files (shell.h): the redirect
+   file, then the ssh client.  Bytes pass unconverted. */
 void printf_s(int session_idx, const char* str, ...)
 {
 	char buf[512];
@@ -238,8 +228,7 @@ void printf_s(int session_idx, const char* str, ...)
 
 	if (session_idx < 0 || session_idx >= MAX_SESSIONS) return;
 	s = &sessions[session_idx];
-	/* an ssh-server session may have no vterm (headless exec, the daemon) */
-	if (s->vterm == NULL && !s->remote) return;
+	if (!s->remote) return;
 
 	va_start(args, str);
 	len = vsnprintf(buf, sizeof(buf), str, args);
@@ -255,12 +244,12 @@ void printf_s(int session_idx, const char* str, ...)
 		FSWrite(s->redir_refnum, &count, buf);
 	}
 
-	/* write to terminal and ssh client (unless quiet redirect) */
+	/* write to the ssh client (unless quiet redirect) */
 	if (!s->redir_quiet)
 		shell_term_out(session_idx, buf, (size_t)len, 1);
 }
 
-/* Write Mac Roman data to vterm as UTF-8.  Bytes 0x00-0x7F pass through
+/* Write Mac Roman data to the client as UTF-8.  Bytes 0x00-0x7F pass through
    unchanged (ASCII = UTF-8).  Bytes 0x80-0xFF are looked up in the Mac
    Roman table and encoded as multi-byte UTF-8. */
 static void vt_write_mr(int idx, const char* s, size_t len)
@@ -269,9 +258,8 @@ static void vt_write_mr(int idx, const char* s, size_t len)
 	int bi = 0;
 	size_t i;
 	const unsigned char* p = (const unsigned char*)s;
-	VTerm* vt = sessions[idx].vterm;
 
-	if (!vt && !sessions[idx].remote) return;
+	if (!sessions[idx].remote) return;
 
 	for (i = 0; i < len; i++)
 	{
@@ -301,12 +289,12 @@ static void vt_write_mr(int idx, const char* s, size_t len)
 		}
 		if (bi >= 508)
 		{
-			term_write(idx, vt, buf, bi);
+			term_write(idx, buf, bi);
 			bi = 0;
 		}
 	}
 	if (bi > 0)
-		term_write(idx, vt, buf, bi);
+		term_write(idx, buf, bi);
 }
 
 static void redir_write(int idx, const char* s, size_t len)
@@ -323,7 +311,7 @@ static void vt_write(int idx, const char* s)
 {
 	size_t len = strlen(s);
 	redir_write(idx, s, len);
-	if (!sessions[idx].redir_quiet && (sessions[idx].vterm || sessions[idx].remote))
+	if (!sessions[idx].redir_quiet && sessions[idx].remote)
 		vt_write_mr(idx, s, len);
 }
 
@@ -341,13 +329,11 @@ static void copy_cstr_trunc(char* dst, size_t dst_size, const char* src)
 static void vt_write_n(int idx, const char* s, size_t n)
 {
 	redir_write(idx, s, n);
-	if (!sessions[idx].redir_quiet && (sessions[idx].vterm || sessions[idx].remote))
+	if (!sessions[idx].redir_quiet && sessions[idx].remote)
 		vt_write_mr(idx, s, n);
 }
 
-/* printf_s() from console.c once wrote only to the local vterm (so
-   "peek: access fault" came back empty with status 0); it now goes
-   through shell_term_out(), but passes bytes on unconverted. In the
+/* printf_s() for other files passes bytes on unconverted. In the
    shell every formatted line goes the vt_write() way instead: Mac Roman
    to UTF-8, redirect file, client and exit-status rule. */
 static void shell_printf(int idx, const char* fmt, ...)
@@ -370,10 +356,10 @@ static void vt_char(int idx, char c)
 	unsigned char uc = (unsigned char)c;
 	redir_write(idx, &c, 1);
 	if (sessions[idx].redir_quiet) return;
-	if (!sessions[idx].vterm && !sessions[idx].remote) return;
+	if (!sessions[idx].remote) return;
 	if (uc < 0x80)
 	{
-		term_write(idx, sessions[idx].vterm, &c, 1);
+		term_write(idx, &c, 1);
 	}
 	else
 	{
@@ -398,7 +384,7 @@ static void vt_char(int idx, char c)
 			buf[2] = 0x80 | (cp & 0x3F);
 			len = 3;
 		}
-		term_write(idx, sessions[idx].vterm, buf, len);
+		term_write(idx, buf, len);
 	}
 }
 
@@ -1549,14 +1535,13 @@ static void cmd_mkdir(int idx, int argc, char* argv[])
 		vt_write(idx, "mkdir: failed to create directory\r\n");
 }
 
-/* wait for y/n + Enter, pumping events to keep UI alive */
-/* for ssh-server sessions: fetch a key typed by the remote client */
-/* a remote session whose client is gone: key-waiting loops must give up */
+/* a session whose client is gone: key-waiting loops must give up */
 static int shell_remote_gone(int idx)
 {
 	return sessions[idx].remote && sshd_mac_no_keys(idx);
 }
 
+/* fetch a key typed by the ssh client */
 static int shell_remote_event(int idx, EventRecord* evt)
 {
 	int k;
@@ -1569,30 +1554,15 @@ static int shell_remote_event(int idx, EventRecord* evt)
 	return 1;
 }
 
-/* an update event during a nested loop: redraw that window */
-static void shell_handle_update(EventRecord* evt)
-{
-	WindowPtr evtWin = (WindowPtr)evt->message;
-	struct window_context* ewc = find_window_context(evtWin);
-	if (ewc)
-	{
-		SetPort(evtWin);
-		BeginUpdate(evtWin);
-		draw_screen(ewc, &(evtWin->portRect));
-		EndUpdate(evtWin);
-	}
-}
-
 /* one turn of a nested key loop on the main thread (y/n, --more--,
    shell_read_line). Returns 1 = a key in *evt, 0 = nothing yet,
    -1 = leave now: quit was asked for, or the ssh client is gone.
    High-level events are taken and dispatched as in the main loop: the
-   handlers (app.c) ignore oapp/odoc/pdoc, and ae_quit sets
-   exit_requested, so the reply goes back and the Finder's Shut Down does
-   not wait on us. Leaving an odoc at the head of the queue would hide a
-   quit behind it. A remote session takes keys only from its client: keys typed at
-   the Mac are dropped. Waits with WaitNextEvent, so other processes get
-   time as well. */
+   handlers (daemon_main.c) ignore oapp/odoc/pdoc, and the quit handler
+   sets exit_requested, so the reply goes back and the Finder's Shut Down
+   does not wait on us. Leaving an odoc at the head of the queue would
+   hide a quit behind it. Keys come only from the ssh client. Waits with
+   WaitNextEvent, so other processes get time as well. */
 static int shell_wait_event(int idx, EventRecord* evt)
 {
 	EventRecord hl;
@@ -1607,19 +1577,15 @@ static int shell_wait_event(int idx, EventRecord* evt)
 			AEProcessAppleEvent(&hl);
 		if (exit_requested) return -1;
 	}
-	if (WaitNextEvent(everyEvent & ~highLevelEventMask, evt, 10, NULL))
-	{
-		if (evt->what == updateEvt) shell_handle_update(evt);
-		else if (evt->what == keyDown && !sessions[idx].remote) return 1;
-	}
+	(void)WaitNextEvent(everyEvent & ~highLevelEventMask, evt, 10, NULL);
 	YieldToAnyThread();
 	return 0;
 }
 
 /* prompt text and echo of shell_read_line: Mac Roman to UTF-8, to the
-   session's terminal and client only. Not vt_write: a redirect
-   ("scp ... > log") must not swallow the prompt, and a prompt line such
-   as "scp: ..." must not count for the exit status (judge = 0) */
+   client only. Not vt_write: a redirect ("ftp ... > log") must not
+   swallow the prompt, and a prompt line such as "ftp: ..." must not
+   count for the exit status (judge = 0) */
 static void srl_out(int idx, const char* s)
 {
 	char u[96];
@@ -1663,8 +1629,8 @@ int shell_read_line(int idx, const char* prompt, char* buf, int max,
 
 	if (idx < 0 || idx >= MAX_SESSIONS || buf == NULL || max < 1) return 0;
 	buf[0] = 0;
-	/* local sessions keep their dialogs; without a pty the client would
-	   echo a password, and the keys would come from the command's stdin */
+	/* without a pty the client would echo a password, and the keys
+	   would come from the command's stdin */
 	if (!sessions[idx].remote || !sshd_mac_has_tty(idx)) return 0;
 
 	lp_init(&lp, buf, max, (flags & SRL_SECRET) != 0);
@@ -1710,6 +1676,7 @@ int shell_read_line(int idx, const char* prompt, char* buf, int max,
 	return 1;
 }
 
+/* wait for y/n + Enter from the client */
 static int shell_confirm(int idx)
 {
 	EventRecord evt;
@@ -1791,17 +1758,11 @@ static void shell_paged_write(int idx, const char** lines, int nlines)
 	/* ssh exec ("ssh mac help | grep x") has no terminal to page on */
 	int paged = sessions[idx].remote != 2;
 
-	/* leave room for the prompt; a remote session pages by the height of
-	   the client's terminal, not of the Mac's window */
-	if (sessions[idx].remote)
+	/* leave room for the prompt; pages by the height of the client's
+	   terminal */
 	{
 		int rows = sshd_mac_rows(idx);
 		if (rows > 3) page_size = rows - 2;
-	}
-	else
-	{
-		struct window_context* wc = window_for_session(idx);
-		if (wc) page_size = wc->size_y - 2;
 	}
 	if (page_size < 1) page_size = 1;
 
@@ -3071,130 +3032,7 @@ static void cmd_ps(int idx, int argc, char* argv[])
 	}
 }
 
-static void cmd_open(int idx, int argc, char* argv[]);   /* with the application helpers */
-
-static void cmd_ssh(int idx, int argc, char* argv[])
-{
-	/* an ssh login would open a tab and the connect dialog at the Mac,
-	   where nobody may be; refuse before prefs is touched */
-	if (sessions[idx].remote)
-	{
-		vt_write(idx, "ssh: opens a window at the Mac; not available over ssh (scp works)\r\n");
-		shell_set_status(idx, 1);
-		return;
-	}
-	/* parse: ssh [user@]host[:port] */
-	if (argc > 1)
-	{
-		char arg[256];
-		strncpy(arg, argv[1], sizeof(arg) - 1);
-		arg[255] = '\0';
-
-		char* user = NULL;
-		char* host = arg;
-		char* port = NULL;
-
-		/* split user@host */
-		char* at = strchr(arg, '@');
-		if (at)
-		{
-			*at = '\0';
-			user = arg;
-			host = at + 1;
-		}
-
-		/* split host:port */
-		char* colon = strchr(host, ':');
-		if (colon)
-		{
-			*colon = '\0';
-			port = colon + 1;
-		}
-
-		/* fill in prefs as pascal strings */
-		if (user)
-		{
-			int ulen = strlen(user);
-			if (ulen > 254) ulen = 254;
-			prefs.username[0] = ulen;
-			memcpy(prefs.username + 1, user, ulen);
-		}
-
-		{
-			int hlen = strlen(host);
-			if (hlen > 254) hlen = 254;
-			prefs.hostname[0] = hlen;
-			memcpy(prefs.hostname + 1, host, hlen);
-		}
-
-		if (port)
-		{
-			int plen = strlen(port);
-			if (plen > 254) plen = 254;
-			prefs.port[0] = plen;
-			memcpy(prefs.port + 1, port, plen);
-		}
-		else
-		{
-			/* default port 22 */
-			prefs.port[0] = 2;
-			prefs.port[1] = '2';
-			prefs.port[2] = '2';
-		}
-
-	}
-
-	/* intro_dialog() will build the combined "hostname:port" C string */
-	{
-		struct window_context* wc = window_for_session(idx);
-		if (wc) new_session(wc, SESSION_SSH);
-	}
-}
-
-static void cmd_telnet(int idx, int argc, char* argv[])
-{
-	/* telnet host [port] */
-	struct window_context* wc;
-	int new_idx;
-
-	/* a telnet tab would open at the Mac, out of the client's reach */
-	if (sessions[idx].remote)
-	{
-		vt_write(idx, "telnet: opens a window at the Mac; not available over ssh (nc works)\r\n");
-		shell_set_status(idx, 1);
-		return;
-	}
-	if (argc < 2)
-	{
-		vt_write(idx, "usage: telnet <host> [port]\r\n");
-		return;
-	}
-
-	wc = window_for_session(idx);
-	if (wc == NULL) return;
-
-	new_idx = new_session(wc, SESSION_TELNET);
-	if (new_idx < 0) return;
-
-	/* set host/port BEFORE starting the connection thread */
-	strncpy(sessions[new_idx].telnet_host, argv[1],
-	        sizeof(sessions[new_idx].telnet_host) - 1);
-	sessions[new_idx].telnet_host[255] = '\0';
-
-	if (argc >= 3)
-		sessions[new_idx].telnet_port = (unsigned short)atoi(argv[2]);
-	else
-		sessions[new_idx].telnet_port = 23;
-
-	snprintf(sessions[new_idx].tab_label,
-	         sizeof(sessions[new_idx].tab_label),
-	         "telnet %s", argv[1]);
-
-	if (telnet_connect(new_idx) == 0)
-		telnet_disconnect(new_idx);
-}
-
-/* nc_told: a key at the Mac (cancel or Ctrl-C/D) already printed the
+/* nc_told: a key from the client (cancel or Ctrl-C/D) already printed the
    end of this nc and a prompt, so nc_finish stays silent.
    nc_done_at: tick when shell_idle first saw a DONE nc thread it could
    not reap (0 = not yet); see shell_idle */
@@ -3212,9 +3050,9 @@ static void cmd_nc(int idx, int argc, char* argv[])
 		return;
 	}
 
-	strncpy(s->telnet_host, argv[1], sizeof(s->telnet_host) - 1);
-	s->telnet_host[255] = '\0';
-	s->telnet_port = (unsigned short)atoi(argv[2]);
+	strncpy(s->nc_host, argv[1], sizeof(s->nc_host) - 1);
+	s->nc_host[sizeof(s->nc_host) - 1] = '\0';
+	s->nc_port = (unsigned short)atoi(argv[2]);
 
 	nc_told[idx] = 0;
 	nc_done_at[idx] = 0;
@@ -3486,79 +3324,6 @@ static void cmd_ping(int idx, int argc, char* argv[])
 	OTCloseProvider(ep);
 }
 
-static void cmd_colors(int idx, int argc, char* argv[])
-{
-	int i;
-	char buf[80];
-
-	/* palette hex dump */
-	vt_write(idx, "  Palette (hex RGB):\r\n");
-	for (i = 0; i < 16; i++)
-	{
-		snprintf(buf, sizeof(buf), "    %2d: %02X%02X%02X\r\n",
-			i,
-			prefs.palette[i].red >> 8,
-			prefs.palette[i].green >> 8,
-			prefs.palette[i].blue >> 8);
-		vt_write(idx, buf);
-	}
-	snprintf(buf, sizeof(buf), "    fg: %04X%04X%04X  bg: %04X%04X%04X\r\n",
-		prefs.theme_fg.red, prefs.theme_fg.green, prefs.theme_fg.blue,
-		prefs.theme_bg.red, prefs.theme_bg.green, prefs.theme_bg.blue);
-	vt_write(idx, buf);
-	snprintf(buf, sizeof(buf), "  orig_fg: %04X%04X%04X  orig_bg: %04X%04X%04X\r\n",
-		prefs.orig_theme_fg.red, prefs.orig_theme_fg.green, prefs.orig_theme_fg.blue,
-		prefs.orig_theme_bg.red, prefs.orig_theme_bg.green, prefs.orig_theme_bg.blue);
-	vt_write(idx, buf);
-	snprintf(buf, sizeof(buf), "  fg_ovr: %d  bg_ovr: %d  loaded: %d\r\n",
-		prefs.fg_color, prefs.bg_color, prefs.theme_loaded);
-	vt_write(idx, buf);
-	snprintf(buf, sizeof(buf), "  theme: %s\r\n", prefs.theme_name);
-	vt_write(idx, buf);
-	vt_write(idx, "\r\n");
-
-	/* normal colors 0-7: SGR 40-47 background blocks */
-	vt_write(idx, "  Normal colors:\r\n  ");
-	for (i = 0; i < 8; i++)
-	{
-		char esc[32];
-		snprintf(esc, sizeof(esc), "\033[%dm %2d  \033[0m", 40 + i, i);
-		vt_write(idx, esc);
-	}
-	vt_write(idx, "\r\n");
-	/* bright colors 8-15: SGR 100-107 */
-	vt_write(idx, "  Bright colors:\r\n  ");
-	for (i = 0; i < 8; i++)
-	{
-		char esc[32];
-		snprintf(esc, sizeof(esc), "\033[%dm %2d  \033[0m", 100 + i, 8 + i);
-		vt_write(idx, esc);
-	}
-	vt_write(idx, "\r\n\r\n");
-	/* foreground text samples */
-	vt_write(idx, "  Foreground text:\r\n  ");
-	for (i = 0; i < 8; i++)
-	{
-		char esc[32];
-		if (i >= 2)
-			snprintf(esc, sizeof(esc), "\033[%dmColor%-2d \033[0m", 30 + i, i);
-		else
-			snprintf(esc, sizeof(esc), "\033[%dmColor%d \033[0m", 30 + i, i);
-		vt_write(idx, esc);
-	}
-	vt_write(idx, "\r\n  ");
-	for (i = 0; i < 8; i++)
-	{
-		char esc[32];
-		if (i >= 2)
-			snprintf(esc, sizeof(esc), "\033[%dmColor%-2d \033[0m", 90 + i, 8 + i);
-		else
-			snprintf(esc, sizeof(esc), "\033[%dmColor%d \033[0m", 90 + i, 8 + i);
-		vt_write(idx, esc);
-	}
-	vt_write(idx, "\r\n");
-}
-
 /* ------------------------------------------------------------------ */
 /* CRC32 (standard, same polynomial as zlib/cksfv)                    */
 /* ------------------------------------------------------------------ */
@@ -3595,20 +3360,18 @@ static unsigned long crc32_update(unsigned long crc, const unsigned char* buf, l
 }
 
 /* ------------------------------------------------------------------ */
-/* hash commands: md5sum, sha1sum, sha256sum, sha512sum, crc32        */
+/* hash commands: sha256sum, sha512sum, crc32                        */
 /* ------------------------------------------------------------------ */
 
-enum hash_type { HASH_MD5, HASH_SHA1, HASH_SHA256, HASH_SHA512, HASH_CRC32 };
+enum hash_type { HASH_SHA256, HASH_SHA512, HASH_CRC32 };
 
 static void cmd_hash(int idx, int argc, char** argv, enum hash_type type)
 {
 	const char* name;
 	unsigned char digest[64];
 	int digest_len;
-	mbedtls_md5_context md5_ctx;
-	mbedtls_sha1_context sha1_ctx;
-	mbedtls_sha256_context sha256_ctx;
-	mbedtls_sha512_context sha512_ctx;
+	sha256_ctx sha256_c;
+	crypto_sha512_ctx sha512_c;
 	unsigned long crc;
 	FSSpec spec;
 	OSErr e;
@@ -3620,8 +3383,6 @@ static void cmd_hash(int idx, int argc, char** argv, enum hash_type type)
 
 	switch (type)
 	{
-		case HASH_MD5:    name = "md5sum"; break;
-		case HASH_SHA1:   name = "sha1sum"; break;
 		case HASH_SHA256: name = "sha256sum"; break;
 		case HASH_SHA512: name = "sha512sum"; break;
 		case HASH_CRC32:  name = "crc32"; break;
@@ -3657,10 +3418,8 @@ static void cmd_hash(int idx, int argc, char** argv, enum hash_type type)
 	/* init */
 	switch (type)
 	{
-		case HASH_MD5:    mbedtls_md5_init(&md5_ctx);     mbedtls_md5_starts(&md5_ctx);       break;
-		case HASH_SHA1:   mbedtls_sha1_init(&sha1_ctx);   mbedtls_sha1_starts(&sha1_ctx);     break;
-		case HASH_SHA256: mbedtls_sha256_init(&sha256_ctx); mbedtls_sha256_starts(&sha256_ctx, 0); break;
-		case HASH_SHA512: mbedtls_sha512_init(&sha512_ctx); mbedtls_sha512_starts(&sha512_ctx, 0); break;
+		case HASH_SHA256: sha256_init(&sha256_c); break;
+		case HASH_SHA512: crypto_sha512_init(&sha512_c); break;
 		case HASH_CRC32:  crc = 0xFFFFFFFFUL; break;
 	}
 
@@ -3673,11 +3432,9 @@ static void cmd_hash(int idx, int argc, char** argv, enum hash_type type)
 		{
 			switch (type)
 			{
-				case HASH_MD5:    mbedtls_md5_update(&md5_ctx, buf, count);       break;
-				case HASH_SHA1:   mbedtls_sha1_update(&sha1_ctx, buf, count);     break;
-				case HASH_SHA256: mbedtls_sha256_update(&sha256_ctx, buf, count); break;
-				case HASH_SHA512: mbedtls_sha512_update(&sha512_ctx, buf, count); break;
-				case HASH_CRC32:  crc = crc32_update(crc, buf, count);            break;
+				case HASH_SHA256: sha256_update(&sha256_c, buf, (size_t)count);        break;
+				case HASH_SHA512: crypto_sha512_update(&sha512_c, buf, (size_t)count); break;
+				case HASH_CRC32:  crc = crc32_update(crc, buf, count);                 break;
 			}
 		}
 		if (e == eofErr || e != noErr) break;
@@ -3688,24 +3445,12 @@ static void cmd_hash(int idx, int argc, char** argv, enum hash_type type)
 	/* finish */
 	switch (type)
 	{
-		case HASH_MD5:
-			mbedtls_md5_finish(&md5_ctx, digest);
-			mbedtls_md5_free(&md5_ctx);
-			digest_len = 16;
-			break;
-		case HASH_SHA1:
-			mbedtls_sha1_finish(&sha1_ctx, digest);
-			mbedtls_sha1_free(&sha1_ctx);
-			digest_len = 20;
-			break;
 		case HASH_SHA256:
-			mbedtls_sha256_finish(&sha256_ctx, digest);
-			mbedtls_sha256_free(&sha256_ctx);
+			sha256_final(&sha256_c, digest);
 			digest_len = 32;
 			break;
 		case HASH_SHA512:
-			mbedtls_sha512_finish(&sha512_ctx, digest);
-			mbedtls_sha512_free(&sha512_ctx);
+			crypto_sha512_final(&sha512_c, digest);
 			digest_len = 64;
 			break;
 		case HASH_CRC32:
@@ -3736,8 +3481,6 @@ static void cmd_hash(int idx, int argc, char** argv, enum hash_type type)
 	vt_write(idx, "\r\n");
 }
 
-static void cmd_md5sum(int idx, int argc, char** argv)    { cmd_hash(idx, argc, argv, HASH_MD5); }
-static void cmd_sha1sum(int idx, int argc, char** argv)   { cmd_hash(idx, argc, argv, HASH_SHA1); }
 static void cmd_sha256sum(int idx, int argc, char** argv) { cmd_hash(idx, argc, argv, HASH_SHA256); }
 static void cmd_sha512sum(int idx, int argc, char** argv) { cmd_hash(idx, argc, argv, HASH_SHA512); }
 static void cmd_crc32(int idx, int argc, char** argv)     { cmd_hash(idx, argc, argv, HASH_CRC32); }
@@ -6108,46 +5851,6 @@ static void extract_filename(const char* url_path, const char* headers,
 		strncpy(out, "download", maxlen - 1);
 }
 
-/* ---- TLS support for HTTPS ---- */
-
-#include <mbedtls/ssl.h>
-#include <mbedtls/ctr_drbg.h>
-#include <mbedtls/entropy.h>
-#include <mbedtls/net_sockets.h>
-
-/* I/O callbacks for mbedtls over Open Transport */
-static int wget_tls_send(void* ctx, const unsigned char* buf, size_t len)
-{
-	OTResult r;
-	EndpointRef ep = (EndpointRef)ctx;
-	r = OTSnd(ep, (void*)buf, len, 0);
-	if (r == kOTFlowErr) return MBEDTLS_ERR_SSL_WANT_WRITE;
-	if (r < 0) return MBEDTLS_ERR_NET_SEND_FAILED;
-	return (int)r;
-}
-
-static int wget_tls_recv(void* ctx, unsigned char* buf, size_t len)
-{
-	OTResult r;
-	EndpointRef ep = (EndpointRef)ctx;
-	r = OTRcv(ep, buf, len, nil);
-	if (r == kOTNoDataErr) return MBEDTLS_ERR_SSL_WANT_READ;
-	if (r == kOTLookErr)
-	{
-		/* check for orderly disconnect */
-		OTResult ev = OTLook(ep);
-		if (ev == T_ORDREL)
-		{
-			OTRcvOrderlyDisconnect(ep);
-			return 0; /* clean EOF */
-		}
-		return MBEDTLS_ERR_NET_RECV_FAILED;
-	}
-	if (r == 0) return 0; /* clean EOF */
-	if (r < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
-	return (int)r;
-}
-
 static long wget_percent(long total_written, long content_length)
 {
 	if (content_length <= 0) return 0;
@@ -6210,7 +5913,6 @@ static void cmd_wget_run(int idx, const char* initial_url, int no_progress)
 	char host[256];
 	char path[512];
 	unsigned short port;
-	int use_tls = 0;
 	EndpointRef ep;
 	OSStatus err;
 	TCall sndCall;
@@ -6218,12 +5920,6 @@ static void cmd_wget_run(int idx, const char* initial_url, int no_progress)
 	char hostport[280];
 	char request[1024];
 	int req_len;
-	/* TLS state */
-	mbedtls_ssl_context ssl;
-	mbedtls_ssl_config ssl_conf;
-	mbedtls_ctr_drbg_context ctr_drbg;
-	mbedtls_entropy_context entropy;
-	int tls_initialized = 0;
 	/* response parsing */
 	char resp_buf[4096]; /* header accumulation buffer */
 	int resp_len = 0;
@@ -6262,19 +5958,16 @@ retry_redirect:
 
 		if (strncmp(p, "https://", 8) == 0)
 		{
-			use_tls = 1;
-			port = 443;
-			p += 8;
+			vt_write(idx, "wget: https is not supported; use http:// or ftp://\r\n");
+			return;
 		}
 		else if (strncmp(p, "http://", 7) == 0)
 		{
-			use_tls = 0;
 			port = 80;
 			p += 7;
 		}
 		else
 		{
-			use_tls = 0;
 			port = 80;
 		}
 
@@ -6352,8 +6045,7 @@ retry_redirect:
 	sndCall.addr.buf = (UInt8*) &hostDNSAddress;
 	sndCall.addr.len = OTInitDNSAddress(&hostDNSAddress, hostport);
 
-	printf_s(idx, "Connecting to %s%s... ",
-	         use_tls ? "(TLS) " : "", hostport);
+	printf_s(idx, "Connecting to %s... ", hostport);
 
 	ot_timeout_provider = ep;
 	ot_timeout_deadline = TickCount() + OT_TIMEOUT_TICKS;
@@ -6377,147 +6069,35 @@ retry_redirect:
 
 	vt_write(idx, "connected.\r\n");
 
-	/* switch to non-blocking for handshake and recv */
+	/* switch to non-blocking for send and recv */
 	OTSetNonBlocking(ep);
 	OTUseSyncIdleEvents(ep, false);
-
-	/* TLS handshake if HTTPS */
-	if (use_tls)
-	{
-		int ret;
-		unsigned long hs_deadline = TickCount() + 1800; /* 30 sec */
-
-		vt_write(idx, "TLS handshake... ");
-
-		mbedtls_ssl_init(&ssl);
-		mbedtls_ssl_config_init(&ssl_conf);
-		mbedtls_ctr_drbg_init(&ctr_drbg);
-		mbedtls_entropy_init(&entropy);
-
-		mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy, NULL, 0);
-
-		mbedtls_ssl_config_defaults(&ssl_conf,
-		                            MBEDTLS_SSL_IS_CLIENT,
-		                            MBEDTLS_SSL_TRANSPORT_STREAM,
-		                            MBEDTLS_SSL_PRESET_DEFAULT);
-
-		/* skip cert verification (no CA store on classic Mac) */
-		mbedtls_ssl_conf_authmode(&ssl_conf, MBEDTLS_SSL_VERIFY_NONE);
-		mbedtls_ssl_conf_rng(&ssl_conf, mbedtls_ctr_drbg_random, &ctr_drbg);
-
-		/* force TLS 1.2 max — 1.3 is unreliable on 68K */
-		mbedtls_ssl_conf_max_tls_version(&ssl_conf, MBEDTLS_SSL_VERSION_TLS1_2);
-		mbedtls_ssl_conf_min_tls_version(&ssl_conf, MBEDTLS_SSL_VERSION_TLS1_2);
-
-		mbedtls_ssl_setup(&ssl, &ssl_conf);
-		mbedtls_ssl_set_hostname(&ssl, host);
-
-		/* set I/O callbacks */
-		mbedtls_ssl_set_bio(&ssl, (void*)ep, wget_tls_send, wget_tls_recv, NULL);
-
-		/* handshake (may need multiple round-trips) */
-		while ((ret = mbedtls_ssl_handshake(&ssl)) != 0)
-		{
-			if (s->thread_command == EXIT || !s->in_use)
-			{
-				vt_write(idx, "cancelled\r\n");
-				mbedtls_ssl_free(&ssl);
-				mbedtls_ssl_config_free(&ssl_conf);
-				mbedtls_ctr_drbg_free(&ctr_drbg);
-				mbedtls_entropy_free(&entropy);
-				OTSndOrderlyDisconnect(ep);
-				OTUnbind(ep);
-				OTCloseProvider(ep);
-				s->endpoint = kOTInvalidEndpointRef;
-				return;
-			}
-
-			if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE)
-			{
-				if (TickCount() > hs_deadline)
-				{
-					vt_write(idx, "timed out\r\n");
-					mbedtls_ssl_free(&ssl);
-					mbedtls_ssl_config_free(&ssl_conf);
-					mbedtls_ctr_drbg_free(&ctr_drbg);
-					mbedtls_entropy_free(&entropy);
-					OTSndOrderlyDisconnect(ep);
-					OTUnbind(ep);
-					OTCloseProvider(ep);
-					s->endpoint = kOTInvalidEndpointRef;
-					return;
-				}
-				YieldToAnyThread();
-				continue;
-			}
-			printf_s(idx, "failed (err=-0x%04x)\r\n", (unsigned int)-ret);
-			mbedtls_ssl_free(&ssl);
-			mbedtls_ssl_config_free(&ssl_conf);
-			mbedtls_ctr_drbg_free(&ctr_drbg);
-			mbedtls_entropy_free(&entropy);
-			OTSndOrderlyDisconnect(ep);
-			OTUnbind(ep);
-			OTCloseProvider(ep);
-			s->endpoint = kOTInvalidEndpointRef;
-			return;
-		}
-
-		vt_write(idx, "ok.\r\n");
-		tls_initialized = 1;
-	}
 
 	/* send HTTP request */
 	snprintf(request, sizeof(request),
 	         "GET %s HTTP/1.0\r\n"
 	         "Host: %s\r\n"
-	         "User-Agent: SevenTTY/1.1\r\n"
+	         "User-Agent: SevenTTYd/" APP_VERSION "\r\n"
 	         "Connection: close\r\n"
 	         "\r\n",
 	         path, host);
 	req_len = strlen(request);
 
 	{
-		int send_ok = 0;
-		if (use_tls)
+		int sent = 0;
+		OTResult r;
+		while (sent < req_len)
 		{
-			int sent = 0;
-			while (sent < req_len)
-			{
-				if (s->thread_command == EXIT || !s->in_use) break;
-				int ret = mbedtls_ssl_write(&ssl,
-				          (unsigned char*)request + sent, req_len - sent);
-				if (ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
-				    ret == MBEDTLS_ERR_SSL_WANT_READ) { YieldToAnyThread(); continue; }
-				if (ret <= 0) break;
-				sent += ret;
-			}
-			send_ok = (sent == req_len);
-		}
-		else
-		{
-			int sent = 0;
-			while (sent < req_len)
-			{
-				if (s->thread_command == EXIT || !s->in_use) break;
-				OTResult r = OTSnd(ep, request + sent, req_len - sent, 0);
-				if (r == kOTFlowErr) { YieldToAnyThread(); continue; }
-				if (r < 0) break;
-				sent += r;
-			}
-			send_ok = (sent == req_len);
+			if (s->thread_command == EXIT || !s->in_use) break;
+			r = OTSnd(ep, request + sent, req_len - sent, 0);
+			if (r == kOTFlowErr) { YieldToAnyThread(); continue; }
+			if (r < 0) break;
+			sent += r;
 		}
 
-		if (!send_ok)
+		if (sent != req_len)
 		{
 			vt_write(idx, "wget: send failed\r\n");
-			if (tls_initialized)
-			{
-				mbedtls_ssl_close_notify(&ssl);
-				mbedtls_ssl_free(&ssl);
-				mbedtls_ssl_config_free(&ssl_conf);
-				mbedtls_ctr_drbg_free(&ctr_drbg);
-				mbedtls_entropy_free(&entropy);
-			}
 			OTSndOrderlyDisconnect(ep);
 			OTUnbind(ep);
 			OTCloseProvider(ep);
@@ -6557,17 +6137,6 @@ retry_redirect:
 				break;
 			}
 
-			if (use_tls)
-			{
-				r = mbedtls_ssl_read(&ssl, (unsigned char*)buf, sizeof(buf));
-				if (r == MBEDTLS_ERR_SSL_WANT_READ ||
-				    r == MBEDTLS_ERR_SSL_WANT_WRITE)
-				{ YieldToAnyThread(); continue; }
-				if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || r == 0)
-				{ download_ok = 1; break; }
-				if (r < 0) break;
-			}
-			else
 			{
 				OTResult otr = OTRcv(ep, buf, sizeof(buf), nil);
 				if (otr == kOTNoDataErr) { YieldToAnyThread(); continue; }
@@ -6648,7 +6217,7 @@ retry_redirect:
 									/* scheme-relative: //host/path */
 									char abs_url[800];
 									snprintf(abs_url, sizeof(abs_url), "%s%s",
-									         use_tls ? "https:" : "http:",
+									         "http:",
 									         redirect_url);
 									strncpy(redirect_url, abs_url, sizeof(redirect_url) - 1);
 									redirect_url[sizeof(redirect_url) - 1] = '\0';
@@ -6658,7 +6227,7 @@ retry_redirect:
 									/* absolute path: /path */
 									char abs_url[800];
 									snprintf(abs_url, sizeof(abs_url), "%s%s:%d%s",
-									         use_tls ? "https://" : "http://",
+									         "http://",
 									         host, (int)port, redirect_url);
 									strncpy(redirect_url, abs_url, sizeof(redirect_url) - 1);
 									redirect_url[sizeof(redirect_url) - 1] = '\0';
@@ -6676,23 +6245,15 @@ retry_redirect:
 									if (last_slash) last_slash[1] = '\0';
 									else strcpy(base_path, "/");
 									snprintf(abs_url, sizeof(abs_url), "%s%s:%d%s%s",
-									         use_tls ? "https://" : "http://",
+									         "http://",
 									         host, (int)port, base_path, redirect_url);
 									strncpy(redirect_url, abs_url, sizeof(redirect_url) - 1);
 									redirect_url[sizeof(redirect_url) - 1] = '\0';
 								}
 
+								/* a redirect to https:// is refused by the
+								   URL parse at retry_redirect */
 								printf_s(idx, "Redirect %d -> %s\r\n", status_code, redirect_url);
-
-								if (tls_initialized)
-								{
-									mbedtls_ssl_close_notify(&ssl);
-									mbedtls_ssl_free(&ssl);
-									mbedtls_ssl_config_free(&ssl_conf);
-									mbedtls_ctr_drbg_free(&ctr_drbg);
-									mbedtls_entropy_free(&entropy);
-									tls_initialized = 0;
-								}
 
 								OTSndOrderlyDisconnect(ep);
 								OTUnbind(ep);
@@ -6851,16 +6412,6 @@ retry_redirect:
 	if (progress_live)
 		vt_write(idx, "\r\n");
 
-	/* clean up TLS */
-	if (tls_initialized)
-	{
-		mbedtls_ssl_close_notify(&ssl);
-		mbedtls_ssl_free(&ssl);
-		mbedtls_ssl_config_free(&ssl_conf);
-		mbedtls_ctr_drbg_free(&ctr_drbg);
-		mbedtls_entropy_free(&entropy);
-	}
-
 	/* clean up connection */
 	OTSndOrderlyDisconnect(ep);
 	OTUnbind(ep);
@@ -6949,7 +6500,7 @@ retry_redirect:
 /* ------------------------------------------------------------------ */
 
 /* TCP connect helper: create, bind, connect an OT TCP endpoint.
-   Uses the same notifier and setup as tcp_init_connection (telnet/nc)
+   Uses the same notifier and setup as tcp_init_connection (nc.c)
    which is proven to work for FTP via nc.
    Returns endpoint or kOTInvalidEndpointRef on failure. */
 static EndpointRef ftp_tcp_connect(int idx, const char* host,
@@ -8490,10 +8041,9 @@ static void cmd_ftp(int idx, int argc, char** argv)
 	}
 
 	/* prompt for password if needed (non-anonymous, no password yet) */
-	if (strcmp(s->ftp_user, "anonymous") != 0 && s->ftp_password[0] == '\0' &&
-	    s->remote)
+	if (strcmp(s->ftp_user, "anonymous") != 0 && s->ftp_password[0] == '\0')
 	{
-		/* over ssh: in the client's terminal, without echo */
+		/* in the client's terminal, without echo */
 		if (!sshd_mac_has_tty(idx))
 		{
 			vt_write(idx, "ftp: needs a terminal for the password: use ssh -t, "
@@ -8507,23 +8057,6 @@ static void cmd_ftp(int idx, int argc, char** argv)
 			vt_write(idx, "ftp: cancelled\r\n");
 			shell_set_status(idx, 130);
 			return;
-		}
-	}
-	else if (strcmp(s->ftp_user, "anonymous") != 0 && s->ftp_password[0] == '\0')
-	{
-		int pw_ok = password_dialog(DLOG_PASSWORD);
-		if (!pw_ok)
-		{
-			vt_write(idx, "ftp: cancelled\r\n");
-			return;
-		}
-		/* password_dialog fills prefs.password as pascal string */
-		{
-			int plen = (unsigned char)prefs.password[0];
-			if (plen > (int)sizeof(s->ftp_password) - 1)
-				plen = (int)sizeof(s->ftp_password) - 1;
-			memcpy(s->ftp_password, prefs.password + 1, plen);
-			s->ftp_password[plen] = '\0';
 		}
 	}
 
@@ -8920,7 +8453,7 @@ static void cmd_quit_app(int idx, int argc, char* argv[])
 	}
 	MacGetCurrentProcess(&me);
 	SameProcess(&psn, &me, &same);
-	if (same) { vt_write(idx, "quit: that is SevenTTY itself (use 'sshd quit' or 'exit')\r\n"); return; }
+	if (same) { vt_write(idx, "quit: that is SevenTTYd itself (use 'sshd quit' or 'exit')\r\n"); return; }
 
 	e = AECreateDesc(typeProcessSerialNumber, &psn, sizeof(psn), &target);
 	if (e == noErr)
@@ -9087,7 +8620,7 @@ static void cmd_run(int idx, int argc, char* argv[])
 /* ------------------------------------------------------------------ */
 
 /* The command only schedules the request. Two seconds later the main
-   loop quits SevenTTY (shell_power_idle), so an ssh client gets its
+   loop quits SevenTTYd (shell_idle), so an ssh client gets its
    answer and sshd closes cleanly; then main() calls shell_power_finish,
    which asks the Finder to restart or shut down. */
 static OSType power_request = 0;      /* kAERestart, kAEShutDown or 0 */
@@ -9110,8 +8643,8 @@ static void cmd_power(int idx, int argc, char* argv[], OSType what)
 	power_request = what;
 	power_at = TickCount() + 120;
 	vt_write(idx, what == kAERestart
-	         ? "restarting in 2 seconds (SevenTTY quits first; 'restart -c' cancels)\r\n"
-	         : "shutting down in 2 seconds (SevenTTY quits first; 'shutdown -c' cancels)\r\n");
+	         ? "restarting in 2 seconds (SevenTTYd quits first; 'restart -c' cancels)\r\n"
+	         : "shutting down in 2 seconds (SevenTTYd quits first; 'shutdown -c' cancels)\r\n");
 }
 
 static void shell_chain_idle(void);
@@ -9815,7 +9348,7 @@ static void cmd_macbin(int idx, int argc, char* argv[])
 /* ------------------------------------------------------------------ */
 
 /* Linking AppleScriptLib, PCILib or NameRegistryLib directly would stop
-   SevenTTY from launching on a Mac without them (the 8200 has no PCI).
+   SevenTTYd from launching on a Mac without them (the 8200 has no PCI).
    NULL = not available. */
 static void* lib_symbol(const char* lib, const char* sym)
 {
@@ -10545,8 +10078,9 @@ static void cmd_rget(int idx, int argc, char* argv[])
 /* ------------------------------------------------------------------ */
 
 /* Dangerous by nature. Reads are allowed everywhere, also over ssh and
-   through the relay; writes over ssh only after "sshd hw on" at the Mac
-   and from a private address, never through the relay (sshd_mac.c).
+   through the relay; writes only after "sshd hw on" (in a direct
+   login) and from a private address, never through the relay
+   (sshd_mac.c).
    Every write, every config space access and every read outside RAM
    goes to the run log first, flushed to disk, so the last line before
    a hang shows what was being done. Addresses, values, masks and
@@ -10870,7 +10404,7 @@ static void cmd_poke(int idx, int argc, char* argv[])
 	printf_s(idx, "%08lX <- %0*lX\r\n", addr, width * 2, value);
 }
 
-/* ---- poll and sleep: a worker thread, so sshd and the other tabs keep running ---- */
+/* ---- poll and sleep: a worker thread, so sshd and the other sessions keep running ---- */
 
 enum { WAIT_SLEEP, WAIT_POLL, WAIT_INPUT };
 static struct
@@ -11927,7 +11461,7 @@ static void cmd_vramdump(int idx, int argc, char* argv[])
 	}
 }
 
-/* ---- lastrun: how the previous run of SevenTTY ended ---- */
+/* ---- lastrun: how the previous run of SevenTTYd ended ---- */
 
 /* lastrun [-n lines] */
 static void cmd_lastrun(int idx, int argc, char* argv[])
@@ -11970,1080 +11504,6 @@ static void cmd_lastrun(int idx, int argc, char* argv[])
 	}
 	/* 1 when the previous run crashed, for scripts ("lastrun || ...") */
 	shell_set_status(idx, state == 1 || state == 2);
-}
-
-/* ------------------------------------------------------------------ */
-/* scp - SSH file copy (download and upload)                          */
-/* ------------------------------------------------------------------ */
-
-/* parse user@host:/path or user@host:port:/path into components.
-   returns 1 if arg matches remote format, 0 otherwise. */
-static int parse_scp_spec(const char* arg,
-                           char* user, int user_max,
-                           char* host, int host_max,
-                           char* port, int port_max,
-                           char* remote_path, int path_max)
-{
-	const char* at;
-	const char* colon;
-	const char* second_colon;
-	int ulen, hlen;
-
-	at = strchr(arg, '@');
-	if (at == NULL) return 0;
-
-	colon = strchr(at + 1, ':');
-	if (colon == NULL) return 0;
-
-	/* user */
-	ulen = at - arg;
-	if (ulen <= 0 || ulen >= user_max) return 0;
-	memcpy(user, arg, ulen);
-	user[ulen] = '\0';
-
-	/* host */
-	hlen = colon - (at + 1);
-	if (hlen <= 0 || hlen >= host_max) return 0;
-	memcpy(host, at + 1, hlen);
-	host[hlen] = '\0';
-
-	/* check for port: user@host:port:/path */
-	second_colon = strchr(colon + 1, ':');
-	if (second_colon != NULL && second_colon > colon + 1)
-	{
-		/* chars between first colon and second colon should be digits */
-		const char* p;
-		int all_digits = 1;
-		int plen;
-
-		for (p = colon + 1; p < second_colon; p++)
-		{
-			if (*p < '0' || *p > '9') { all_digits = 0; break; }
-		}
-
-		if (all_digits)
-		{
-			plen = second_colon - (colon + 1);
-			if (plen >= port_max) return 0;
-			memcpy(port, colon + 1, plen);
-			port[plen] = '\0';
-			colon = second_colon; /* advance past port */
-		}
-		else
-		{
-			strncpy(port, "22", port_max - 1);
-			port[port_max - 1] = '\0';
-		}
-	}
-	else
-	{
-		strncpy(port, "22", port_max - 1);
-		port[port_max - 1] = '\0';
-	}
-
-	/* remote path: everything after the (final) colon */
-	if (colon[1] == '\0') return 0; /* empty path */
-	strncpy(remote_path, colon + 1, path_max - 1);
-	remote_path[path_max - 1] = '\0';
-
-	return 1;
-}
-
-/* extract basename from a remote path, truncate to 31 chars for HFS */
-static void scp_basename(const char* remote_path, char* out, int out_max)
-{
-	const char* slash;
-	int len;
-
-	slash = strrchr(remote_path, '/');
-	if (slash != NULL && slash[1] != '\0')
-		slash++;
-	else if (slash == NULL)
-		slash = remote_path;
-	else
-		slash = remote_path; /* trailing slash — use whole thing */
-
-	len = strlen(slash);
-	if (len > 31) len = 31; /* HFS limit */
-	if (len >= out_max) len = out_max - 1;
-	memcpy(out, slash, len);
-	out[len] = '\0';
-}
-
-/* Normalize remote path so ~ expansion isn't needed by the remote shell.
-   SCP sink (scp -t) runs in the user's home, so ~ = "." and ~/foo = "foo".
-   This lets us keep QUOTE_PATHS enabled for proper space/metachar escaping. */
-static void scp_normalize_remote(char* path)
-{
-	if (path[0] == '~' && path[1] == '/')
-		memmove(path, path + 2, strlen(path + 2) + 1);
-	else if (path[0] == '~' && path[1] == '\0')
-	{
-		path[0] = '.';
-	}
-}
-
-/* status of a transfer that stopped before its end: 130 after Ctrl-C,
-   1 otherwise (the error line need not start with "scp: ") */
-static void scp_fail_status(int idx)
-{
-	shell_set_status(idx, sessions[idx].thread_command == EXIT ? 130 : 1);
-}
-
-static void scp_download(int idx)
-{
-	struct session* s = &sessions[idx];
-	struct ssh_auth_params auth;
-	char hostname_buf[280]; /* "host:port" */
-	libssh2_struct_stat sb;
-	long io_buf_size = 32768L; /* larger SCP I/O chunks for better throughput */
-	long total_read = 0;
-	long next_progress_bytes = 0;
-	long bytes_since_yield = 0;
-	const long yield_step = 524288L; /* 512KB */
-	int progress_live = 0;
-	short out_ref = 0;
-	int file_open = 0;
-	unsigned char first_bytes[128];
-	int first_bytes_len = 0;
-
-	/* build auth params from session's snapshotted fields */
-	snprintf(hostname_buf, sizeof(hostname_buf), "%s:%s", s->scp_host, s->scp_port);
-	auth.hostname = hostname_buf;
-	auth.host_only = s->scp_host;
-	auth.port = atoi(s->scp_port);
-	auth.username = s->scp_user;
-	auth.password = s->scp_password;
-	auth.pubkey_path = s->scp_pubkey_path;
-	auth.privkey_path = s->scp_privkey_path;
-	auth.use_key = s->scp_use_key;
-
-	/* initialize Open Transport (idempotent, required before any OT calls) */
-	if (InitOpenTransport() != noErr)
-	{
-		printf_s(idx, "scp: failed to initialize Open Transport\r\n");
-		scp_fail_status(idx);
-		return;
-	}
-
-	/* allocate OT buffers for SSH transport */
-	s->recv_buffer = OTAllocMem(io_buf_size);
-	s->send_buffer = OTAllocMem(io_buf_size);
-	if (s->recv_buffer == NULL || s->send_buffer == NULL)
-	{
-		if (s->recv_buffer) { OTFreeMem(s->recv_buffer); s->recv_buffer = NULL; }
-		if (s->send_buffer) { OTFreeMem(s->send_buffer); s->send_buffer = NULL; }
-		printf_s(idx, "scp: failed to allocate buffers\r\n");
-		scp_fail_status(idx);
-		return;
-	}
-
-	/* connect + authenticate */
-	if (!ssh_connect_and_auth(idx, &auth))
-	{
-		/* ssh_connect_and_auth cleaned up on failure */
-		OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
-		OTFreeMem(s->send_buffer); s->send_buffer = NULL;
-		scp_fail_status(idx);
-		return;
-	}
-
-	/* non-blocking mode: we handle EAGAIN retries ourselves */
-	libssh2_session_set_blocking(s->ssh_session, 0);
-
-	/* normalize ~ in remote path (SCP sink runs in home dir) so we can
-	   keep QUOTE_PATHS enabled for proper space/metachar escaping */
-	scp_normalize_remote(s->scp_remote_path);
-
-	/* open SCP receive channel */
-	memset(&sb, 0, sizeof(sb));
-	while (1)
-	{
-		s->channel = libssh2_scp_recv2(s->ssh_session, s->scp_remote_path, &sb);
-		if (s->channel != NULL) break;
-		if (libssh2_session_last_errno(s->ssh_session) == LIBSSH2_ERROR_EAGAIN)
-		{
-			YieldToAnyThread();
-			if (s->thread_command == EXIT) break;
-			continue;
-		}
-		printf_s(idx, "scp: failed to open remote file: %s\r\n",
-		         libssh2_error_string(libssh2_session_last_errno(s->ssh_session)));
-		break;
-	}
-
-	if (s->channel == NULL)
-	{
-		end_connection(idx);
-		OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
-		OTFreeMem(s->send_buffer); s->send_buffer = NULL;
-		scp_fail_status(idx);
-		return;
-	}
-
-	/* create local file */
-	{
-		Str255 pname;
-		int nlen = strlen(s->scp_local_path);
-		OSErr ferr;
-
-		if (nlen > 31) nlen = 31;
-		pname[0] = nlen;
-		memcpy(pname + 1, s->scp_local_path, nlen);
-
-		ferr = HCreate(s->shell_vRefNum, s->shell_dirID, pname, 'SeT7', 'TEXT');
-		if (ferr == dupFNErr)
-		{
-			/* file exists — overwrite */
-			ferr = noErr;
-		}
-		if (ferr != noErr && ferr != dupFNErr)
-		{
-			printf_s(idx, "scp: failed to create file (err=%d)\r\n", (int)ferr);
-			end_connection(idx);
-			OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
-			OTFreeMem(s->send_buffer); s->send_buffer = NULL;
-			scp_fail_status(idx);
-			return;
-		}
-
-		ferr = HOpenDF(s->shell_vRefNum, s->shell_dirID, pname, fsWrPerm, &out_ref);
-		if (ferr != noErr)
-		{
-			printf_s(idx, "scp: failed to open file for writing (err=%d)\r\n", (int)ferr);
-			end_connection(idx);
-			OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
-			OTFreeMem(s->send_buffer); s->send_buffer = NULL;
-			scp_fail_status(idx);
-			return;
-		}
-		file_open = 1;
-	}
-
-	/* read loop */
-	{
-		long file_size = (long)sb.st_size;
-		long remaining = file_size;
-
-		while (remaining > 0 && s->thread_command != EXIT)
-		{
-			long to_read = io_buf_size;
-			ssize_t rc;
-			long wcount;
-
-			if (to_read > remaining) to_read = remaining;
-
-			rc = libssh2_channel_read(s->channel, s->recv_buffer, to_read);
-			if (rc == LIBSSH2_ERROR_EAGAIN)
-			{
-				YieldToAnyThread();
-				continue;
-			}
-			if (rc < 0)
-			{
-				printf_s(idx, "\r\nscp: read error: %s\r\n", libssh2_error_string(rc));
-				break;
-			}
-			if (rc == 0) break;
-
-			/* capture first 128 bytes for type detection */
-			if (first_bytes_len < 128)
-			{
-				int grab = 128 - first_bytes_len;
-				if (grab > rc) grab = rc;
-				memcpy(first_bytes + first_bytes_len, s->recv_buffer, grab);
-				first_bytes_len += grab;
-			}
-
-			wcount = rc;
-			FSWrite(out_ref, &wcount, s->recv_buffer);
-			total_read += rc;
-			remaining -= rc;
-			bytes_since_yield += rc;
-
-			if (transfer_progress_step(idx, total_read, file_size,
-			                           &next_progress_bytes, &progress_live,
-			                           !s->scp_no_progress, 0) ||
-			    bytes_since_yield >= yield_step)
-			{
-				YieldToAnyThread();
-				bytes_since_yield = 0;
-			}
-		}
-	}
-
-	/* close local file */
-	if (file_open)
-	{
-		SetEOF(out_ref, total_read);
-		FSClose(out_ref);
-	}
-
-	/* detect file type/creator */
-	if (total_read > 0)
-	{
-		OSType ftype = 'TEXT';
-		OSType fcreator = 'SeT7';
-		Str255 pname;
-		FInfo finfo;
-		int nlen = strlen(s->scp_local_path);
-
-		if (nlen > 31) nlen = 31;
-		pname[0] = nlen;
-		memcpy(pname + 1, s->scp_local_path, nlen);
-
-		{
-			long mb_data_len = 0, mb_rsrc_len = 0;
-			if (!check_macbinary(first_bytes, first_bytes_len, &ftype, &fcreator,
-			                     &mb_data_len, &mb_rsrc_len))
-				lookup_ext_type(s->scp_local_path, &ftype, &fcreator);
-		}
-
-		if (HGetFInfo(s->shell_vRefNum, s->shell_dirID, pname, &finfo) == noErr)
-		{
-			finfo.fdType = ftype;
-			finfo.fdCreator = fcreator;
-			HSetFInfo(s->shell_vRefNum, s->shell_dirID, pname, &finfo);
-		}
-	}
-
-	if (progress_live)
-		vt_write(idx, "\r\n");
-
-	/* status: 130 cancelled (Ctrl-C, as run), 1 incomplete, 0 done */
-	if (s->thread_command == EXIT)
-	{
-		printf_s(idx, "scp: cancelled\r\n");
-		shell_set_status(idx, 130);
-	}
-	else if (total_read < (long)sb.st_size)
-	{
-		printf_s(idx, "scp: download incomplete (%ld of %ld bytes) -> %s\r\n",
-		         total_read, (long)sb.st_size, s->scp_local_path);
-		shell_set_status(idx, 1);
-	}
-	else
-	{
-		printf_s(idx, "scp: downloaded %ld bytes -> %s\r\n", total_read, s->scp_local_path);
-		shell_set_status(idx, 0);
-	}
-
-	/* cleanup: caller owns connection after successful auth */
-	end_connection(idx);
-	OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
-	OTFreeMem(s->send_buffer); s->send_buffer = NULL;
-}
-
-static int scp_upload(int idx)
-{
-	struct session* s = &sessions[idx];
-	struct ssh_auth_params auth;
-	char hostname_buf[280];
-	long io_buf_size = 32768L; /* larger SCP I/O chunks for better throughput */
-	short in_ref = 0;
-	long total_written = 0;
-	long remaining = 0;
-	long next_progress_bytes = 0;
-	long bytes_since_yield = 0;
-	const long yield_step = 524288L; /* 512KB */
-	int progress_live = 0;
-	int upload_ok = 1;
-
-	/* open local file from pre-resolved FSSpec */
-	{
-		OSErr ferr = FSpOpenDF(&s->scp_local_spec, fsRdPerm, &in_ref);
-		if (ferr != noErr)
-		{
-			printf_s(idx, "scp: failed to open local file (err=%d)\r\n", (int)ferr);
-			scp_fail_status(idx);
-			return 0;
-		}
-	}
-
-	/* build auth params */
-	snprintf(hostname_buf, sizeof(hostname_buf), "%s:%s", s->scp_host, s->scp_port);
-	auth.hostname = hostname_buf;
-	auth.host_only = s->scp_host;
-	auth.port = atoi(s->scp_port);
-	auth.username = s->scp_user;
-	auth.password = s->scp_password;
-	auth.pubkey_path = s->scp_pubkey_path;
-	auth.privkey_path = s->scp_privkey_path;
-	auth.use_key = s->scp_use_key;
-
-	/* initialize Open Transport (idempotent, required before any OT calls) */
-	if (InitOpenTransport() != noErr)
-	{
-		FSClose(in_ref);
-		printf_s(idx, "scp: failed to initialize Open Transport\r\n");
-		scp_fail_status(idx);
-		return 0;
-	}
-
-	/* allocate OT buffers */
-	s->recv_buffer = OTAllocMem(io_buf_size);
-	s->send_buffer = OTAllocMem(io_buf_size);
-	if (s->recv_buffer == NULL || s->send_buffer == NULL)
-	{
-		if (s->recv_buffer) { OTFreeMem(s->recv_buffer); s->recv_buffer = NULL; }
-		if (s->send_buffer) { OTFreeMem(s->send_buffer); s->send_buffer = NULL; }
-		FSClose(in_ref);
-		printf_s(idx, "scp: failed to allocate buffers\r\n");
-		scp_fail_status(idx);
-		return 0;
-	}
-
-	/* connect + authenticate */
-	if (!ssh_connect_and_auth(idx, &auth))
-	{
-		OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
-		OTFreeMem(s->send_buffer); s->send_buffer = NULL;
-		FSClose(in_ref);
-		scp_fail_status(idx);
-		return 0;
-	}
-
-	/* non-blocking mode: we handle EAGAIN retries ourselves */
-	libssh2_session_set_blocking(s->ssh_session, 0);
-
-	/* normalize ~ in remote path (SCP sink runs in home dir) so we can
-	   keep QUOTE_PATHS enabled for proper space/metachar escaping */
-	scp_normalize_remote(s->scp_remote_path);
-
-	/* open SCP send channel */
-	while (1)
-	{
-		s->channel = libssh2_scp_send_ex(s->ssh_session, s->scp_remote_path,
-		                                  0644, s->scp_local_file_size, 0, 0);
-		if (s->channel != NULL) break;
-		if (libssh2_session_last_errno(s->ssh_session) == LIBSSH2_ERROR_EAGAIN)
-		{
-			YieldToAnyThread();
-			if (s->thread_command == EXIT) break;
-			continue;
-		}
-		printf_s(idx, "scp: failed to open remote path: %s\r\n",
-		         libssh2_error_string(libssh2_session_last_errno(s->ssh_session)));
-		break;
-	}
-
-	if (s->channel == NULL)
-	{
-		end_connection(idx);
-		OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
-		OTFreeMem(s->send_buffer); s->send_buffer = NULL;
-		FSClose(in_ref);
-		scp_fail_status(idx);
-		return 0;
-	}
-
-	/* write loop */
-	remaining = s->scp_local_file_size;
-	while (remaining > 0 && s->thread_command != EXIT)
-	{
-		long to_read = io_buf_size;
-		long rcount;
-		char* ptr;
-		long left;
-		OSErr ferr;
-
-		if (to_read > remaining) to_read = remaining;
-		rcount = to_read;
-		ferr = FSRead(in_ref, &rcount, s->send_buffer);
-		if (ferr != noErr && ferr != eofErr)
-		{
-			printf_s(idx, "\r\nscp: local read error (err=%d)\r\n", (int)ferr);
-			upload_ok = 0;
-			break;
-		}
-		if (rcount == 0)
-		{
-			upload_ok = 0;
-			break;
-		}
-
-		ptr = s->send_buffer;
-		left = rcount;
-		while (left > 0 && s->thread_command != EXIT)
-		{
-			ssize_t rc = libssh2_channel_write(s->channel, ptr, left);
-			if (rc == LIBSSH2_ERROR_EAGAIN || rc == 0)
-			{
-				YieldToAnyThread();
-				continue;
-			}
-			if (rc < 0)
-			{
-				printf_s(idx, "\r\nscp: write error: %s\r\n", libssh2_error_string(rc));
-				upload_ok = 0;
-				goto upload_done;
-			}
-			ptr += rc;
-			left -= rc;
-			total_written += rc;
-			remaining -= rc;
-			bytes_since_yield += rc;
-
-			if (bytes_since_yield >= yield_step)
-			{
-				YieldToAnyThread();
-				bytes_since_yield = 0;
-			}
-		}
-
-		if (transfer_progress_step(idx, total_written, s->scp_local_file_size,
-		                           &next_progress_bytes, &progress_live,
-		                           !s->scp_no_progress, 1))
-		{
-			YieldToAnyThread();
-			bytes_since_yield = 0;
-		}
-	}
-
-upload_done:
-	{
-		int eof_rc;
-		do {
-			eof_rc = libssh2_channel_send_eof(s->channel);
-			if (eof_rc == LIBSSH2_ERROR_EAGAIN) YieldToAnyThread();
-		} while (eof_rc == LIBSSH2_ERROR_EAGAIN);
-	}
-	FSClose(in_ref);
-
-	if (progress_live)
-		vt_write(idx, "\r\n");
-
-	/* status: 130 cancelled (Ctrl-C, as run), 1 incomplete, 0 done */
-	if (s->thread_command == EXIT)
-	{
-		printf_s(idx, "scp: cancelled\r\n");
-		shell_set_status(idx, 130);
-	}
-	else if (!upload_ok || remaining > 0)
-	{
-		printf_s(idx, "scp: upload incomplete (%ld bytes sent)\r\n", total_written);
-		shell_set_status(idx, 1);
-	}
-	else
-	{
-		printf_s(idx, "scp: uploaded %ld bytes -> %s\r\n", total_written, s->scp_remote_path);
-		shell_set_status(idx, 0);
-	}
-
-	end_connection(idx);
-	OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
-	OTFreeMem(s->send_buffer); s->send_buffer = NULL;
-
-	return (upload_ok && remaining == 0 && s->thread_command != EXIT);
-}
-
-static void scp_upload_glob(int idx)
-{
-	struct session* s = &sessions[idx];
-	CInfoPBRec pb;
-	Str255 name;
-	short gi;
-	int count = 0;
-	int fail_count = 0;
-	char base_remote[512];
-
-	copy_cstr_trunc(base_remote, sizeof(base_remote), s->scp_remote_path);
-
-	for (gi = 1; s->thread_command != EXIT; gi++)
-	{
-		char name_c[256];
-		int nl;
-		FSSpec spec;
-		short ref;
-		long eof_size;
-		OSErr ferr;
-		int rlen;
-
-		memset(&pb, 0, sizeof(pb));
-		pb.hFileInfo.ioNamePtr = name;
-		pb.hFileInfo.ioVRefNum = s->scp_glob_vRefNum;
-		pb.hFileInfo.ioDirID = s->scp_glob_dirID;
-		pb.hFileInfo.ioFDirIndex = gi;
-		if (PBGetCatInfoSync(&pb) != noErr) break;
-
-		/* skip directories */
-		if (pb.hFileInfo.ioFlAttrib & ioDirMask) continue;
-
-		nl = name[0];
-		if (nl > 255) nl = 255;
-		memcpy(name_c, name + 1, nl);
-		name_c[nl] = '\0';
-
-		if (!glob_match(s->scp_glob_pattern, name_c)) continue;
-
-		/* resolve file size */
-		spec.vRefNum = s->scp_glob_vRefNum;
-		spec.parID = s->scp_glob_dirID;
-		spec.name[0] = name[0];
-		memcpy(spec.name + 1, name + 1, name[0]);
-
-		ferr = FSpOpenDF(&spec, fsRdPerm, &ref);
-		if (ferr != noErr)
-		{
-			printf_s(idx, "scp: cannot open %s (err=%d)\r\n", name_c, (int)ferr);
-			fail_count++;
-			continue;
-		}
-		GetEOF(ref, &eof_size);
-		FSClose(ref);
-
-		s->scp_local_spec = spec;
-		s->scp_local_file_size = eof_size;
-
-		/* construct remote path: base + "/" + filename */
-		copy_cstr_trunc(s->scp_remote_path, sizeof(s->scp_remote_path), base_remote);
-		rlen = strlen(s->scp_remote_path);
-		if (rlen > 0 && rlen < (int)sizeof(s->scp_remote_path) - 2
-		    && s->scp_remote_path[rlen - 1] != '/')
-		{
-			s->scp_remote_path[rlen++] = '/';
-			s->scp_remote_path[rlen] = '\0';
-		}
-		copy_cstr_trunc(s->scp_remote_path + rlen,
-		                sizeof(s->scp_remote_path) - rlen, name_c);
-
-		printf_s(idx, "scp: [%d] %s (%ld bytes)\r\n", count + fail_count + 1, name_c, eof_size);
-		if (scp_upload(idx))
-			count++;
-		else
-			fail_count++;
-	}
-
-	/* the summary line starts with "scp: ", which alone would mean
-	   failure: set the status after it */
-	if (s->thread_command == EXIT)
-	{
-		printf_s(idx, "scp: cancelled after %d file(s)\r\n", count);
-		shell_set_status(idx, 130);
-	}
-	else if (count == 0 && fail_count == 0)
-	{
-		printf_s(idx, "scp: no matching files\r\n");
-		shell_set_status(idx, 1);
-	}
-	else
-	{
-		printf_s(idx, "scp: %d file(s) uploaded (%d failed)\r\n", count, fail_count);
-		shell_set_status(idx, fail_count == 0 ? 0 : 1);
-	}
-}
-
-static void* scp_worker_thread(void* arg)
-{
-	int idx = (int)(long)arg;
-	struct session* s = &sessions[idx];
-
-	if (s->scp_direction == 0)
-		scp_download(idx);
-	else if (s->scp_glob_pattern[0] != '\0')
-		scp_upload_glob(idx);
-	else
-		scp_upload(idx);
-
-	/* the password or passphrase is not needed any more */
-	memset(s->scp_password, 0, sizeof(s->scp_password));
-	s->worker_mode = WORKER_NONE;
-	s->thread_state = DONE;
-	s->thread_command = WAIT;
-
-	if (s->in_use && s->type == SESSION_LOCAL)
-		shell_prompt(idx);
-
-	return 0;
-}
-
-/* scp over ssh: ask the client in its terminal, never at the Mac. Key
-   login uses the key files of the terminal's preferences (File >
-   Connect); prefs is not changed. 1 = ok, 0 = cancelled, -1 = refused
-   (message printed) */
-static int scp_auth_terminal(int idx)
-{
-	struct session* s = &sessions[idx];
-	char ans[4];
-	int have_keys, use_key;
-
-	/* refuse before any prompt: without a pty the answers would come
-	   from the command's stdin, and the client would echo a password */
-	if (!sshd_mac_has_tty(idx))
-	{
-		vt_write(idx, "scp: needs a terminal: use ssh -t\r\n");
-		return -1;
-	}
-	have_keys = prefs.pubkey_path != NULL && prefs.pubkey_path[0] != '\0' &&
-	            prefs.privkey_path != NULL && prefs.privkey_path[0] != '\0';
-	use_key = prefs.auth_type == USE_KEY && have_keys;   /* the default */
-
-	if (!shell_read_line(idx, use_key ? "scp: password or key? [p/K] " :
-	                     "scp: password or key? [P/k] ", ans, sizeof(ans), 0,
-	                     SRL_WAIT_TICKS))
-		return 0;
-	if (ans[0] == 'p' || ans[0] == 'P') use_key = 0;
-	else if (ans[0] == 'k' || ans[0] == 'K') use_key = 1;
-	else if (ans[0] != '\0')
-	{
-		vt_write(idx, "scp: answer p (password) or k (key)\r\n");
-		return -1;
-	}
-
-	if (!use_key)
-	{
-		if (!shell_read_line(idx, "password: ", s->scp_password,
-		                     sizeof(s->scp_password), SRL_SECRET, SRL_WAIT_TICKS))
-			return 0;
-		s->scp_use_key = 0;
-		s->scp_pubkey_path[0] = '\0';
-		s->scp_privkey_path[0] = '\0';
-		return 1;
-	}
-	if (!have_keys)
-	{
-		vt_write(idx, "scp: no key files set; choose them once at the Mac "
-		              "(File > Connect) or use a password\r\n");
-		return -1;
-	}
-	if (!shell_read_line(idx, "key passphrase (Return for none): ", s->scp_password,
-	                     sizeof(s->scp_password), SRL_SECRET, SRL_WAIT_TICKS))
-		return 0;
-	copy_cstr_trunc(s->scp_pubkey_path, sizeof(s->scp_pubkey_path), prefs.pubkey_path);
-	copy_cstr_trunc(s->scp_privkey_path, sizeof(s->scp_privkey_path), prefs.privkey_path);
-	s->scp_use_key = 1;
-	return 1;
-}
-
-/* pick password or key, then read the credentials: in the client's
-   terminal for an ssh login, else in dialogs at the Mac.
-   populates s->scp_password, scp_pubkey_path, scp_privkey_path, scp_use_key.
-   returns 1=ok 0=cancel -1=refused (message printed). */
-static int scp_auth_prompt(int idx)
-{
-	struct session* s = &sessions[idx];
-	int use_password;
-	Str255 saved_pw;
-	int saved_auth;
-	char* saved_pubkey;
-	char* saved_privkey;
-	int ok;
-	unsigned int plen;
-
-	if (s->remote) return scp_auth_terminal(idx);
-
-	/* dialog at the Mac (app.c): password or key */
-	if (!scp_auth_dialog(&use_password)) return 0; /* cancel */
-
-	/* save prefs state — password_dialog/key_dialog mutate prefs */
-	memcpy(saved_pw, prefs.password, sizeof(Str255));
-	saved_auth = prefs.auth_type;
-	saved_pubkey = prefs.pubkey_path;
-	saved_privkey = prefs.privkey_path;
-
-	if (use_password)
-	{
-		/* clear prefs.password so dialog starts empty */
-		prefs.password[0] = 0;
-		ok = password_dialog(DLOG_PASSWORD);
-		if (ok)
-		{
-			plen = (unsigned char)prefs.password[0];
-			if (plen > sizeof(s->scp_password) - 1)
-				plen = sizeof(s->scp_password) - 1;
-			memcpy(s->scp_password, prefs.password + 1, plen);
-			s->scp_password[plen] = '\0';
-		}
-		s->scp_use_key = 0;
-		s->scp_pubkey_path[0] = '\0';
-		s->scp_privkey_path[0] = '\0';
-	}
-	else
-	{
-		/* key_dialog: prompts for key files if not in prefs, then passphrase */
-		ok = key_dialog();
-		if (ok)
-		{
-			/* snapshot password (key passphrase) */
-			plen = (unsigned char)prefs.password[0];
-			if (plen > sizeof(s->scp_password) - 1)
-				plen = sizeof(s->scp_password) - 1;
-			memcpy(s->scp_password, prefs.password + 1, plen);
-			s->scp_password[plen] = '\0';
-				/* snapshot key paths */
-				if (prefs.pubkey_path)
-				{
-					copy_cstr_trunc(s->scp_pubkey_path, sizeof(s->scp_pubkey_path), prefs.pubkey_path);
-				}
-				if (prefs.privkey_path)
-				{
-					copy_cstr_trunc(s->scp_privkey_path, sizeof(s->scp_privkey_path), prefs.privkey_path);
-				}
-			s->scp_use_key = 1;
-		}
-	}
-
-	/* restore prefs state, freeing any new allocations from key_dialog */
-	memcpy(prefs.password, saved_pw, sizeof(Str255));
-	prefs.auth_type = saved_auth;
-	if (prefs.pubkey_path != saved_pubkey)
-	{
-		free(prefs.pubkey_path);
-		prefs.pubkey_path = saved_pubkey;
-	}
-	if (prefs.privkey_path != saved_privkey)
-	{
-		free(prefs.privkey_path);
-		prefs.privkey_path = saved_privkey;
-	}
-
-	return ok;
-}
-
-static void cmd_scp(int idx, int argc, char** argv)
-{
-	struct session* s = &sessions[idx];
-	ThreadID tid = kNoThreadID;
-	OSErr err = noErr;
-	int argi = 1;
-	int no_progress = 0;
-	char user[256], host[256], port[16], remote_path[512];
-	int local_arg = -1;  /* which argv[] is the local file/name */
-
-	if (argc < 2)
-	{
-		vt_write(idx, "usage: scp [-n] user@host:/path [local]\r\n");
-		vt_write(idx, "       scp [-n] local user@host:/path\r\n");
-		return;
-	}
-
-	/* parse -n flag */
-	if (strcmp(argv[argi], "-n") == 0 || strcmp(argv[argi], "--no-progress") == 0)
-	{
-		no_progress = 1;
-		argi++;
-	}
-
-	if (argi >= argc)
-	{
-		vt_write(idx, "usage: scp [-n] user@host:/path [local]\r\n");
-		return;
-	}
-
-	/* guard: no worker already running */
-	if (s->worker_mode != WORKER_NONE)
-	{
-		vt_write(idx, "scp: another worker is already active\r\n");
-		return;
-	}
-
-	/* reap previous thread if DONE */
-	if (s->thread_state == DONE && s->thread_id != kNoThreadID)
-	{
-		session_reap_thread(idx, 0);
-		if (s->thread_id != kNoThreadID)
-		{
-			vt_write(idx, "scp: previous worker thread could not be reclaimed\r\n");
-			return;
-		}
-	}
-
-	if (local_shell_worker_active(s))
-	{
-		vt_write(idx, "scp: another local command is already running\r\n");
-		return;
-	}
-
-	/* detect direction: which arg is the remote spec? */
-	if (parse_scp_spec(argv[argi], user, 256, host, 256, port, 16, remote_path, 512))
-	{
-		/* first non-flag arg is remote -> download */
-		s->scp_direction = 0;
-		if (argi + 1 < argc)
-			local_arg = argi + 1;
-	}
-	else if (argi + 1 < argc &&
-	         parse_scp_spec(argv[argi + 1], user, 256, host, 256, port, 16, remote_path, 512))
-	{
-		/* second arg is remote -> upload */
-		local_arg = argi;
-		s->scp_direction = 1;
-	}
-	else
-	{
-		vt_write(idx, "scp: no valid user@host:/path argument found\r\n");
-		return;
-	}
-
-	/* populate session SCP fields */
-	copy_cstr_trunc(s->scp_user, sizeof(s->scp_user), user);
-	copy_cstr_trunc(s->scp_host, sizeof(s->scp_host), host);
-	copy_cstr_trunc(s->scp_port, sizeof(s->scp_port), port);
-	copy_cstr_trunc(s->scp_remote_path, sizeof(s->scp_remote_path), remote_path);
-	s->scp_no_progress = no_progress ? 1 : 0;
-
-	if (s->scp_direction == 0)
-	{
-		/* download: set local filename */
-		if (local_arg >= 0 &&
-		    strcmp(argv[local_arg], ".") != 0 &&
-		    strcmp(argv[local_arg], "./") != 0)
-		{
-			copy_cstr_trunc(s->scp_local_path, sizeof(s->scp_local_path), argv[local_arg]);
-			/* truncate to 31 for HFS */
-			if (strlen(s->scp_local_path) > 31)
-				s->scp_local_path[31] = '\0';
-		}
-		else
-		{
-			/* no local name given, or "." — use basename of remote path */
-			scp_basename(remote_path, s->scp_local_path, sizeof(s->scp_local_path));
-		}
-	}
-	else if (is_glob(argv[local_arg]))
-	{
-		/* upload with glob: expand pattern, worker will iterate files */
-		short gvRef;
-		long gdID;
-		const char* gpat;
-		CInfoPBRec gpb;
-		Str255 gname;
-		short gi;
-		int match_count = 0;
-
-		if (glob_resolve_dir(idx, argv[local_arg], &gvRef, &gdID, &gpat) != 0)
-		{
-			printf_s(idx, "scp: invalid path: %s\r\n", argv[local_arg]);
-			return;
-		}
-
-		/* count matches (files only) */
-		for (gi = 1; ; gi++)
-		{
-			char nc[256];
-			int nl;
-			memset(&gpb, 0, sizeof(gpb));
-			gpb.hFileInfo.ioNamePtr = gname;
-			gpb.hFileInfo.ioVRefNum = gvRef;
-			gpb.hFileInfo.ioDirID = gdID;
-			gpb.hFileInfo.ioFDirIndex = gi;
-			if (PBGetCatInfoSync(&gpb) != noErr) break;
-			if (gpb.hFileInfo.ioFlAttrib & ioDirMask) continue;
-			nl = gname[0];
-			if (nl > 255) nl = 255;
-			memcpy(nc, gname + 1, nl);
-			nc[nl] = '\0';
-			if (glob_match(gpat, nc)) match_count++;
-		}
-
-		if (match_count == 0)
-		{
-			printf_s(idx, "scp: no files matching '%s'\r\n", argv[local_arg]);
-			return;
-		}
-
-		copy_cstr_trunc(s->scp_glob_pattern, sizeof(s->scp_glob_pattern), gpat);
-		s->scp_glob_vRefNum = gvRef;
-		s->scp_glob_dirID = gdID;
-
-		printf_s(idx, "scp: %d file(s) matching '%s'\r\n", match_count, gpat);
-	}
-	else
-	{
-		/* upload: resolve single file */
-		FSSpec spec;
-		short ref;
-		long eof_size;
-		OSErr ferr;
-
-		s->scp_glob_pattern[0] = '\0';
-
-		if (resolve_path_alias(idx, argv[local_arg], &spec) != noErr)
-		{
-			printf_s(idx, "scp: file not found: %s\r\n", argv[local_arg]);
-			return;
-		}
-
-		ferr = FSpOpenDF(&spec, fsRdPerm, &ref);
-		if (ferr != noErr)
-		{
-			printf_s(idx, "scp: cannot open file (err=%d)\r\n", (int)ferr);
-			return;
-		}
-		GetEOF(ref, &eof_size);
-		FSClose(ref);
-
-		s->scp_local_spec = spec;
-		s->scp_local_file_size = eof_size;
-
-		/* If remote path looks like a directory, append local filename.
-		   libssh2 uses basename(remote_path) for the SCP C header filename,
-		   so "~" alone would create a file literally named "~". */
-		{
-			const char* rp = s->scp_remote_path;
-			int rlen = strlen(rp);
-			int is_dir = 0;
-
-			if (rlen == 0 || rp[rlen - 1] == '/')
-				is_dir = 1;
-			else if (strcmp(rp, "~") == 0 || strcmp(rp, ".") == 0 || strcmp(rp, "..") == 0)
-				is_dir = 1;
-			else if (rp[0] == '~' && rp[1] == '/' && rp[rlen - 1] == '/')
-				is_dir = 1;
-
-			if (is_dir)
-			{
-				const char* base;
-				int space = sizeof(s->scp_remote_path) - rlen - 1;
-				if (rlen > 0 && space > 0 && rp[rlen - 1] != '/')
-				{
-					s->scp_remote_path[rlen++] = '/';
-					s->scp_remote_path[rlen] = '\0';
-					space--;
-				}
-				/* extract basename from local arg (strip Mac path prefix) */
-				base = strrchr(argv[local_arg], ':');
-				base = base ? base + 1 : argv[local_arg];
-				if (space > 0)
-				{
-					copy_cstr_trunc(s->scp_remote_path + rlen, space, base);
-				}
-			}
-		}
-	}
-
-	/* prompt for auth method + credentials (runs on main thread) */
-	{
-		int r = scp_auth_prompt(idx);
-		if (r < 0) { shell_set_status(idx, 1); return; }
-		if (r == 0)
-		{
-			vt_write(idx, "scp: cancelled\r\n");
-			shell_set_status(idx, 130);
-			return;
-		}
-	}
-
-	/* set up thread state */
-	s->thread_command = READ;
-	s->thread_state = OPEN;
-	s->endpoint = kOTInvalidEndpointRef;
-
-	err = NewThread(kCooperativeThread, scp_worker_thread,
-	                (void*)(long)idx, THREAD_STACK_WORKER,
-	                kCreateIfNeeded, NULL, &tid);
-	if (err != noErr)
-	{
-		s->thread_command = WAIT;
-		s->thread_state = DONE;
-		s->thread_id = kNoThreadID;
-		memset(s->scp_password, 0, sizeof(s->scp_password));
-		printf_s(idx, "scp: failed to create worker thread (err=%d)\r\n", (int)err);
-		return;
-	}
-
-	s->thread_id = tid;
-	s->worker_mode = WORKER_SCP;
 }
 
 /* ------------------------------------------------------------------ */
@@ -13324,7 +11784,7 @@ static void cmd_readlink(int idx, int argc, char** argv)
 static void cmd_help(int idx, int argc, char* argv[])
 {
 	static const char* help_lines[] = {
-		"SevenTTY local shell - commands:",
+		"SevenTTYd shell - commands:",
 		"",
 		"  \033[1mFile operations:\033[0m",
 		"    ls [-la] [path]    list directory",
@@ -13363,8 +11823,6 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    unix2mac <file>    LF to CR (in-place)",
 		"",
 		"  \033[1mChecksums:\033[0m",
-		"    md5sum <file>      MD5 hash",
-		"    sha1sum <file>     SHA-1 hash",
 		"    sha256sum <file>   SHA-256 hash",
 		"    sha512sum <file>   SHA-512 hash",
 		"    crc32 <file>       CRC32 checksum",
@@ -13398,11 +11856,10 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    run [-t s] <app> [doc]  launch, wait until it quits",
 		"    open -a <app> <doc> open documents in an application",
 		"    quit <app> [-w s]  ask an application to quit",
-		"    restart|shutdown   quit SevenTTY, then restart/shut down",
+		"    restart|shutdown   quit SevenTTYd, then restart/shut down",
 		"    ext [list]         list extensions/control panels",
 		"    ext on|off <name>  move to/from the (Disabled) folder",
-		"    ssh [user@]h[:p]   open SSH tab",
-		"    sshd [start|stop]  SSH server (sshd help)",
+		"    sshd <subcommand>  SSH server settings (sshd help)",
 		"    unbin <f.bin> [n]  extract MacBinary file",
 		"    debinhex <f.hqx> [n] extract BinHex 4.0 file",
 		"    rx <file>          save stdin (over ssh) as a file",
@@ -13420,7 +11877,7 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    gestalt [SEL ...]  Gestalt values",
 		"    rlist <f> [TYPE]   list resources",
 		"    rget <f> TYPE id   resource bytes (stdout or -o file)",
-		"  test bench (writes over ssh: 'sshd hw on' at the Mac; numbers are hex):",
+		"  test bench (writes need 'sshd hw on', never via relay; numbers are hex):",
 		"    peek [-le] [-b|-h|-w] [-n N] <addr|name>   read",
 		"    poke [-le] [-b|-h|-w] <addr|name> <value>  write",
 		"    poll [-le] [-t ms] [-ne] <addr> <mask> <value>  wait for bits",
@@ -13434,10 +11891,7 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    tail -f <file>     follow a growing file",
 		"    date -s \"Y-M-D h:m\" set the clock (or @unixtime)",
 		"    unbin|debinhex -   unpack stdin (over ssh)",
-		"    telnet <h> [port]  open telnet tab",
-		"    wget [-n] <url>    HTTP/FTP download",
-		"    scp [-n] u@h:/p [l]  SCP download",
-		"    scp [-n] l u@h:/p    SCP upload",
+		"    wget [-n] <url>    HTTP/FTP download (no https)",
 		"    ftp get u@h:/path    FTP download",
 		"    ftp put f u@h:/path  FTP upload",
 		"    ftp ls u@h:/path/    FTP directory list",
@@ -13445,14 +11899,12 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    host <hostname>    DNS lookup",
 		"    ping <host> [port] TCP connect test",
 		"    ifconfig           show network config",
-		"    colors             display color test",
 		"    help               this message",
-		"    exit               close this tab",
+		"    exit               end this session (log out)",
 		"",
 		"  Paths: use / or : as separator, .. for parent",
 		"  Run apps by path: ./SimpleText or /Apps/SimpleText",
-		"  Tab completion works for commands and file names.",
-		"  Scroll: Shift+PgUp/PgDn (page), Cmd+Up/Down (line)"
+		"  Tab completion works for commands and file names."
 	};
 
 	(void)argc;
@@ -13510,15 +11962,15 @@ static int escape_and_append(char* line, int pos, int max, const char* src, int 
 
 static const char* shell_commands[] = {
 	"basename", "cal", "cat", "cd", "chattr", "chmod", "chown", "clear", "click",
-	"cls", "cmp", "colors", "copy", "cp", "crc32", "cut", "date", "debinhex", "del",
+	"cls", "cmp", "copy", "cp", "crc32", "cut", "date", "debinhex", "del",
 	"delete", "df", "dir", "dirname", "dos2unix", "drag", "echo", "exit", "ext", "file",
 	"fixtype", "fold", "free", "ftp", "gestalt", "getinfo", "grep", "head", "help", "hexdump",
 	"history", "host", "hostname", "ifconfig", "info", "label", "key", "lastrun", "less",
-	"ln", "ls", "mac2unix", "macbin", "md", "md5sum", "membuf", "mkdir", "more", "mouse", "mv", "nc",
+	"ln", "ls", "mac2unix", "macbin", "md", "membuf", "mkdir", "more", "mouse", "mv", "nc",
 	"nl", "open", "osa", "pcicfg", "peek", "ping", "poke", "poll", "ps", "pwd", "quit", "rd", "readlink",
-	"realpath", "reboot", "regs", "ren", "rename", "restart", "rev", "rget", "rlist", "rm", "rmdir", "rot13", "run", "rx", "scp", "seq",
-	"screeninfo", "screenshot", "setcreator", "settype", "sha1sum", "sha256sum", "sha512sum", "shutdown", "sleep",
-	"source", "src", "ssh", "sshd", "strings", "tail", "telnet", "ticks", "touch", "trash", "tx", "type", "unbin", "uname",
+	"realpath", "reboot", "regs", "ren", "rename", "restart", "rev", "rget", "rlist", "rm", "rmdir", "rot13", "run", "rx", "seq",
+	"screeninfo", "screenshot", "setcreator", "settype", "sha256sum", "sha512sum", "shutdown", "sleep",
+	"source", "src", "sshd", "strings", "tail", "ticks", "touch", "trash", "tx", "type", "unbin", "uname",
 	"unix2dos", "unix2mac", "uptime", "vramdump", "wc", "wget", "which", "xxd"
 };
 #define NUM_SHELL_COMMANDS (sizeof(shell_commands) / sizeof(shell_commands[0]))
@@ -14009,7 +12461,6 @@ static void shell_complete(int idx)
    returns file refnum or 0 on failure. */
 static short redir_open(int idx, const char* path, int append)
 {
-	struct session* s = &sessions[idx];
 	FSSpec spec;
 	OSErr e;
 	short refnum = 0;
@@ -14018,7 +12469,7 @@ static short redir_open(int idx, const char* path, int append)
 	if (e == fnfErr)
 	{
 		/* create it */
-		e = FSpCreate(&spec, 'SeT7', 'TEXT', smSystemScript);
+		e = FSpCreate(&spec, 'ttxt', 'TEXT', smSystemScript);   /* SimpleText opens it */
 		if (e != noErr)
 		{
 			vt_write(idx, "redirect: cannot create file\r\n");
@@ -14115,7 +12566,7 @@ static void rl_begin(int idx, const char* line)
 {
 	rl_open[idx] = 1;
 	rl_t0[idx] = TickCount();
-	runlog_line("BEGIN #%d %s: %s", idx, sessions[idx].remote ? "ssh" : "local", rl_text(line));
+	runlog_line("BEGIN #%d ssh: %s", idx, rl_text(line));
 }
 
 static void rl_end(int idx)
@@ -14214,7 +12665,7 @@ static void cmd_src(int idx, int argc, char* argv[])
 	long len;
 	Ptr text;
 	if (argc != 2 + stop) { vt_write(idx, "usage: src [-e] <file>\r\n"); return; }
-	if (script[idx].active) { vt_write(idx, "src: a script is already running in this tab\r\n"); return; }
+	if (script[idx].active) { vt_write(idx, "src: a script is already running in this session\r\n"); return; }
 	if (!chain[idx].active) { vt_write(idx, "src: only as a shell command\r\n"); return; }
 	text = read_text_file(idx, "src", argv[argc - 1], 65536, &len);
 	if (!text) return;
@@ -14254,7 +12705,7 @@ static void shell_chain_step(int idx)
 		if (!chain[idx].buf[chain[idx].pos])
 		{
 			/* one script line per pass of the main loop, so sshd output,
-			   other tabs and Ctrl-C get a turn between lines */
+			   other sessions and Ctrl-C get a turn between lines */
 			if (script[idx].active && script_next(idx)) { if (script[idx].active) return; continue; }
 			chain[idx].active = 0;
 			rl_end(idx);
@@ -14305,15 +12756,15 @@ static void shell_chain_idle(void)
 		struct session* s = &sessions[i];
 		if (!chain[i].active)
 		{
-			/* stopped by Ctrl-C or a closed tab */
+			/* stopped by Ctrl-C or an ended session */
 			if (script[i].active) script_abort(i);
 			rl_end(i);
 			continue;
 		}
 		if (!s->in_use) { chain[i].active = 0; continue; }
 		shell_chain_step(i);
-		/* the list is done: the prompt the worker skipped (local tabs only;
-		   an ssh exec tab has no prompt) */
+		/* the list is done: the prompt the worker skipped (shell logins
+		   only; an ssh exec has no prompt) */
 		if (!chain[i].active && s->in_use && s->remote != 2 && s->worker_mode != WORKER_NC)
 			shell_prompt(i);
 	}
@@ -14394,7 +12845,7 @@ struct glob_job {
 
 /* arguments are not file names (addresses, URLs, AppleScript, numbers) */
 static const char* const glob_raw_cmds[] = {
-	"ftp", "scp", "wget", "ssh", "telnet", "nc", "host", "ping", "osa", "sshd",
+	"ftp", "wget", "nc", "host", "ping", "osa", "sshd",
 	"help", "?", "history", "seq", "peek", "poke", "pcicfg", "poll", "membuf", "vramdump",
 	"regs", "gestalt", "date", "cal", "sleep", "ticks", "expr",
 	"mouse", "click", "drag", "key", NULL
@@ -14402,7 +12853,7 @@ static const char* const glob_raw_cmds[] = {
 /* take one file: run once per match */
 static const char* const glob_each_cmds[] = {
 	"cat", "more", "less", "type", "touch", "getinfo", "info", "file", "chown",
-	"settype", "setcreator", "chmod", "chattr", "label", "md5sum", "sha1sum",
+	"settype", "setcreator", "chmod", "chattr", "label",
 	"sha256sum", "sha512sum", "crc32", "wc", "head", "hexdump", "strings", "nl",
 	"rev", "dos2unix", "unix2dos", "mac2unix", "unix2mac", "fold", "xxd", "cut",
 	"grep", "realpath", "macbin", "debinhex", "unbin", "tx", "open", "rmdir",
@@ -14637,29 +13088,13 @@ static void glob_run_each(int idx, struct glob_job* g)
 	shell_set_status(idx, worst);
 }
 
-/* exit, quit and Ctrl-D: close the tab, or the window when it is the
-   last tab. The last window is hidden while sshd runs, so that a local
-   exit does not quit the server; Cmd-Q still quits. An ssh login or
-   exec ends its own session with end_session(): its tab closes, and a
-   window's last tab is replaced by a fresh local tab. */
-static void shell_close_tab(int idx)
+/* exit, quit and Ctrl-D: the client gets the last status, and the
+   session ends with end_session(). sessions[idx] must not be used by
+   the callers after this returns. */
+static void shell_end_session(int idx)
 {
-	struct window_context* wc;
-	if (sessions[idx].remote)
-	{
-		sshd_mac_shell_exit(idx);
-		end_session(idx);
-		return;
-	}
-	wc = window_for_session(idx);
-	if (wc && wc->num_sessions > 1)
-		close_session(idx);
-	else if (wc && num_windows > 1)
-		close_window(wc - windows);
-	else if (hide_window_of_session(idx))
-		vt_write(idx, "sshd is running: window hidden instead of quitting (Cmd-Q quits)\r\n");
-	else
-		exit_requested = 1;
+	sshd_mac_shell_exit(idx);
+	end_session(idx);
 }
 
 static void shell_execute_one(int idx, char* line)
@@ -14779,16 +13214,11 @@ static void shell_dispatch(int idx, int argc, char* argv[])
 	else if (strcmp(cmd, "uname") == 0)      cmd_uname(idx, argc, argv);
 	else if (strcmp(cmd, "free") == 0)       cmd_free(idx, argc, argv);
 	else if (strcmp(cmd, "ps") == 0)         cmd_ps(idx, argc, argv);
-	else if (strcmp(cmd, "ssh") == 0)        cmd_ssh(idx, argc, argv);
-	else if (strcmp(cmd, "telnet") == 0)    cmd_telnet(idx, argc, argv);
 	else if (strcmp(cmd, "nc") == 0)        cmd_nc(idx, argc, argv);
 	else if (strcmp(cmd, "host") == 0)      cmd_host(idx, argc, argv);
 	else if (strcmp(cmd, "ifconfig") == 0)  cmd_ifconfig(idx, argc, argv);
 	else if (strcmp(cmd, "ping") == 0)      cmd_ping(idx, argc, argv);
-	else if (strcmp(cmd, "colors") == 0)    cmd_colors(idx, argc, argv);
 	else if (strcmp(cmd, "open") == 0)      cmd_open(idx, argc, argv);
-	else if (strcmp(cmd, "md5sum") == 0)    cmd_md5sum(idx, argc, argv);
-	else if (strcmp(cmd, "sha1sum") == 0)   cmd_sha1sum(idx, argc, argv);
 	else if (strcmp(cmd, "sha256sum") == 0) cmd_sha256sum(idx, argc, argv);
 	else if (strcmp(cmd, "sha512sum") == 0) cmd_sha512sum(idx, argc, argv);
 	else if (strcmp(cmd, "crc32") == 0)     cmd_crc32(idx, argc, argv);
@@ -14822,7 +13252,6 @@ static void shell_dispatch(int idx, int argc, char* argv[])
 	else if (strcmp(cmd, "ln") == 0)       cmd_ln(idx, argc, argv);
 	else if (strcmp(cmd, "readlink") == 0) cmd_readlink(idx, argc, argv);
 	else if (strcmp(cmd, "wget") == 0)     cmd_wget(idx, argc, argv);
-	else if (strcmp(cmd, "scp") == 0)      cmd_scp(idx, argc, argv);
 	else if (strcmp(cmd, "ftp") == 0)      cmd_ftp(idx, argc, argv);
 	else if (strcmp(cmd, "sshd") == 0)     sshd_mac_command(idx, argc, argv);
 	else if (strcmp(cmd, "unbin") == 0 && argc > 1 && strcmp(argv[1], "-") == 0) cmd_unbin_stdin(idx, argc, argv);
@@ -14864,7 +13293,7 @@ static void shell_dispatch(int idx, int argc, char* argv[])
 	{
 		/* the status of the command before: "ls nosuch; exit" fails */
 		shell_set_status(idx, st[idx].prev);
-		shell_close_tab(idx);
+		shell_end_session(idx);
 		return;
 	}
 	else
@@ -14895,13 +13324,17 @@ static void shell_dispatch(int idx, int argc, char* argv[])
 /* prompt                                                             */
 /* ------------------------------------------------------------------ */
 
+/* colour of the folder name in the prompt: ANSI 0-15 (4 = blue) */
+#define PROMPT_COLOR 4
+
 void shell_prompt(int idx)
 {
 	struct session* s = &sessions[idx];
-	if (idx >= 0 && idx < MAX_SESSIONS && chain[idx].active) return;   /* list still running */
 	char dirname[64];
 	char esc[20];
-	int c = prefs.prompt_color;
+	int c = PROMPT_COLOR;
+
+	if (idx >= 0 && idx < MAX_SESSIONS && chain[idx].active) return;   /* list still running */
 
 	get_dir_name(s->shell_vRefNum, s->shell_dirID, dirname, sizeof(dirname));
 
@@ -14993,13 +13426,12 @@ void shell_init(int session_idx)
 	s->shell_saved_len = 0;
 
 	s->remote = g_next_remote;
-	s->log_only = g_next_log;
 	chain[session_idx].active = 0;
 	st[session_idx].cmd[0] = 0;
 	st[session_idx].status = 0;
-	if (s->remote == 2 || s->log_only) return;  /* ssh exec / activity tab: no banner, no prompt */
+	if (s->remote == 2) return;  /* ssh exec: no banner, no prompt */
 
-	vt_write(session_idx, "\033[32mS\033[33me\033[31mv\033[35me\033[34mn\033[36mT\033[32mT\033[33mY\033[0m local shell\r\n");
+	vt_write(session_idx, "\033[32mS\033[33me\033[31mv\033[35me\033[34mn\033[36mT\033[32mT\033[33mY\033[31md\033[0m shell\r\n");
 	vt_write(session_idx, "type 'help' for commands\r\n\r\n");
 
 	shell_prompt(session_idx);
@@ -15045,13 +13477,6 @@ static void nc_finish(int idx)
 void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char vkeycode)
 {
 	struct session* s = &sessions[session_idx];
-
-	if (s->log_only) return;   /* the sshd activity tab takes no input */
-	if (!s->remote)
-	{
-		sshd_mac_local_key(session_idx);
-		g_last_local_key = TickCount();
-	}
 
 	/* nc inline mode: worker_mode is WORKER_NC when nc_inline_connect succeeded */
 	if (s->worker_mode == WORKER_NC)
@@ -15153,17 +13578,13 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 		return;
 	}
 
-	/* ignore page up/down in local shell (handled by scrollback) */
-	if (c == kPageUpCharCode || c == kPageDownCharCode)
-		return;
-
-	/* Ctrl+D: close tab if line is empty (End key is also charCode 4 but vkeycode 0x77) */
+	/* Ctrl+D: end the session if the line is empty (End key is also charCode 4 but vkeycode 0x77) */
 	if (c == 4 && ((modifiers & controlKey) || vkeycode != 0x77))
 	{
 		if (s->shell_line_len == 0)
 		{
 			vt_write(session_idx, "exit\r\n");
-			shell_close_tab(session_idx);
+			shell_end_session(session_idx);
 		}
 		return;
 	}
@@ -15446,8 +13867,6 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 /* ------------------------------------------------------------------ */
 
 void shell_next_session_remote(int mode) { g_next_remote = mode; }
-void shell_next_session_log(int on) { g_next_log = on; }
-unsigned long shell_last_local_key(void) { return g_last_local_key; }
 
 void shell_write(int session_idx, const char* str) { vt_write(session_idx, str); }
 

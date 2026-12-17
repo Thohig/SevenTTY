@@ -5,7 +5,7 @@
 
 ENCODER and DECODER are tools/test_macbin_encode.c and tools/test_macbinary.c
 built on the host. With them the test also checks that macbinary.c (the
-parser SevenTTY itself uses) reads a file with a setup block back, and that
+parser SevenTTYd itself uses) reads a file with a setup block back, and that
 tools/check_no_setup_block.sh finds the block.
 """
 
@@ -128,7 +128,7 @@ def unit_tests():
 
 
 def hello_roundtrip():
-    """wait_hello() on localhost, fed the request SevenTTY's send_hello() makes."""
+    """wait_hello() on localhost, fed the request SevenTTYd's send_hello() makes."""
     import socket
     import threading
     s = socket.socket()
@@ -176,7 +176,7 @@ def integration(encoder, decoder):
         open(p("data.in"), "wb").write(data)
         open(p("rsrc.in"), "wb").write(rsrc)
         subprocess.run([encoder, p("data.in"), p("rsrc.in"), p("app.bin")], check=True, stdout=subprocess.DEVNULL)
-        r = sb.main(["add", p("app.bin"), p("setup.bin"), "--key", test_key(), "--startitem",
+        r = sb.main(["add", p("app.bin"), p("setup.bin"), "--key", test_key(),
                      "--hello", "192.0.2.10:8001"])
         check(r == 0, "add writes the file")
         check(os.stat(p("setup.bin")).st_mode & 0o077 == 0, "the file is readable by its owner only")

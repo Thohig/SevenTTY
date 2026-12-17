@@ -1,5 +1,5 @@
 /*
- * Run log: System Folder:Preferences:SevenTTY run log
+ * Run log: System Folder:Preferences:SevenTTY sshd run log
  *
  * Every shell command line (BEGIN/END), every script line and every
  * hardware access is written here, with clock time and TickCount, and

@@ -1,9 +1,9 @@
 #!/bin/sh
-# Fail if a source the background daemon compiles calls the Dialog
+# Fail if a source of the background sshd SevenTTYd calls the Dialog
 # Manager, TextEdit init, an alert, Standard File or Navigation Services.
 # In a background-only application these have no DLOG resources and no
 # one to answer, and the linker cannot catch them: they resolve against
-# InterfaceLib. The calls belong in app.c, which the daemon stubs.
+# InterfaceLib. Such calls must not be in the program at all.
 #   tools/check_no_dialogs.sh tools/daemon_sources.txt
 # The list holds one path per line ('#' starts a comment), relative to the
 # current folder. Prints each hit; exit status 1 if there is any, 2 if the
@@ -37,6 +37,6 @@ for f in $files; do
 	fi
 done
 if [ $status -eq 1 ]; then
-	echo "check_no_dialogs: dialog calls in daemon sources; move them into app.c" >&2
+	echo "check_no_dialogs: dialog calls are not allowed in SevenTTYd; remove them" >&2
 fi
 exit $status

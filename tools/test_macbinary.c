@@ -1,6 +1,6 @@
 /* Host test for macbinary.c:
      cc -o test_macbinary tools/test_macbinary.c macbinary.c
-     ./test_macbinary build-ppc/SevenTTY.bin out_prefix
+     ./test_macbinary build-ppc/SevenTTYd.bin out_prefix
    Parses the header, writes out_prefix.data / out_prefix.rsrc, and checks
    that corrupted headers are rejected. */
 #include <stdio.h>

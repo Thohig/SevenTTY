@@ -1,6 +1,5 @@
-/* Resources of SevenTTYd, the background-only sshd (DAEMON.md step 4).
-   No menus, dialogs, alerts or fonts: it has no user interface.  Not
-   resources.r, whose bundle claims the terminal's creator 'SSH7'. */
+/* Resources of SevenTTYd, the background-only sshd.
+   No menus, dialogs, alerts or fonts: it has no user interface. */
 
 #include "constants.r"
 #include "icons.r"
@@ -45,16 +44,16 @@ resource 'vers' (2, purgeable) {
 	APP_RELEASE_TYPE, APP_VERSION_PRERELEASE,
 	APP_RELEASE_REGION,
 	APP_VERSION,
-	"SevenTTY sshd, background only"
+	"SevenTTYd, background only"
 };
 
 /* signature resource */
 type DAEMON_CREATOR as 'STR ';
 resource DAEMON_CREATOR (0, purgeable) {
-	"SevenTTY sshd " APP_VERSION " - background SSH server for classic Mac OS"
+	"SevenTTYd " APP_VERSION " - background SSH server for classic Mac OS"
 };
 
-/* application -> icon (the terminal's icon for now) */
+/* application -> icon (SevenTTY's icon, icons.r) */
 resource 'FREF' (APP_ICON, purgeable) {
 	'APPL', 0, ""
 };

@@ -1,6 +1,5 @@
 /*
- * SevenTTYd, the background-only sshd (DAEMON.md step 4): main() and
- * its event loop.  SIZE onlyBackground (daemon.r): no menu bar, no
+ * SevenTTYd, the background-only sshd: main() and its event loop.  SIZE onlyBackground (daemon.r): no menu bar, no
  * windows, no dialogs.  It runs sshd, the relay link and the shell
  * sessions of ssh logins, none of which has a window.
  *
@@ -10,10 +9,6 @@
  *
  * Copyright (c) 2026 SevenTTY contributors.  BSD 2-clause (see LICENSE).
  */
-#ifndef SSHD_DAEMON
-#error daemon_main.c belongs to the daemon target only
-#endif
-
 #include <Quickdraw.h>
 #include <Events.h>
 #include <AppleEvents.h>
@@ -33,7 +28,7 @@
 /* WaitNextEvent sleep in ticks with no client and no worker: the server
    thread and the relay only move while this loop yields, so an idle
    login waits up to this long for its first answer.  1 tick while a
-   client is connected or a worker runs, as in the terminal. */
+   client is connected or a worker runs. */
 #define DAEMON_IDLE_SLEEP 8
 
 /* how long a daemon that cannot run stays, so its note is seen (ticks) */
@@ -86,8 +81,8 @@ void daemon_note(const char* text)
 	notes_posted++;
 }
 
-/* Thread Manager and Open Transport: without them sshd cannot run.  As
-   the terminal's safety_checks(), but with notes instead of alerts. */
+/* Thread Manager and Open Transport: without them sshd cannot run.
+   Said in notes: there are no alerts or dialogs. */
 static int daemon_checks(void)
 {
 	long attr = 0, any = 0, vers = 0;
@@ -95,14 +90,14 @@ static int daemon_checks(void)
 	if (Gestalt(gestaltThreadMgrAttr, &attr) != noErr ||
 	    (attr & (1L << gestaltThreadMgrPresent)) == 0)
 	{
-		daemon_note("SevenTTY sshd needs the Thread Manager, which is not available. It has quit.");
+		daemon_note("SevenTTYd needs the Thread Manager, which is not available. It has quit.");
 		return 0;
 	}
 	if (Gestalt(gestaltOpenTpt, &any) != noErr) any = 0;
 	if (Gestalt(gestaltOpenTptVersions, &vers) != noErr) vers = 0;
 	if (any == 0 && vers == 0)
 	{
-		daemon_note("SevenTTY sshd needs Open Transport, which is not available. It has quit.");
+		daemon_note("SevenTTYd needs Open Transport, which is not available. It has quit.");
 		return 0;
 	}
 	runlog_line("daemon: Thread Manager and Open Transport %08lx present", (unsigned long)vers);
@@ -168,7 +163,6 @@ int main(void)
 
 	InitGraf(&qd.thePort);
 
-	daemon_prefs_defaults();
 	runlog_init();
 	install_ae_handlers();
 	if (!daemon_checks())
@@ -182,15 +176,15 @@ int main(void)
 	/* the last run ended without quitting: a crash or power loss */
 	if (runlog_prev_state() == 1 || runlog_prev_state() == 2)
 	{
-		daemon_note("SevenTTY sshd did not quit normally last time (crash or power loss). "
+		daemon_note("SevenTTYd did not quit normally last time (crash or power loss). "
 		            "Log in over ssh and type lastrun for its last lines.");
 		sshd_mac_activity(2, runlog_prev_summary());
 	}
 
 	/* a daemon that does not serve is of no use: say why */
 	if (!sshd_mac_wants_server())
-		daemon_note("SevenTTY sshd does not start its server: sshd autostart is off, or there is "
-		            "no password or key. Quit it (quit S7sd in SevenTTY), set them there, open it again.");
+		daemon_note("SevenTTYd does not start its server: sshd autostart is off, or there is "
+		            "no password or key. Install them with a setup block (tools/setup_block.py).");
 	/* a server that failed to start is retried at first (boot), and
 	   noted when that gives up: sshd_mac_boot_retry() */
 
@@ -210,7 +204,7 @@ int main(void)
 		shell_idle();
 	}
 
-	/* the same order as the terminal's main() */
+	/* sshd first, then the hardware, the run log and the sessions */
 	sshd_mac_shutdown();
 	shell_hw_shutdown();
 	runlog_quit();

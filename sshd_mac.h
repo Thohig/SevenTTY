@@ -1,27 +1,21 @@
 /*
- * SevenTTY sshd - SSH server glue for classic Mac OS (Open Transport).
+ * SevenTTYd - SSH server glue for classic Mac OS (Open Transport).
  * See sshd-core/sshd.h for the protocol engine.
  */
 #pragma once
 #include <stddef.h>
 
-struct EventRecord;
-
-void sshd_mac_init(void);                       /* at launch: load prefs, autostart */
+void sshd_mac_init(void);                       /* at launch: load settings, autostart */
 void sshd_mac_shutdown(void);                   /* at quit */
 void sshd_mac_idle(void);                       /* call often from the main thread */
-const char* sshd_mac_title_status(void);
-void sshd_mac_local_key(int session_idx);         /* a key typed at the Mac itself, before it is handled */        /* "" or e.g. "relay connected", for window titles */
 int  sshd_mac_active(void);                     /* a client is connected: poll fast */
-int  sshd_mac_running(void);                    /* the server is listening */
 void sshd_mac_entropy(const void* data, size_t len); /* mix in events, timings */
 
-/* shell output tap: called with UTF-8 bytes written to a session's terminal */
+/* shell output tap: called with UTF-8 bytes written to a session */
 void sshd_mac_output(int session_idx, const char* utf8, size_t len);
 /* for shell loops that read keys themselves (y/n prompts, --more--):
-   returns a Mac Roman key code for a remote session, or -1 if none */
+   returns a Mac Roman key code for the login's session, or -1 if none */
 int  sshd_mac_getkey(int session_idx);
-int  sshd_mac_is_remote(int session_idx);
 /* session_teardown(): this session is going away (any thread, idempotent) */
 void sshd_mac_session_closed(int session_idx);
 /* the login's session is about to end by "exit" or Ctrl-D: its client
@@ -46,20 +40,13 @@ int  sshd_mac_write_raw(int session_idx, const void* data, size_t len);
 int  sshd_mac_hw_allowed(int session_idx, int write, char* why, size_t why_len);
 /* a line in the sshd debug log (flushed to disk) */
 void sshd_mac_logline(const char* msg);
-/* the last error of the server ("" = none), for 'sshd status' and notes */
-const char* sshd_mac_last_error(void);
 /* 1 = autostart is on and a password or key is set */
 int  sshd_mac_wants_server(void);
-/* a line in the activity file (and tab): level 0 info, 1 warning, 2 failure */
+/* a line in the activity file: level 0 info, 1 warning, 2 failure */
 void sshd_mac_activity(int level, const char* text);
-/* the background sshd, from its loop: for 10 minutes after launch, start
-   the server again every 10 s while it is not running (boot) */
+/* from the main loop: for 10 minutes after launch, start the server
+   again every 10 s while it is not running (boot) */
 void sshd_mac_boot_retry(void);
-
-/* the background sshd (SevenTTYd): 2 = a process with its creator runs
-   (background only), 1 = it is installed (its marker file exists in the
-   Preferences folder), 0 = neither */
-int  sshd_daemon_present(void);
 
 /* the "sshd" shell command */
 void sshd_mac_command(int session_idx, int argc, char* argv[]);

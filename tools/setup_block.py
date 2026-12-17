@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Setup blocks for a first install of SevenTTY with sshd (see SSHD.md).
+"""Setup blocks for a first install of SevenTTYd, the background sshd (see SSHD.md).
 
 A setup block is text appended to the application's data fork. At its first
-launch SevenTTY applies it once (per id): it adds the keys, turns on
-autostart, mixes in the seed, starts sshd and, with --hello, reports its
-address and host key to this computer.
+launch SevenTTYd applies it once (per id): it adds the keys, turns on
+autostart and a Startup Items alias, mixes in the seed, starts sshd and,
+with --hello, reports its address and host key to this computer.
 
-  tools/setup_block.py add build-ppc/SevenTTY.bin SevenTTY-setup.bin \\
-      --key ~/.ssh/id_ed25519.pub --startitem --hello 192.0.2.10:8001
+  tools/setup_block.py add build-ppc/SevenTTYd.bin SevenTTYd-setup.bin \\
+      --key ~/.ssh/id_ed25519.pub --hello 192.0.2.10:8001
   tools/setup_block.py wait-hello --port 8001 --known-hosts ~/.ssh/known_hosts
-  tools/setup_block.py show SevenTTY-setup.bin
+  tools/setup_block.py show SevenTTYd-setup.bin
 
 Never hand out a file with a setup block: whoever launches it turns on sshd
 with your key. tools/check_no_setup_block.sh finds such files.
@@ -179,7 +179,7 @@ def add_block(app_bin, block):
     if BLOCK_RE.search(app_bin):
         raise SetupError("the file already carries a setup block; start from a clean build")
     if not rsrc:
-        raise SetupError("no resource fork: this is not a SevenTTY application")
+        raise SetupError("no resource fork: this is not a SevenTTYd application")
     return build_macbinary(hdr, secondary, data + block, rsrc, rest, version)
 
 
@@ -251,7 +251,7 @@ def wait_hello(port, timeout, known_hosts, bind="0.0.0.0"):
     print("address:      %s" % ip)
     print("host key:     ssh-ed25519 %s" % b64)
     print("fingerprint:  %s" % fingerprint(b64))
-    print("Compare the fingerprint with the one SevenTTY shows on the Mac's screen;")
+    print("Compare the fingerprint with the one SevenTTYd shows in a notification on the Mac;")
     print("the hello itself is not authenticated.")
     if known_hosts:
         line = "%s ssh-ed25519 %s\n" % (ip, b64)
@@ -270,7 +270,7 @@ def cmd_add(a):
         text = open(path).read() if os.path.exists(path) else k
         keys.append(read_pubkey(text))
     hello = parse_hostport(a.hello) if a.hello else None
-    block = make_block(keys, autostart=not a.no_autostart, startitem=a.startitem,
+    block = make_block(keys, startitem=not a.no_startitem,
                        password_off=a.password_off, hello=hello)
     with open(a.input, "rb") as f:
         out = add_block(f.read(), block)
@@ -280,7 +280,7 @@ def cmd_add(a):
     with os.fdopen(fd, "wb") as f:
         f.write(out)
     print("wrote %s: %d key(s)%s%s%s" % (a.output, len(keys),
-          ", autostart" if not a.no_autostart else "", ", startup item" if a.startitem else "",
+          ", autostart", ", startup item" if not a.no_startitem else "",
           ", hello to %s:%d" % hello if hello else ""), file=sys.stderr)
     print("This file turns on sshd with your key. Install it on your own Mac only, and", file=sys.stderr)
     print("delete it afterwards; never hand it out.", file=sys.stderr)
@@ -304,15 +304,15 @@ def cmd_show(a):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Setup blocks for a first install of SevenTTY with sshd.")
+    p = argparse.ArgumentParser(description="Setup blocks for a first install of SevenTTYd, the background sshd.")
     sub = p.add_subparsers(dest="cmd", required=True)
     pa = sub.add_parser("add", help="write a copy of a MacBinary build with a setup block")
-    pa.add_argument("input", help="a clean build, e.g. build-ppc/SevenTTY.bin")
+    pa.add_argument("input", help="a clean build, e.g. build-ppc/SevenTTYd.bin")
     pa.add_argument("output", help="the new file (created with mode 600)")
     pa.add_argument("--key", action="append", default=[], required=True,
                     help="an ed25519 public key or a .pub file (up to 8; repeat the option)")
-    pa.add_argument("--startitem", action="store_true", help="put an alias in Startup Items")
-    pa.add_argument("--no-autostart", action="store_true", help="do not start sshd at launch")
+    pa.add_argument("--no-startitem", action="store_true",
+                    help="no alias in Startup Items (sshd then does not start after a restart)")
     pa.add_argument("--password-off", action="store_true", help="turn off password login")
     pa.add_argument("--hello", metavar="IPv4:PORT", help="report address and host key here")
     pa.add_argument("--force", action="store_true", help="replace an existing output file")
