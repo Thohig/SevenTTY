@@ -655,6 +655,7 @@ static long daemon_absent_since;   /* terminal: TickCount since when none runs; 
 static int daemon_no_fallback;     /* terminal: "sshd stop" typed: no fallback server */
 #ifdef SSHD_DAEMON
 static long boot_t0;               /* TickCount at launch */
+static int legacy_quit_ok;         /* first daemon launch (no marker yet), no other daemon */
 #endif
 static struct { int on; long until; long quit_at; } SB;   /* handover standby ("sshd handover") */
 static void flush_output(void);
@@ -2711,7 +2712,79 @@ static pascal OSErr ae_has_server(const AppleEvent* ev, AppleEvent* reply, long 
 	return noErr;
 }
 
-#endif /* !SSHD_DAEMON */
+#else /* SSHD_DAEMON */
+
+static pascal Boolean ae_wait_idle(EventRecord* ev, long* sleep, RgnHandle* rgn)
+{
+	(void)ev;
+	*sleep = 6;
+	*rgn = NULL;
+	return false;
+}
+
+/* After a takeover (S.took_over): tell every terminal (creator 'SSH7',
+   not background-only) that this daemon has port 22, and wait up to 3 s
+   for each answer.  A terminal with this code ends its handover standby
+   (ae_has_server).  One without a handler is older and would take the
+   server back when its standby ends; quit_old: ask it to quit (the
+   guards are the caller's).  A terminal that does not answer in time is
+   left alone. */
+static void terminals_yield(int quit_old)
+{
+	ProcessSerialNumber psn;
+	ProcessInfoRec info;
+	static AEIdleUPP idle_upp;
+	if (!idle_upp) idle_upp = NewAEIdleUPP(ae_wait_idle);
+	psn.highLongOfPSN = 0;
+	psn.lowLongOfPSN = kNoProcess;
+	while (GetNextProcess(&psn) == noErr)
+	{
+		AEAddressDesc target;
+		AppleEvent ev, reply;
+		OSErr err, herr = noErr;
+		int unhandled;
+		memset(&info, 0, sizeof(info));
+		info.processInfoLength = sizeof(info);
+		if (GetProcessInformation(&psn, &info) != noErr) continue;
+		if (info.processSignature != TERMINAL_CREATOR || (info.processMode & modeOnlyBackground) != 0) continue;
+		if (AECreateDesc(typeProcessSerialNumber, &psn, sizeof(psn), &target) != noErr) continue;
+		err = AECreateAppleEvent(DAEMON_CREATOR, AE_HAS_SERVER, &target, kAutoGenerateReturnID,
+		                         kAnyTransactionID, &ev);
+		if (err != noErr) { AEDisposeDesc(&target); continue; }
+		reply.descriptorType = typeNull;
+		reply.dataHandle = NULL;
+		err = AESend(&ev, &reply, kAEWaitReply, kAENormalPriority, 3 * 60, idle_upp, NULL);
+		if (err == noErr)
+		{
+			DescType t;
+			Size sz;
+			long e = 0;
+			if (AEGetParamPtr(&reply, keyErrorNumber, typeLongInteger, &t, &e, sizeof(e), &sz) == noErr)
+				herr = (OSErr)e;
+		}
+		unhandled = err == errAEEventNotHandled || herr == errAEEventNotHandled;
+		sshd_log("handover: told a SevenTTY (%d): %s", (int)err,
+		         err == noErr && herr == noErr ? "it stands by no longer"
+		         : unhandled ? "older version, no answer to this" : "no answer");
+		if (unhandled && quit_old)
+		{
+			AppleEvent q, qr;
+			if (AECreateAppleEvent(kCoreEventClass, kAEQuitApplication, &target,
+			                       kAutoGenerateReturnID, kAnyTransactionID, &q) == noErr)
+			{
+				AESend(&q, &qr, kAENoReply, kAENormalPriority, kAEDefaultTimeout, NULL, NULL);
+				AEDisposeDesc(&q);
+				sshd_log("handover: asked the older SevenTTY to quit (first launch of the background sshd)");
+				actk(K_INFO, "handover: asked the older SevenTTY to quit");
+			}
+		}
+		if (reply.descriptorType != typeNull) AEDisposeDesc(&reply);
+		AEDisposeDesc(&ev);
+		AEDisposeDesc(&target);
+	}
+}
+
+#endif /* SSHD_DAEMON */
 
 static void handover_poll(void)
 {
@@ -2729,6 +2802,14 @@ static void handover_poll(void)
 			sshd_log("handover: took over; asked %d older cop%s to quit", n, n == 1 ? "y" : "ies");
 			actk(K_OK, "handover: took over from the older copy");
 		}
+#ifdef SSHD_DAEMON
+		/* a terminal may have held the port: it stands by no longer.  An
+		   older one (no answer to this) is asked to quit only at the
+		   first launch of a daemon, when no other daemon ran: then it is
+		   the copy that handed the server over (legacy_quit_ok) */
+		terminals_yield(legacy_quit_ok);
+		legacy_quit_ok = 0;
+#endif
 	}
 
 	/* old copy, standing by */
@@ -3386,6 +3467,11 @@ void sshd_mac_init(void)
 #ifdef SSHD_DAEMON
 	S.bind_tries = BIND_TRIES_DAEMON;
 	boot_t0 = TickCount();
+	{
+		/* the move from a SevenTTY with its own server: no marker yet */
+		FSSpec mark;
+		legacy_quit_ok = pref_spec(DAEMON_MARK_FILE, &mark) == fnfErr && other_copies(0) == 0;
+	}
 	{
 		static const char mark[] = "The background sshd (SevenTTYd) is installed: SevenTTY leaves the sshd\r"
 		                           "settings to it. 'sshd daemon forget' in SevenTTY deletes this file.\r";
