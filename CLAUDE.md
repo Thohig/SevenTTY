@@ -311,10 +311,13 @@ redirect file, not counted for the exit status. It needs a pty
 (`sshd_mac_has_tty()`): without one, callers refuse rather than read the
 exec command's stdin. On the main thread it waits in `shell_wait_event()`
 (the nested-loop helper of `shell_confirm()` and `shell_more_prompt()`:
-quit Apple event, `exit_requested`, client gone; local keys are dropped
-for remote sessions). A worker thread passes `SRL_WORKER`: it sets the
-session's `key_reader`, so `sshd_mac_idle()` leaves the keys alone, and
-polls `sshd_mac_getkey()` with `YieldToAnyThread()` only.
+it dispatches every high-level event as the main loop does and leaves on
+`exit_requested` or a lost client; local keys are dropped for remote
+sessions). That blocks the event loop, so main-thread callers pass
+`SRL_WAIT_TICKS` (2 minutes). A worker thread passes `SRL_WORKER`: it
+sets the session's `key_reader` before writing the prompt (writing can
+yield), so `sshd_mac_idle()` leaves the keys alone, and polls
+`sshd_mac_getkey()` with `YieldToAnyThread()` only.
 
 Variables: `expand_vars()` replaces `$?` (status of the last command) and
 `$membuf.<name>.phys|log|size` before each command of a line or chain runs.

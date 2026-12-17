@@ -323,6 +323,9 @@ Keep a copy of the Mac's `known_hosts` (Preferences folder) before M2.7.
        a relaunch `q.txt` is still there. Do not use Shut Down from afar for this.
        If SevenTTY does not quit, note it: then `EventAvail` does not
        report the quit on this system version.
+       [ ] The same, but first drop a text file on the running copy's icon
+           (an odoc queued ahead of the quit), then send the quit:
+           SevenTTY still quits.
 2. [ ] [at the Mac] The same with `help` waiting at `--more--`: the pager
        stops and SevenTTY quits.
 3. [ ] [at the Mac] Shut Down from the Finder's Special menu while an ssh
@@ -368,6 +371,10 @@ Nothing may appear at the Mac apart from the text in the login's tab.
        prints 130. Then press Esc at `password:` and note what happens
        (expected: nothing until the next key, because the terminal
        decoder waits for an escape sequence; Ctrl-C is the way to cancel).
+       [ ] Leave `[P/k]` unanswered for more than 2 minutes: `scp:
+           cancelled`, status 130. Meanwhile the Mac's other windows do
+           not react (known limit); afterwards they do, and a new login
+           gets in.
 4. [ ] At `password:`, kill the client on your side. The next login
        (`ssh mac true`) gets in within a few seconds, and the Mac shows no
        dialog.
@@ -397,20 +404,24 @@ Nothing may appear at the Mac apart from the text in the login's tab.
 Remove the host's line from the Mac's `known_hosts` (keep the copy), or use
 a host the Mac has never contacted. All steps in `ssh mac`.
 
-1. [ ] `scp <user>@192.0.2.10:/etc/hosts h.txt`: the client shows `Host key
-       fingerprint: SHA256:...` and `Accept and save this host key?
-       (yes/no)`; nothing appears at the Mac. Compare with `ssh-keygen -lf`
+1. [ ] `scp <user>@192.0.2.10:/etc/hosts h.txt`: first `scp: password or
+       key? [P/k]` and `password:` as in M2.6 (answer them); then the
+       client shows `Host key fingerprint: SHA256:...` and `Accept and
+       save this host key? (yes/no)`; nothing appears at the Mac. Compare with `ssh-keygen -lf`
        of the host key of the type the Mac negotiated (often
        `/etc/ssh/ssh_host_ed25519_key.pub`): the same text after
        `SHA256:`.
 2. [ ] Answer `no`: `Rejected server public key!`, scp fails with status
        1, `known_hosts` is unchanged.
-3. [ ] Run again and answer `yes`: `Saving host and key... done.`, then the
-       `[P/k]` prompt; the transfer works. A third run asks no question.
+3. [ ] Run again, answer `[P/k]` and `password:`, then `yes`: `Saving
+       host and key... done.`, then `Authenticating...` with no new
+       `[P/k]` prompt; the transfer works. A third run asks only `[P/k]`
+       and `password:`, no host key question.
 4. [ ] Remove the line again; run and give no answer for more than 2
        minutes: rejected. Then type a command: the keys reach the shell
        (the gate is released), and the session works.
-5. [ ] Ctrl-C at the question: rejected, no hang, the prompt comes back.
+5. [ ] Ctrl-C at the question: `Rejected server public key!`, `echo $?`
+       prints 1 (not 130), no hang, the prompt comes back.
 6. [ ] `ssh mac 'scp <user>@192.0.2.10:/etc/hosts h.txt'` (no `-t`) to an
        unknown host: `unknown host key; run once with ssh -t`, status 1.
 7. [ ] Kill the client at the question: the next login gets in within a

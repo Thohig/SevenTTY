@@ -93,9 +93,15 @@ Interfaces) and a test on a Mac before the next one starts.
      set. They wait with `WaitNextEvent`, never with only
      `YieldToAnyThread`, which would starve every other process.
      `shell_wait_event()` peeks at the high-level queue with `EventAvail`
-     and takes and dispatches only a quit; other high-level events stay
-     queued for the main loop. Remote prompts ignore the Mac's keyboard,
-     and `help` pages by the client's height.
+     and takes and dispatches any high-level event as the main loop does
+     (oapp/odoc/pdoc are ignored), so an odoc at the head cannot hide a
+     quit behind it. Remote prompts ignore the Mac's keyboard, and `help`
+     pages by the client's height. A main-thread prompt (scp, ftp) blocks
+     the event loop while it waits, so it gives up after 2 minutes
+     (`SRL_WAIT_TICKS`); `rm -i` and `--more--` have no such limit and
+     end only on an answer, quit or a lost client. A lone Esc from the
+     client never reaches a prompt (the terminal decoder waits for an
+     escape sequence): over ssh only Ctrl-C cancels.
    - [x] `nc` inline output goes through `term_write()` (mind the redirect
      file: `nc_raw_read()` already writes it). Done with
      `shell_term_out()`, which console `printf_s` uses as well; the

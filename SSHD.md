@@ -159,7 +159,10 @@ Return to send it; Ctrl-C ends `nc`.
 `scp` from the Mac to another computer asks for the password, or the key
 passphrase, in your terminal over ssh, without echo, and shows nothing at
 the Mac: `scp: password or key? [P/k]`, then `password:`. Ctrl-C cancels
-(status 130). A command line needs a terminal for that: `ssh -t mac@<address>
+(status 130). Esc does not cancel over ssh: the Mac waits for the rest of
+an escape sequence and takes the next key, so use Ctrl-C. No answer within
+2 minutes also cancels; while one of these questions waits, the Mac does
+nothing else (other windows, new logins, the activity tab). A command line needs a terminal for that: `ssh -t mac@<address>
 'scp user@192.0.2.10:/etc/hosts h.txt'`; without `-t` scp refuses with
 `needs a terminal: use ssh -t` (status 1). Key login uses the key files set
 once at the Mac in File > Connect.
@@ -167,8 +170,10 @@ once at the Mac in File > Connect.
 the `ftp://` URL carries one).
 A host that the Mac has not seen before shows its key fingerprint
 (`SHA256:...`, compare with `ssh-keygen -lf` on that host) and asks
-`Accept and save this host key? (yes/no)`; only `yes` or `y` saves it, and
-no answer within 2 minutes is a no. Without `-t`, scp refuses an unknown
+`Accept and save this host key? (yes/no)`; only `yes` or `y` saves it.
+This question comes after the password. No answer within 2 minutes, or
+Ctrl-C, is a no: scp ends with `Rejected server public key!` and status 1,
+not 130. Without `-t`, scp refuses an unknown
 host: `unknown host key; run once with ssh -t`.
 
 `ssh` and `telnet` are refused inside an ssh login (exit status 1): they
