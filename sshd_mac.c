@@ -2613,6 +2613,45 @@ static void status_poll(void)
 static int startitem_exists(void);
 static OSErr startitem_create(void);
 
+/* The alias an older SevenTTY made, "SevenTTY sshd", while it ran sshd
+   itself.  In the daemon: 1 = it is in Startup Items and is an alias to
+   a SevenTTY (the Finder and startitem_create give an alias the creator
+   of what it points at; the file is not resolved, so no volume is
+   mounted and no dialog can come up).  spec may be NULL.  Always 0 in
+   the terminal, where that name is its own alias. */
+#define LEGACY_STARTITEM "SevenTTY sshd"
+static int legacy_alias(FSSpec* spec)
+{
+#ifdef SSHD_DAEMON
+	short vref;
+	long dir;
+	Str255 pname;
+	FSSpec tmp;
+	FInfo fi;
+	if (!spec) spec = &tmp;
+	if (FindFolder(kOnSystemDisk, kStartupFolderType, kDontCreateFolder, &vref, &dir) != noErr) return 0;
+	c2pstr_n(pname, LEGACY_STARTITEM);
+	if (FSMakeFSSpec(vref, dir, pname, spec) != noErr) return 0;
+	if (FSpGetFInfo(spec, &fi) != noErr) return 0;
+	return (fi.fdFlags & kIsAlias) != 0 && fi.fdCreator == TERMINAL_CREATOR;
+#else
+	(void)spec;
+	return 0;
+#endif
+}
+
+/* once the daemon's own alias is made: the old one goes, or the Mac
+   would start the terminal at boot too */
+static void legacy_alias_remove(void)
+{
+	FSSpec spec;
+	if (!legacy_alias(&spec)) return;
+	if (FSpDelete(&spec) != noErr) { sshd_log("could not remove the old startup item '" LEGACY_STARTITEM "'"); return; }
+	FlushVol(NULL, spec.vRefNum);
+	sshd_log("removed the old startup item '" LEGACY_STARTITEM "' (it started SevenTTY)");
+	actk(K_INFO, "startup item: replaced the old SevenTTY alias");
+}
+
 /* other running processes with creator sig, either background-only ones
    (background 1) or ones with a user interface (0), not this one;
    ask_quit: send them a quit Apple event.  Returns how many there are. */
@@ -2866,13 +2905,14 @@ static void alias_poll(void)
 	    TickCount() - S.listen_since < ALIAS_PROBATION) return;
 	S.alias_pending = 0;
 	if (!files_owned()) return;        /* a daemon was installed meanwhile */
-	if (!startitem_exists()) return;   /* removed meanwhile */
+	if (!startitem_exists() && !legacy_alias(NULL)) return;   /* removed meanwhile */
 	e = startitem_create();
 	if (e != noErr) sshd_log("could not update the startup item (%d)", (int)e);
 	else
 	{
 		sshd_log("startup item now points at this copy");
 		actk(K_INFO, "startup item now points at this copy");
+		legacy_alias_remove();
 	}
 }
 
@@ -3179,7 +3219,8 @@ static OSErr startitem_create(void)
 	if (err == noErr) FSpDelete(&spec);
 	err = NewAlias(NULL, &app, &alias);
 	if (err != noErr) return err;
-	FSpCreateResFile(&spec, 'SSH7', 'adrp', smSystemScript);
+	/* an alias carries the creator of what it points at */
+	FSpCreateResFile(&spec, daemon_self() ? DAEMON_CREATOR : TERMINAL_CREATOR, 'adrp', smSystemScript);
 	err = ResError();
 	if (err != noErr) { DisposeHandle((Handle)alias); return err; }
 	ref = FSpOpenResFile(&spec, fsRdWrPerm);
@@ -3516,6 +3557,13 @@ void sshd_mac_init(void)
 			if (e != noErr) sshd_log("could not update the startup item (%d)", (int)e);
 		}
 	}
+	/* moved here from a SevenTTY with its own server: its alias is
+	   replaced by ours once this copy has served a login (alias_poll) */
+	if (DAEMON_STARTITEM && legacy_alias(NULL) && !S.alias_pending)
+	{
+		S.alias_pending = 1;
+		sshd_log("'" LEGACY_STARTITEM "' in Startup Items starts SevenTTY: replaced by this program's alias after the first login");
+	}
 	sshd_log("--- %s launched (sshd built %s %s), autostart %s",
 	         daemon_self() ? "SevenTTY sshd" : "SevenTTY", __DATE__, __TIME__, cfg.autostart ? "on" : "off");
 	if (cfg.autostart && (cfg.have_pw || cfg.nkeys > 0)) server_start();
@@ -3572,7 +3620,8 @@ static void print_status(int idx)
 	         cfg.user, cfg.have_pw ? "set" : "none", cfg.nkeys, cfg.autostart ? "on" : "off", cfg.hw ? "on" : "off");
 	out(idx, line);
 	snprintf(line, sizeof(line), "  startup item: %s   last run: %s\r\n",
-	         !startitem_exists() ? "off" : S.alias_pending ? "on (older copy until a login here)" : "on",
+	         S.alias_pending && (startitem_exists() || legacy_alias(NULL)) ? "on (older copy until a login here)"
+	         : !startitem_exists() ? "off" : "on",
 	         runlog_prev_state() == 0 ? "quit normally" : runlog_prev_state() == 3 ? "no log" :
 	         runlog_prev_state() == 4 ? "old copy was running" : "CRASHED ('lastrun')");
 	out(idx, line);
@@ -3580,7 +3629,15 @@ static void print_status(int idx)
 	{
 		int d = sshd_daemon_present();
 		if (daemon_self())
+		{
 			out(idx, "  background sshd: this program (no windows; logins and exec run without tabs)\r\n");
+			if (legacy_alias(NULL))
+				out(idx, DAEMON_STARTITEM && !S.alias_pending
+				    ? "  warning: '" LEGACY_STARTITEM "' in Startup Items starts SevenTTY at boot too\r\n"
+				      "           ('sshd startitem on' here removes it)\r\n"
+				    : "  '" LEGACY_STARTITEM "' in Startup Items starts SevenTTY at boot; it serves sshd\r\n"
+				      "  after 3 minutes while this program does not run\r\n");
+		}
 		else if (d)
 		{
 			snprintf(line, sizeof(line), "  background sshd: %s\r\n",
@@ -3828,6 +3885,11 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			S.alias_pending = 0;
 			if (e != noErr) { char m[80]; snprintf(m, sizeof(m), "sshd: could not create the startup item (%d)\r\n", (int)e); fail(idx, m); return; }
 			out(idx, "sshd: alias '" STARTITEM_NAME "' in Startup Items points at this copy\r\n");
+			if (legacy_alias(NULL))
+			{
+				legacy_alias_remove();
+				out(idx, "sshd: the old alias '" LEGACY_STARTITEM "' (SevenTTY) is removed\r\n");
+			}
 			if (!cfg.autostart) out(idx, "sshd: note: autostart is off ('sshd autostart on')\r\n");
 		}
 		else if (argc > 2 && strcmp(argv[2], "off") == 0)
