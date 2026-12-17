@@ -204,6 +204,25 @@ static void term_write(int idx, VTerm* vt, const char* buf, size_t len)
 	if (sessions[idx].remote) sshd_mac_output(idx, buf, len);
 }
 
+/* term_write() for other files: console printf_s and nc's received data.
+   buf holds terminal bytes already (no Mac Roman conversion). The caller
+   writes the redirect file and tests redir_quiet; judge = 0 keeps the
+   bytes away from the exit-status rule (data from an nc peer). */
+void shell_term_out(int idx, const char* buf, size_t len, int judge)
+{
+	VTerm* vt;
+	if (idx < 0 || idx >= MAX_SESSIONS || buf == NULL || len == 0) return;
+	vt = sessions[idx].vterm;
+	if (!vt && !sessions[idx].remote) return;
+	if (judge)
+	{
+		term_write(idx, vt, buf, len);
+		return;
+	}
+	if (vt) vterm_input_write(vt, buf, len);
+	if (sessions[idx].remote) sshd_mac_output(idx, buf, len);
+}
+
 /* Write Mac Roman data to vterm as UTF-8.  Bytes 0x00-0x7F pass through
    unchanged (ASCII = UTF-8).  Bytes 0x80-0xFF are looked up in the Mac
    Roman table and encoded as multi-byte UTF-8. */
@@ -289,10 +308,11 @@ static void vt_write_n(int idx, const char* s, size_t n)
 		vt_write_mr(idx, s, n);
 }
 
-/* printf_s() from console.c writes only to the local vterm: its output
-   never reached an ssh client, a redirect file or the exit-status rule
-   (so "peek: access fault" came back empty with status 0).  In the shell
-   every formatted line goes the vt_write() way instead. */
+/* printf_s() from console.c once wrote only to the local vterm (so
+   "peek: access fault" came back empty with status 0); it now goes
+   through shell_term_out(), but passes bytes on unconverted. In the
+   shell every formatted line goes the vt_write() way instead: Mac Roman
+   to UTF-8, redirect file, client and exit-status rule. */
 static void shell_printf(int idx, const char* fmt, ...)
 {
 	char buf[512];

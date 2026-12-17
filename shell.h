@@ -19,6 +19,11 @@ void shell_next_session_log(int on);   /* next tab is the sshd activity tab */
 unsigned long shell_last_local_key(void);   /* TickCount of the last key typed at the Mac, 0 = none */
 unsigned char shell_unicode_to_macroman(unsigned long cp);
 
+/* used by console.c (printf_s) and telnet.c (nc): terminal bytes to the
+   vterm and, for ssh-server sessions, to the client; no redirect write.
+   judge != 0: the line also counts for the exit-status rule */
+void shell_term_out(int session_idx, const char* buf, size_t len, int judge);
+
 /* restart/shutdown: called from the main loop and at the end of main() */
 void shell_idle(void);              /* lists waiting for a worker, restart */
 void shell_power_finish(void);

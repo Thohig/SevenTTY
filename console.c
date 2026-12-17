@@ -10,6 +10,7 @@
 #include "net.h"
 #include "telnet.h"
 #include "unicode.h"
+#include "shell.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -1728,9 +1729,12 @@ void printf_s(int session_idx, const char* str, ...)
 	char buf[512];
 	int len;
 	va_list args;
-	struct session* s = &sessions[session_idx];
+	struct session* s;
 
-	if (s->vterm == NULL) return;
+	if (session_idx < 0 || session_idx >= MAX_SESSIONS) return;
+	s = &sessions[session_idx];
+	/* an ssh-server session may have no vterm (headless exec, later) */
+	if (s->vterm == NULL && !s->remote) return;
 
 	va_start(args, str);
 	len = vsnprintf(buf, sizeof(buf), str, args);
@@ -1746,9 +1750,9 @@ void printf_s(int session_idx, const char* str, ...)
 		FSWrite(s->redir_refnum, &count, buf);
 	}
 
-	/* write to terminal (unless quiet redirect) */
+	/* write to terminal and ssh client (unless quiet redirect) */
 	if (!s->redir_quiet)
-		vterm_input_write(s->vterm, buf, len);
+		shell_term_out(session_idx, buf, (size_t)len, 1);
 }
 
 int bell(void* user)

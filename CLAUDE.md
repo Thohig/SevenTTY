@@ -221,6 +221,12 @@ Do NOT modify files inside these submodule directories.
   code) that blinks in the menu bar during and 30 s after a relay login.
 - Rekeying: between our KEXINIT and our NEWKEYS the engine holds channel
   output (`kex_hold`) and sends it in `kex_resume`.
+- Output to the client: everything a session prints goes through
+  `term_write()` in shell.c (vterm, `sshd_mac_output` when `remote` is
+  set, and the exit-status rule). Other files reach it through
+  `shell_term_out()`: console `printf_s` (telnet.c, net.c, e.g. nc's
+  "Connecting..." and net.c's lines during scp) and nc's received data.
+  `shell_term_out` never writes the redirect file; its callers do.
 - Debug log: `Preferences:SevenTTY sshd log`, flushed per line.
 - Password: the settings file holds `pwhash argon2id <KiB> <passes> <salt>
   <hash>` (`sshd-core/pwhash.c`), never the password. An old clear-text
