@@ -1090,7 +1090,7 @@ static void act_today(char out[11])
 	DateTimeRec d;
 	GetDateTime(&secs);
 	SecondsToDate(secs, &d);
-	snprintf(out, 11, "%04d-%02d-%02d", d.year, d.month, d.day);
+	snprintf(out, 11, "%04u-%02u-%02u", (unsigned)d.year % 10000u, (unsigned)d.month % 100u, (unsigned)d.day % 100u);
 }
 
 /* one stored line -> terminal: time, colored by kind; full = with date */
@@ -1136,9 +1136,15 @@ static void act_trim(void)
 	FlushVol(NULL, spec.vRefNum);
 }
 
+#ifndef SSHD_DAEMON
+/* terminal: bytes of the activity file shown so far while it follows the
+   file for a background sshd (act_tail); -1 = not following */
+static long tail_pos = -1;
+#endif
+
 static void act_append(void)
 {
-	FSSpec spec; short ref; long eof, n; OSErr err;
+	FSSpec spec; short ref; long eof = 0, n; OSErr err;
 	int i;
 	err = pref_spec(ACT_FILE, &spec);
 	if (err != noErr && err != fnfErr) return;
@@ -1152,6 +1158,10 @@ static void act_append(void)
 		n = 1;
 		FSWrite(ref, &n, "\r");
 	}
+#ifndef SSHD_DAEMON
+	/* our own lines go to the tab directly: the tail skips them */
+	if (tail_pos == eof) GetEOF(ref, &tail_pos);
+#endif
 	FSClose(ref);
 	FlushVol(NULL, spec.vRefNum);
 }
@@ -1238,52 +1248,164 @@ static void act_show(struct window_context* wc, int sid)
 	wc->needs_redraw = 1;
 }
 
+static int act_tab_open(void)
+{
+	return A.tab >= 0 && sessions[A.tab].in_use && sessions[A.tab].log_only;
+}
+
+/* today's lines from the file, and what they add up to */
+static void act_fill_tab(void)
+{
+	char day[11];
+	char sum[ACT_WIDTH], line[ACT_WIDTH + 48];
+	act_today(day);
+	act_print_day(A.tab, day, ACT_SHOW, 0);
+	act_summary(day, 0, 0, sum, sizeof(sum));
+	snprintf(line, sizeof(line), "\033[36m--- today so far: %s ---\033[0m\r\n", sum[0] ? sum : "nothing yet");
+	shell_write(A.tab, line);
+}
+
+/* (re)open the tab with today's lines from the file, then give the
+   window back its active tab (unless A.front).  0 = no tab. */
+static int act_open_tab(void)
+{
+	int wid = pick_window();
+	int prev;
+	struct window_context* wc;
+	A.tab = -1;
+	if (wid < 0) return 0;
+	wc = &windows[wid];
+	prev = wc->num_sessions > 0 ? wc->session_ids[wc->active_session_idx] : -1;
+	shell_next_session_log(1);
+	A.tab = new_session(wc, SESSION_LOCAL);
+	shell_next_session_log(0);
+	if (A.tab < 0) return 0;
+	snprintf(sessions[A.tab].tab_label, sizeof(sessions[A.tab].tab_label), "sshd activity");
+	shell_write(A.tab, "\033[?25l");   /* no cursor: nothing is typed here */
+	act_fill_tab();
+	if (prev >= 0 && sessions[prev].in_use && !A.front) act_show(wc, prev);
+	return 1;
+}
+
+/* through the relay: show the tab, unless someone is typing at the Mac
+   (a key in the last minute) or a remote shell tab is open */
+static void act_front(void)
+{
+	unsigned long k = shell_last_local_key();
+	struct window_context* wc = A.tab >= 0 ? window_for_session(A.tab) : NULL;
+	A.front = 0;
+	if (wc && S.session_idx < 0 && (k == 0 || TickCount() - k > 60L * 60))
+		act_show(wc, A.tab);
+}
+
+/* While a background sshd is installed (daemon_wait) the terminal
+   follows the activity file, which the daemon writes: once a second
+   (force: now) new whole lines go into the tab, which opens on the
+   first.  A last line without its CR yet waits.  A file that shrank was
+   trimmed (the daemon does that at launch): the tab shows today again.
+   A relay login brings the tab to the front, as for our own logins.
+   Lines written before the terminal followed the file are shown only
+   when the tab opens. */
+#define TAIL_POLL  60L      /* ticks */
+#define TAIL_CHUNK 4096L    /* bytes read at a time */
+static long tail_next;
+
+static void act_tail(int force)
+{
+	long now = TickCount(), len, n, used = 0, start;
+	unsigned long mdat;
+	FSSpec spec;
+	short ref;
+	char* buf;
+	int front = 0, any = 0;
+
+	if (!daemon_wait) { tail_pos = -1; return; }
+	if (!force && now - tail_next < 0) return;
+	tail_next = now + TAIL_POLL;
+	if (!pref_info(ACT_FILE, &len, &mdat)) len = 0;
+	if (tail_pos < 0) { tail_pos = len; return; }   /* from now on */
+	if (len < tail_pos)
+	{
+		tail_pos = len;
+		if (act_tab_open())
+		{
+			shell_write(A.tab, "\033[H\033[2J\033[36m--- activity file trimmed ---\033[0m\r\n");
+			act_fill_tab();
+		}
+		return;
+	}
+	if (len == tail_pos) return;
+	n = len - tail_pos > TAIL_CHUNK ? TAIL_CHUNK : len - tail_pos;
+	if (pref_spec(ACT_FILE, &spec) != noErr || FSpOpenDF(&spec, fsRdPerm, &ref) != noErr) return;
+	buf = NewPtr(n + 1);
+	if (!buf) { FSClose(ref); return; }
+	start = tail_pos;
+	SetFPos(ref, fsFromStart, start);
+	if (FSRead(ref, &n, buf) != noErr && n <= 0) n = 0;
+	FSClose(ref);
+	buf[n] = 0;
+
+	/* the whole lines in it; used = bytes up to the last CR */
+	{
+		long i, b = 0;
+		for (i = 0; i < n; i++)
+			if (buf[i] == '\r' || buf[i] == 0)
+			{
+				buf[i] = 0;
+				if (i - b >= ACT_MIN_LINE)
+				{
+					any = 1;
+					if (strstr(buf + b + 23, "relay: login")) front = 1;
+				}
+				used = i + 1;
+				b = i + 1;
+			}
+		/* a full chunk without a line end is no activity line: skip it */
+		if (used == 0 && n == TAIL_CHUNK) used = n;
+	}
+	tail_pos = start + used;
+	if (any)
+	{
+		A_remote_seen = 1;      /* someone else wrote it: work since the last key */
+		if (front) A.front = 1;
+		if (!act_tab_open())
+		{
+			act_open_tab();     /* shows today's lines, these with them */
+			tail_pos = len;
+		}
+		else
+		{
+			long b = 0;
+			while (b < used)
+			{
+				long e = b;
+				while (e < used && buf[e]) e++;
+				if (e - b >= ACT_MIN_LINE) act_write_line(A.tab, buf + b, 0);
+				b = e + 1;
+			}
+		}
+		if (A.front) act_front();
+	}
+	DisposePtr(buf);
+}
+
 static void act_flush(void)
 {
 	int i;
 	if (A.n == 0) return;
+	/* the daemon's lines first: ours then follow them in the file, and
+	   the tail does not read ours back (act_append) */
+	if (tail_pos >= 0) act_tail(1);
 	act_append();
-	if (A.tab < 0 || !sessions[A.tab].in_use || !sessions[A.tab].log_only)
+	if (!act_tab_open())
 	{
-		/* (re)open the tab with today's lines (the queue is in the file
-		   now), then give the window back its active tab */
-		int wid = pick_window();
-		int prev;
-		char day[11];
-		struct window_context* wc;
-		A.tab = -1;
-		if (wid < 0) { A.n = 0; return; }
-		wc = &windows[wid];
-		prev = wc->num_sessions > 0 ? wc->session_ids[wc->active_session_idx] : -1;
-		shell_next_session_log(1);
-		A.tab = new_session(wc, SESSION_LOCAL);
-		shell_next_session_log(0);
-		if (A.tab < 0) { A.n = 0; return; }
-		snprintf(sessions[A.tab].tab_label, sizeof(sessions[A.tab].tab_label), "sshd activity");
-		shell_write(A.tab, "\033[?25l");   /* no cursor: nothing is typed here */
-		act_today(day);
-		act_print_day(A.tab, day, ACT_SHOW, 0);
-		{
-			char sum[ACT_WIDTH], line[ACT_WIDTH + 48];
-			act_summary(day, 0, 0, sum, sizeof(sum));
-			snprintf(line, sizeof(line), "\033[36m--- today so far: %s ---\033[0m\r\n", sum[0] ? sum : "nothing yet");
-			shell_write(A.tab, line);
-		}
-		if (prev >= 0 && sessions[prev].in_use && !A.front) act_show(wc, prev);
+		/* the queue is in the file now: the new tab shows it */
+		if (!act_open_tab()) { A.n = 0; return; }
 	}
 	else
 		for (i = 0; i < A.n; i++) act_write_line(A.tab, A.q[i], 0);
 	A.n = 0;
-	/* through the relay: show the tab, unless someone is typing at the Mac
-	   (a key in the last minute) or a remote shell tab is open */
-	if (A.front)
-	{
-		unsigned long k = shell_last_local_key();
-		struct window_context* wc = window_for_session(A.tab);
-		A.front = 0;
-		if (wc && S.session_idx < 0 && (k == 0 || TickCount() - k > 60L * 60))
-			act_show(wc, A.tab);
-	}
+	if (A.front) act_front();
 }
 
 #endif /* SSHD_DAEMON */
@@ -2302,8 +2424,20 @@ const char* sshd_mac_title_status(void) { return title_status; }
    prompt with what happened since the last local key (or today), so whoever
    sits at the Mac sees it.  Only at an empty prompt, so nothing being typed
    is disturbed; otherwise it waits for the next empty prompt. */
-static long away_since_tod;    /* seconds of the day of the last local key, 0 = midnight */
+static long away_since_tod;    /* seconds of the day of the last local key (or launch), 0 = midnight */
 static char away_day[11];
+
+/* at launch: the first summary starts here, not at midnight (lines from
+   an earlier run, or from a daemon before this launch, are not news) */
+static void away_reset(void)
+{
+	unsigned long secs;
+	DateTimeRec d;
+	GetDateTime(&secs);
+	SecondsToDate(secs, &d);
+	act_today(away_day);
+	away_since_tod = d.hour * 3600L + d.minute * 60L + d.second;
+}
 
 void sshd_mac_local_key(int idx)
 {
@@ -2314,6 +2448,9 @@ void sshd_mac_local_key(int idx)
 	SecondsToDate(secs, &d);
 	act_today(day);
 	if (strcmp(day, away_day) != 0) { strcpy(away_day, day); away_since_tod = 0; }
+#ifndef SSHD_DAEMON
+	act_tail(0);
+#endif
 	if (A_remote_seen)
 	{
 		char sum[ACT_WIDTH], line[ACT_WIDTH + 96];
@@ -2933,6 +3070,9 @@ void sshd_mac_idle(void)
 	handover_poll();
 	alias_poll();
 	if (G.count && TickCount() - G.last > GROUP_GAP) group_flush();
+#ifndef SSHD_DAEMON
+	act_tail(0);     /* a background sshd's lines */
+#endif
 	act_flush();
 	status_poll();
 	idx = S.session_idx;
@@ -3377,6 +3517,7 @@ void sshd_mac_init(void)
 	}
 
 	load_config();
+	away_reset();
 #ifndef SSHD_DAEMON
 	{
 		/* a background sshd that took over port 22 says so (terminals_yield) */
