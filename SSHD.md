@@ -135,7 +135,7 @@ Testing programs:
 
 | Command | |
 |---|---|
-| `open <app> [docs…]` / `run [-t s] <app>` | Launch; `run` waits for it to quit |
+| `open <app> [docs…]` / `run [-t s] <app>` | Launch; `run` waits for it to quit. Also background-only applications (type `appe`) |
 | `quit <name\|CREA> [-w s]` | Ask a program to quit |
 | `lastrun` | What crashed last time (exit status 1 if the last run crashed) |
 | `screenshot -` | Screenshot as BMP on stdout |

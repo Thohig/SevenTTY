@@ -744,13 +744,19 @@ static OSType str_to_ostype(const char* s)
 /* commands                                                           */
 /* ------------------------------------------------------------------ */
 
+/* an application: 'APPL', or 'appe' (background-only, as in Extensions) */
+static int is_app_type(OSType t)
+{
+	return t == 'APPL' || t == 'appe';
+}
+
 /* return ANSI color escape for a file entry */
 static const char* ls_color(int is_dir, int is_locked, int is_invis, OSType ftype)
 {
 	if (is_dir)                return "\033[1;34m"; /* bold blue */
 	if (is_invis)              return "\033[2m";     /* dim */
 	if (is_locked)             return "\033[1;31m"; /* bold red */
-	if (ftype == 0x4150504C)   return "\033[1;32m"; /* APPL: bold green */
+	if (is_app_type(ftype))    return "\033[1;32m"; /* APPL, appe: bold green */
 	return "";
 }
 
@@ -8743,7 +8749,7 @@ static OSErr launch_app(int idx, const char* cmd, FSSpec* app, const FSSpec* doc
 	FInfo finfo;
 	OSErr e;
 
-	if (FSpGetFInfo(app, &finfo) != noErr || finfo.fdType != 'APPL')
+	if (FSpGetFInfo(app, &finfo) != noErr || !is_app_type(finfo.fdType))
 	{
 		printf_s(idx, "%s: not an application\r\n", cmd);
 		return paramErr;
@@ -8835,7 +8841,7 @@ static void cmd_open(int idx, int argc, char* argv[])
 	{
 		if (resolve_path_alias(idx, argv[1], &app) != noErr) { printf_s(idx, "open: file not found: %s\r\n", argv[1]); return; }
 		if (FSpGetFInfo(&app, &finfo) != noErr) { vt_write(idx, "open: cannot get file info\r\n"); return; }
-		if (finfo.fdType == 'APPL') ndocs = resolve_docs(idx, "open", argc, argv, 2, docs);
+		if (is_app_type(finfo.fdType)) ndocs = resolve_docs(idx, "open", argc, argv, 2, docs);
 		else
 		{
 			ndocs = resolve_docs(idx, "open", argc, argv, 1, docs);
@@ -13103,7 +13109,7 @@ static void cmd_which(int idx, int argc, char** argv)
 
 	/* try to resolve the argument as a path */
 	e = resolve_path_alias(idx, argv[1], &spec);
-	if (e == noErr && FSpGetFInfo(&spec, &finfo) == noErr && finfo.fdType == 'APPL')
+	if (e == noErr && FSpGetFInfo(&spec, &finfo) == noErr && is_app_type(finfo.fdType))
 	{
 		fsspec_to_path(&spec, path, sizeof(path));
 		vt_write(idx, path);
@@ -14819,7 +14825,7 @@ static void shell_dispatch(int idx, int argc, char* argv[])
 		FInfo finfo;
 		OSErr e = resolve_path_alias(idx, cmd, &spec);
 		if (e == noErr && FSpGetFInfo(&spec, &finfo) == noErr
-			&& finfo.fdType == 'APPL')
+			&& is_app_type(finfo.fdType))
 		{
 			char* open_argv[2];
 			open_argv[0] = "open";

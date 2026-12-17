@@ -95,7 +95,9 @@ Interfaces) and a test on a Mac before the next one starts.
      `intro_dialog`, a modal dialog at the Mac; `telnet` opened a tab
      there. The test is `sessions[idx].remote`, so headless sessions and
      the daemon are covered too. Not in the original list.
-   - [ ] `launch_app` accepts `appe` as well as `APPL`.
+   - [x] `launch_app` accepts `appe` as well as `APPL`. So do `open`,
+     `run`, `which`, `ls` (bold green) and launching by typing a path
+     (`is_app_type()` in `shell.c`).
    - [ ] A CI check (grep) fails if daemon sources call `GetNewDialog`,
      `ModalDialog`, `InitDialogs`, `TEInit`, `Alert` or `StopAlert`. The
      linker cannot catch these: they resolve against InterfaceLib.
