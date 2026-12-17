@@ -854,5 +854,6 @@ Daemon running, a SevenTTY open at the Mac:
        many `sshd note` lines in a loop), then quit and open the daemon:
        the tab shows `--- activity file trimmed ---` and today's lines,
        without garbage.
-5. [ ] The terminal's own lines (`sshd note x` typed in a local tab)
-       appear once, not twice.
+5. [ ] The terminal's own lines appear once, not twice: `quit S7sd`,
+       wait until the SevenTTY serves (3 minutes, M4.4 step 2c), then
+       `ssh mac true`: one line for it in the tab.
