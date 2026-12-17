@@ -1310,7 +1310,8 @@ static void act_front(void)
 #define TAIL_CHUNK 4096L    /* bytes read at a time */
 static long tail_next;
 
-static void act_tail(int force)
+/* one look; 1 = it read lines and more are waiting */
+static int act_tail_step(int force)
 {
 	long now = TickCount(), len, n, used = 0, start;
 	unsigned long mdat;
@@ -1319,11 +1320,11 @@ static void act_tail(int force)
 	char* buf;
 	int front = 0, any = 0;
 
-	if (!daemon_wait) { tail_pos = -1; return; }
-	if (!force && now - tail_next < 0) return;
+	if (!daemon_wait) { tail_pos = -1; return 0; }
+	if (!force && now - tail_next < 0) return 0;
 	tail_next = now + TAIL_POLL;
 	if (!pref_info(ACT_FILE, &len, &mdat)) len = 0;
-	if (tail_pos < 0) { tail_pos = len; return; }   /* from now on */
+	if (tail_pos < 0) { tail_pos = len; return 0; }   /* from now on */
 	if (len < tail_pos)
 	{
 		tail_pos = len;
@@ -1332,13 +1333,13 @@ static void act_tail(int force)
 			shell_write(A.tab, "\033[H\033[2J\033[36m--- activity file trimmed ---\033[0m\r\n");
 			act_fill_tab();
 		}
-		return;
+		return 0;
 	}
-	if (len == tail_pos) return;
+	if (len == tail_pos) return 0;
 	n = len - tail_pos > TAIL_CHUNK ? TAIL_CHUNK : len - tail_pos;
-	if (pref_spec(ACT_FILE, &spec) != noErr || FSpOpenDF(&spec, fsRdPerm, &ref) != noErr) return;
+	if (pref_spec(ACT_FILE, &spec) != noErr || FSpOpenDF(&spec, fsRdPerm, &ref) != noErr) return 0;
 	buf = NewPtr(n + 1);
-	if (!buf) { FSClose(ref); return; }
+	if (!buf) { FSClose(ref); return 0; }
 	start = tail_pos;
 	SetFPos(ref, fsFromStart, start);
 	if (FSRead(ref, &n, buf) != noErr && n <= 0) n = 0;
@@ -1387,6 +1388,15 @@ static void act_tail(int force)
 		if (A.front) act_front();
 	}
 	DisposePtr(buf);
+	return used > 0 && tail_pos >= 0 && tail_pos < len;
+}
+
+/* force: now, and all of it (act_flush needs the tail at the end) */
+static void act_tail(int force)
+{
+	int k;
+	if (!act_tail_step(force) || !force) return;
+	for (k = 0; k < 64 && act_tail_step(1); k++) {}
 }
 
 static void act_flush(void)
