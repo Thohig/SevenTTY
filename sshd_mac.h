@@ -46,6 +46,12 @@ int  sshd_mac_write_raw(int session_idx, const void* data, size_t len);
 int  sshd_mac_hw_allowed(int session_idx, int write, char* why, size_t why_len);
 /* a line in the sshd debug log (flushed to disk) */
 void sshd_mac_logline(const char* msg);
+/* the last error of the server ("" = none), for 'sshd status' and notes */
+const char* sshd_mac_last_error(void);
+/* 1 = autostart is on and a password or key is set */
+int  sshd_mac_wants_server(void);
+/* a line in the activity file (and tab): level 0 info, 1 warning, 2 failure */
+void sshd_mac_activity(int level, const char* text);
 
 /* the background sshd (SevenTTYd): 2 = a process with its creator runs
    (background only), 1 = it is installed (its marker file exists in the

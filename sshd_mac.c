@@ -2104,6 +2104,16 @@ int sshd_mac_hw_allowed(int session_idx, int write, char* why, size_t why_len)
 
 void sshd_mac_logline(const char* msg) { sshd_log("%s", msg); }
 
+const char* sshd_mac_last_error(void) { return S.last_error; }
+
+/* configured to serve: autostart on and a password or key set */
+int sshd_mac_wants_server(void) { return cfg.autostart && (cfg.have_pw || cfg.nkeys > 0); }
+
+void sshd_mac_activity(int level, const char* text)
+{
+	act_add(level >= 2 ? K_FAIL : level == 1 ? K_WARN : K_INFO, 0, text);
+}
+
 int sshd_mac_active(void) { return S.conn != NULL || S.closed_pending; }
 
 /* session_teardown(): a session is going away. For the login's own
