@@ -2915,6 +2915,13 @@ int main(int argc, char** argv)
 			if (windows[i].in_use)
 				close_window_by(i, deadline);
 		}
+		/* sessions without a window (a headless ssh exec): stop their
+		   workers too, so no thread runs on after quit */
+		for (i = 0; i < MAX_SESSIONS; i++)
+		{
+			if (sessions[i].in_use)
+				session_teardown_by(i, deadline);
+		}
 	}
 
 	if (g_scroll_action_upp != NULL)
