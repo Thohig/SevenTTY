@@ -132,7 +132,8 @@ Do NOT modify files inside these submodule directories.
 | `console.c` | ~2300 | Terminal drawing (color + fast mode), symbol font, 256-color/RGB, font metrics, scrollback, cursor, mouse selection, tab bar |
 | `console.h` | ~42 | Console function prototypes (incl. `output_callback`) |
 | `shell.c` | ~15500 | Local shell (and `printf_s`, shared with the daemon): many commands (ls, cd, cat, cp, mv, rm, mkdir, ps, free, df, etc.), wildcards, `;`/`&&`/`\|\|` lists, tab completion, history, FTP client, wget/scp file transfer, test-bench commands (peek/poke, pcicfg, rlist, osa, ...) |
-| `sshd_mac.c` | ~3700 | sshd on Mac OS: Open Transport listener, server thread, session tab, `sshd` command, prefs/keys, setup block (`--first`), relay link, handover, activity tab; daemon detection (`sshd_daemon_present`, `files_owned`) and, under `SSHD_DAEMON`, the daemon's paths (no tabs, boot retries) |
+| `sshd_mac.c` | ~4100 | sshd on Mac OS: Open Transport listener, server thread, session tab, `sshd` command, prefs/keys, setup block (`--first`), relay link, handover, activity tab; daemon detection (`sshd_daemon_present`, `files_owned`), the terminal's view of a daemon (status file, activity tail, `ae_has_server`) and, under `SSHD_DAEMON`, the daemon's paths (no tabs, boot retries, status file, `terminals_yield`, old alias) |
+| `act_file.c`, `act_file.h` | ~150, ~50 | The activity file's line format, summaries (`act_summarize`) and day filter (`act_day_lines`) on a memory buffer; no Toolbox calls, host test `tools/test_act_file.c`. The file access stays in `sshd_mac.c` |
 | `daemon_main.c` | ~220 | SevenTTYd only: `main()` (InitGraf only, Apple event handlers, Gestalt checks), the event loop, `daemon_note()` (Notification Manager) |
 | `daemon_stubs.c`, `daemon.h` | ~170 | SevenTTYd only: what the shared sources take from `app.c` and `console.c`, without windows (`windows[]`, `prefs` defaults, NULL/-1/no-op window functions, dialogs returning 0, `printf_i` to the sshd log) |
 | `daemon.r` | ~70 | SevenTTYd resources: SIZE onlyBackground, vers, signature and bundle for creator `S7sd`; no menus or dialogs |
@@ -164,7 +165,7 @@ Do NOT modify files inside these submodule directories.
 | `tools/check_daemon_link.sh` | ~65 | After each SevenTTYd link (CMake POST_BUILD): exit status 1 if the linked xcoff holds Dialog, Window, Menu, TextEdit or font glue, Standard File or Navigation Services; prints the stub surface. CI tests it with a stand-in nm |
 | `tools/check_host_paths.sh` | ~45 | Exit status 1 if a file holds a home folder path of the build host; `--allow tools/host_paths_allow.txt` accepts the toolchain's newlib paths |
 | `tools/setup_block.py` | ~330 | Writes a setup block into a copy of a MacBinary build; receives the first-install hello (Python 3, stdlib). Its block format must match `apply_setup()` in `sshd_mac.c`; tests in `tools/test_setup_block.py` |
-| `.github/workflows/host-tests.yml` | ~125 | CI: the host tests below plus the parser and line prompt tests in `tools/` (the run log also with `SSHD_DAEMON`), the dialog and link check scripts, on every push |
+| `.github/workflows/host-tests.yml` | ~130 | CI: the host tests below plus the parser, line prompt and activity file tests in `tools/` (the run log also with `SSHD_DAEMON`), the dialog and link check scripts, on every push |
 | `tools/relay.py` | ~230 | Relay server for `sshd relay` (Python 3, asyncio); its protocol must match `relay_poll()` in `sshd_mac.c` |
 | `SSHD.md` | | User documentation for sshd and the relay. Update it with any change to `sshd` commands or the relay |
 | `MACTEST.md` | | Checklist of tests on a real Mac, per milestone: steps and expected results only, no results or machine details |
@@ -222,7 +223,19 @@ Do NOT modify files inside these submodule directories.
   reboot case while the daemon has no startup item), and takes sshd back
   when the marker is deleted. A handover to the daemon is taken back
   unless a daemon process runs (`handover_poll`). Both
-  programs share the other sshd files (creator `SSH7`). New code in the
+  programs share the other sshd files (creator `SSH7`). The daemon writes
+  its title status to `Preferences:SevenTTY sshd status` (empty at launch
+  and quit); a terminal under a daemon reads it once a second when length
+  or date changed (`ext_status_poll`) and shows it while it has no status
+  of its own (`titles_refresh`). It also follows the activity file
+  (`act_tail`, `tail_pos`): new whole lines from the daemon go into its
+  activity tab and count as remote work; its own lines are written to the
+  tab directly and `act_append` moves `tail_pos` past them. The `[since
+  ...]` summary starts at launch (`away_reset`). Settings are changed in
+  the daemon through `ssh` to 127.0.0.1 (DAEMON.md step 6 reduced). The
+  daemon's startup alias is `SevenTTY sshd daemon` with creator `S7sd`;
+  with `DAEMON_STARTITEM` 1 it replaces the old `SevenTTY sshd` alias
+  (`legacy_alias`, by Finder info, never resolved) after its probation. New code in the
   shared sources must not call windows, menus or dialogs in daemon paths:
   `tools/check_daemon_link.sh` fails the build if such glue is linked.
 - One login at a time. `serve_connection()` runs on the listener's thread, so
@@ -251,6 +264,17 @@ Do NOT modify files inside these submodule directories.
   quit once it is reachable (relay link up if one is on). If nobody takes
   over within s (120) the old copy quits the others and restarts its server
   and startup item (`handover_poll`, called first in `sshd_mac_idle`).
+  "Others" is `other_copies()` = `copies_of(creator, background, ...)`:
+  the daemon only sees background-only daemons, the terminal only
+  terminals. The daemon retries a busy port 180 s while another daemon or
+  a terminal runs (`BIND_TRIES_HANDOVER`). After a takeover it sends
+  `S7sd`/`yild` to each terminal with a 3 s reply wait
+  (`terminals_yield`): a current terminal ends its standby at once
+  (`ae_has_server`, `yield_to_daemon`; it quits if its last window is
+  hidden, `app_window_hidden`); one without the handler
+  (errAEEventNotHandled) is older and gets a quit, only at the daemon's
+  first launch (no marker yet) with no other daemon running
+  (`legacy_quit_ok`). Quit events are never filtered by sender.
   A copy launched while another copy runs (`other_copies(0)` in
   `sshd_mac_init`) does not repoint the startup item at launch
   (`S.alias_pending`): `alias_poll()` does it after the first authenticated
@@ -299,7 +323,9 @@ Do NOT modify files inside these submodule directories.
   `seed` line for the first launch.
 
 Host tests (run from `sshd-core/`, see `sshd-core/README.md`; CI runs the
-first three on every push, with `-fno-sanitize-recover=all`):
+first three on every push, with `-fno-sanitize-recover=all`; the tests in
+`tools/`, such as `tools/test_act_file.c`, are run from the top folder as
+`.github/workflows/host-tests.yml` shows):
 
 ```bash
 cc -g -fsanitize=address,undefined -o /tmp/test_hardening test_hardening.c sshd.c sha256.c monocypher.c monocypher-ed25519.c && /tmp/test_hardening
