@@ -1,7 +1,8 @@
 # Plan: sshd as a background-only application
 
-Status: plan only. Nothing below is built yet. The terminal-side fix for
-Ctrl-D (step 1) is done.
+Status: step 1 (remote hazards in the current app) is done in code and
+waits for its test on a Mac (MACTEST.md, M1 and M2). Steps 2 to 8 are not
+built yet.
 
 ## Goal
 
@@ -44,21 +45,24 @@ close to headless; the work is elsewhere.
 - **Input.** `shell_input()` takes Mac key codes, both from `app.c`
   (keyDown) and from `sshd_mac.c` (decoded client keys). Line editing,
   history and completion only write VT escapes.
-- **Nested key loops.** `shell_confirm()` (`rm -i`) and
-  `shell_more_prompt()` call `WaitNextEvent(everyEvent, ...)`, handle
-  update events with `find_window_context()`/`draw_screen()`, and drop
-  every other event, including the quit Apple event.
+- **Nested key loops.** `shell_confirm()` (`rm -i`), `shell_more_prompt()`
+  and `shell_read_line()` wait in `shell_wait_event()`: it handles update
+  events with `find_window_context()`/`draw_screen()`, acts on the quit
+  Apple event, leaves on `exit_requested` or a lost client, and drops
+  keys typed at the Mac for remote sessions (fixed in step 1).
 - **Session and window lifecycle.** `exit`, `quit` and Ctrl-D close tabs or
   windows or set `exit_requested` (`shell_close_tab()`); `cmd_ssh` and
   friends call `new_session()`; `shell_paged_write()` reads the window
   height.
-- **Dialogs.** `scp_auth_prompt()`, `password_dialog()` (ftp, scp),
-  `key_dialog()` and the known-hosts dialog in `net.c`
-  (`GetNewDialog(DLOG_NEW_HOST)`). In a background-only app without DLOG
-  resources these crash the Mac.
+- **Dialogs.** All in `app.c`: `password_dialog()` (ftp, scp),
+  `key_dialog()`, `scp_auth_dialog()` and `new_host_dialog()`. Remote
+  sessions never reach them: scp, ftp and known hosts ask the client
+  through `shell_read_line()` (step 1). In a background-only app without
+  DLOG resources they would crash the Mac, so the daemon stubs them.
 - **`net.c` and `telnet.c`** call `window_for_session()`,
-  `draw_tab_bar()`, `save_prefs()`, `active_session_global()`,
-  `ButtonFrameProc` and read `prefs`. `nc` inline output and console
+  `draw_tab_bar()`, `save_prefs()`, `active_session_global()` and
+  `new_host_dialog()`, and read `prefs` (`ButtonFrameProc` moved to
+  `app.c` with the known-hosts dialog). `nc` inline output and console
   `printf_s` go through `shell_term_out()`, so they reach an ssh client
   (fixed in step 1).
 - **`sshd_mac.c`** is mostly UI-free (server thread, OT listener, engine
@@ -78,13 +82,20 @@ Interfaces) and a test on a Mac before the next one starts.
 1. **Fix remote hazards in the current app.** Each is a defect today.
    - [x] Ctrl-D on the last tab quit SevenTTY, and with it sshd. It now
      goes through `shell_close_tab()`, like `exit`.
-   - [ ] Remote sessions never reach a Dialog Manager call. scp, ftp and
+   - [x] Remote sessions never reach a Dialog Manager call. scp, ftp and
      known hosts get a no-echo prompt over `sshd_mac_getkey()` instead
-     (scp has no `-p`/`-i` options).
-   - [ ] Nested key loops act on the quit Apple event (set
+     (scp has no `-p`/`-i` options): `shell_read_line()` with
+     `lineprompt.c`, which needs the client's pty (`ssh -t` for a command
+     line) and reads from the scp worker thread for known hosts
+     (`key_reader`). The dialogs moved into `app.c`.
+   - [x] Nested key loops act on the quit Apple event (set
      `exit_requested` and return "no") and leave when `exit_requested` is
      set. They wait with `WaitNextEvent`, never with only
      `YieldToAnyThread`, which would starve every other process.
+     `shell_wait_event()` peeks at the high-level queue with `EventAvail`
+     and takes and dispatches only a quit; other high-level events stay
+     queued for the main loop. Remote prompts ignore the Mac's keyboard,
+     and `help` pages by the client's height.
    - [x] `nc` inline output goes through `term_write()` (mind the redirect
      file: `nc_raw_read()` already writes it). Done with
      `shell_term_out()`, which console `printf_s` uses as well; the
@@ -98,9 +109,11 @@ Interfaces) and a test on a Mac before the next one starts.
    - [x] `launch_app` accepts `appe` as well as `APPL`. So do `open`,
      `run`, `which`, `ls` (bold green) and launching by typing a path
      (`is_app_type()` in `shell.c`).
-   - [ ] A CI check (grep) fails if daemon sources call `GetNewDialog`,
+   - [x] A CI check (grep) fails if daemon sources call `GetNewDialog`,
      `ModalDialog`, `InitDialogs`, `TEInit`, `Alert` or `StopAlert`. The
      linker cannot catch these: they resolve against InterfaceLib.
+     `tools/check_no_dialogs.sh` on `tools/daemon_sources.txt`; the list
+     must grow with every file the daemon links.
 
 2. **Headless sessions for `exec`** in the current app: a session with no
    vterm and no tab. This tests the headless path on real hardware long
@@ -134,9 +147,10 @@ Interfaces) and a test on a Mac before the next one starts.
      it) and stub the GUI functions: `window_for_session`,
      `find_window_context`, `draw_screen`, `draw_tab_bar`,
      `close_session`, `close_window`, `hide_window_of_session`,
-     `new_session`, `password_dialog`, `key_dialog`, `save_prefs` (a no-op
+     `new_session`, `password_dialog`, `key_dialog`, `scp_auth_dialog`,
+     `new_host_dialog` (all returning 0, cancel), `save_prefs` (a no-op
      that never writes the terminal's preferences file),
-     `active_session_global`, `ButtonFrameProc`, `set_window_title`,
+     `active_session_global`, `set_window_title`,
      `console_mark_full_dirty`, and a `prefs` global with defaults for
      `terminal_string` and `prompt_color`.
 
