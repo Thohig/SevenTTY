@@ -4,7 +4,7 @@ name: host tests
 # and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer),
 # the password hashes, the run log and MacBinary parsers, and the prompt
 # line editor; and checks that the daemon's sources call no dialogs. The
-# Mac application itself needs Retro68 and is not built here.
+# Mac applications (SevenTTY, SevenTTYd) need Retro68 and are not built here.
 
 on:
   push:
@@ -50,6 +50,10 @@ jobs:
           cc -g -fsanitize=address,undefined -fno-sanitize-recover=all \
             -DRUNLOG_HOST_TEST -o test_runlog tools/test_runlog.c runlog.c
           ./test_runlog
+          # the background sshd's build of the same file
+          cc -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DRUNLOG_HOST_TEST -DSSHD_DAEMON -o test_runlog_d tools/test_runlog.c runlog.c
+          ./test_runlog_d
       - name: MacBinary round trip
         run: |
           F="-g -fsanitize=address,undefined -fno-sanitize-recover=all"
@@ -100,6 +104,19 @@ jobs:
           printf '/* StopAlert is not called */\ny = MyAlertBox(1);\n' > nodialog.c
           printf 'nodialog.c\n' > nodialog_list.txt
           sh tools/check_no_dialogs.sh nodialog_list.txt
+      - name: Daemon link check
+        # the real check needs the linked SevenTTYd.xcoff; here a stand-in
+        # nm prints a symbol list, to test the script itself
+        run: |
+          sh -n tools/check_daemon_link.sh
+          printf '#!/bin/sh\ncat syms.txt\n' > fake_nm && chmod +x fake_nm
+          : > fake.xcoff
+          printf '00001000 T .InitGraf\n00001010 t .StopAlert\n00001020 T .MyAlert\n' > syms.txt
+          sh tools/check_daemon_link.sh fake.xcoff ./fake_nm
+          printf '00001000 T .InitGraf\n00001010 T .StopAlert\n' > syms.txt
+          if sh tools/check_daemon_link.sh fake.xcoff ./fake_nm; then exit 1; fi
+          # no file given: a usage error, not a pass
+          if sh tools/check_daemon_link.sh fake.xcoff; then exit 1; fi
       - name: Setup block tool
         # uses the MacBinary test programs built in the round trip step
         run: python3 -I tools/test_setup_block.py ./test_macbin_encode ./test_macbinary
