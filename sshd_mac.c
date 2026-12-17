@@ -251,6 +251,10 @@ static int pref_info(const char* name, long* len, unsigned long* mdat)
    files_owned).  "sshd daemon forget" deletes it. */
 #define DAEMON_MARK_FILE "SevenTTY sshd daemon"
 
+/* the terminal's creator: the files the sshd code creates carry it, and
+   an old SevenTTY with its own server runs with it */
+#define TERMINAL_CREATOR 'SSH7'
+
 int sshd_daemon_present(void)
 {
 	ProcessSerialNumber psn;
@@ -587,6 +591,8 @@ static void save_seed_owned(void)
 
 #define BIND_TRIES        30    /* s; a handover must finish within this */
 #define BIND_TRIES_DAEMON 120
+#define BIND_TRIES_HANDOVER 180 /* daemon, while another copy runs: its
+                                   handover default (120 s) and a minute */
 
 static struct
 {
@@ -1955,6 +1961,9 @@ static int make_hostkey(void)
 	return 1;
 }
 
+static int other_copies(int ask_quit);
+static int copies_of(OSType sig, int background, int ask_quit);
+
 static int server_start(void)
 {
 	OSErr err;
@@ -1975,8 +1984,14 @@ static int server_start(void)
 		sshd_log("generating host key");
 		if (!make_hostkey()) { set_error("could not save host key"); return 0; }
 	}
-	sshd_log("starting server (port %u, %d keys, password %s)", (unsigned)cfg.port,
-	         cfg.nkeys, cfg.have_pw ? "set" : "none");
+#ifdef SSHD_DAEMON
+	/* another daemon or a terminal (an old one with its own server) runs:
+	   it may hold port 22 until its "sshd handover" login ends */
+	S.bind_tries = other_copies(0) > 0 || copies_of(TERMINAL_CREATOR, 0, 0) > 0
+	               ? BIND_TRIES_HANDOVER : BIND_TRIES_DAEMON;
+#endif
+	sshd_log("starting server (port %u, %d keys, password %s, port retries %d s)", (unsigned)cfg.port,
+	         cfg.nkeys, cfg.have_pw ? "set" : "none", S.bind_tries);
 	S.stop = 0;
 	S.running = 1;
 	err = NewThread(kCooperativeThread, server_thread, NULL, THREAD_STACK,
@@ -2597,19 +2612,17 @@ static void status_poll(void)
 static int startitem_exists(void);
 static OSErr startitem_create(void);
 
-/* other running copies of SevenTTY (same creator); ask_quit: send them
-   a quit Apple event.  Returns how many there are. */
-static int other_copies(int ask_quit)
+/* other running processes with creator sig, either background-only ones
+   (background 1) or ones with a user interface (0), not this one;
+   ask_quit: send them a quit Apple event.  Returns how many there are. */
+static int copies_of(OSType sig, int background, int ask_quit)
 {
 	ProcessSerialNumber psn, me;
-	ProcessInfoRec info, mine;
+	ProcessInfoRec info;
 	Boolean same;
 	int n = 0;
 
 	MacGetCurrentProcess(&me);
-	memset(&mine, 0, sizeof(mine));
-	mine.processInfoLength = sizeof(mine);
-	if (GetProcessInformation(&me, &mine) != noErr) return 0;
 	psn.highLongOfPSN = 0;
 	psn.lowLongOfPSN = kNoProcess;
 	while (GetNextProcess(&psn) == noErr)
@@ -2617,7 +2630,8 @@ static int other_copies(int ask_quit)
 		memset(&info, 0, sizeof(info));
 		info.processInfoLength = sizeof(info);
 		if (GetProcessInformation(&psn, &info) != noErr) continue;
-		if (info.processSignature != mine.processSignature) continue;
+		if (info.processSignature != sig) continue;
+		if (((info.processMode & modeOnlyBackground) != 0) != (background != 0)) continue;
 		if (SameProcess(&psn, &me, &same) == noErr && same) continue;
 		n++;
 		if (ask_quit)
@@ -2637,6 +2651,14 @@ static int other_copies(int ask_quit)
 		}
 	}
 	return n;
+}
+
+/* other running copies of this program: in the daemon only background
+   copies (DAEMON.md step 7: a handover never quits a terminal, even if
+   the two ever shared a creator), in the terminal only terminals */
+static int other_copies(int ask_quit)
+{
+	return copies_of(daemon_self() ? DAEMON_CREATOR : TERMINAL_CREATOR, daemon_self(), ask_quit);
 }
 
 static void standby_begin(long secs)
