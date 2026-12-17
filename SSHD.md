@@ -289,13 +289,31 @@ daemon writes the marker file `SevenTTY sshd daemon` in the Preferences
 folder. While a daemon runs or the marker exists, the terminal does not
 trim the log or the activity file, apply a setup block, touch its startup
 item or save the seed at logout and quit, and it does not start its
-server at launch. While the
-daemon runs, `sshd` commands in the terminal that change settings are
-refused: log in to the daemon and type them there (`ssh mac@127.0.0.1` from
-the terminal's own ssh client should do; loopback is not tested on Mac OS 9
-yet). `status`, `keys`, `hostkey`, `log`, `activity`, `stop` and `quit`
-work. With the daemon installed but not running, the terminal may change the
-settings, for example to fix a daemon that cannot start.
+server at launch.
+
+**Changing settings while it runs.** While the daemon runs, `sshd`
+commands in the terminal that change settings are refused, with a hint:
+the daemon may write the same files at any time. `status`, `keys`,
+`hostkey`, `log`, `activity`, `daemon`, `stop` and `quit` work. To change
+settings, log in to the daemon from the terminal's own ssh client and type
+the command there:
+
+```
+ssh mac@127.0.0.1
+sshd addkey ssh-ed25519 AAAA... laptop
+exit
+```
+
+(the user name from `sshd status`; the password or a key, as from any
+other computer). This goes through Open Transport's loopback and has not
+been tried on Mac OS 9 yet (MACTEST.md M4.4 step 10). Such a login is an
+ssh login like any other: `sshd hw` cannot be changed in it, and the one
+login slot is taken while it lasts. For `sshd hw`, or if loopback does not
+work: quit the daemon (`quit S7sd`), change the setting in the terminal
+(allowed while the daemon is installed but not running, also to fix a
+daemon that cannot start), and open the daemon again. A protocol of Apple
+events between terminal and daemon (DAEMON.md step 6) is left until
+loopback proves unusable.
 
 **When the daemon does not run.** A running terminal checks every 2
 seconds. If the daemon is installed (marker) but no daemon has run for 3
