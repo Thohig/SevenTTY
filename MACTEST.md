@@ -735,3 +735,124 @@ during a wget. Write down the lowest free and largest block of each.
 1. [ ] At least 300 KB free at the worst point, with VM off.
 2. [ ] If not: the partition in `constants.r` (`DAEMON_*_PARTITION`) needs
        to grow; if far more is free, it can shrink.
+
+## M5: status, handover, migration and activity with the background sshd
+
+Both programs from one build, as in M4. These tests need M4.4 (the
+daemon's first run) to have passed. Keep `SevenTTY-good` on the Mac and
+the backup of the settings in `sshd-backup`.
+
+### M5.1 status file and window titles
+
+With the daemon running, a relay set up and a SevenTTY open at the Mac:
+
+1. [ ] Within 1–2 s of the relay link coming up, the SevenTTY window
+       titles end with `relay connected`.
+2. [ ] Log in over the LAN: the titles change to `ssh login from <your
+       address>`. Log out: back to `relay connected`.
+3. [ ] A relay login: the menu bar icon blinks (from the daemon), and the
+       titles say `ssh login via relay`.
+4. [ ] `quit S7sd`: within about a second the suffix disappears. `cat` of
+       `SevenTTY sshd status` in the Preferences folder (in SevenTTY) is
+       empty.
+5. [ ] Open the daemon again: the titles come back after the relay link
+       is up.
+
+### M5.2 settings through ssh to 127.0.0.1
+
+1. [ ] With the daemon running, `sshd user x` in SevenTTY is refused with
+       the hint `ssh mac@127.0.0.1`.
+2. [ ] In SevenTTY: `ssh mac@127.0.0.1` (the user from `sshd status`).
+       Write down whether it connects (Open Transport loopback). If it
+       does: `sshd addkey ssh-ed25519 AAAA... test` there, `sshd keys`
+       lists it, `sshd delkey <n>` removes it; `sshd hw on` there is
+       refused (`only at the Mac`). Log out.
+3. [ ] If loopback does not work: `quit S7sd`, `sshd addkey ...` in
+       SevenTTY works, open the daemon, and a login with that key works.
+
+### M5.3 handover between two daemons
+
+1. [ ] Daemon A (`SevenTTYd`) runs. `ssh mac 'unbin - SevenTTYd-B' <
+       build-ppc/SevenTTYd.bin`, then `ssh mac 'sshd handover; open
+       SevenTTYd-B'`. Within about a minute `ssh mac 'sshd status'` names
+       `SevenTTYd-B`; `ps` no longer lists A. B's sshd log line `starting
+       server` says `port retries 180 s` (a SevenTTY or A was running).
+2. [ ] A SevenTTY open at the Mac during step 1 keeps running and its
+       windows: a handover between daemons never quits a terminal.
+3. [ ] Failure case: from B, `ssh mac 'sshd handover'` and do not open
+       any new copy. After 120 s B takes the server back (sshd log:
+       `taking the server back`), and a login works again.
+4. [ ] Through the relay: the same as step 1 with the relay login
+       (`unbin - SevenTTYd-C`). B quits only once C's relay link is up;
+       `sshd activity` has `handover: took over from the older copy`.
+5. [ ] Boot (once the daemon has a startup item): the start-up retries
+       and the 180 s bind window do not add up to more than about 3
+       minutes before a login works.
+
+### M5.4 moving from SevenTTY's own server to the daemon
+
+Start each case from a SevenTTY that serves sshd, with the daemon not
+running and its marker deleted (`sshd daemon forget`; in case A from an
+older SevenTTY, the marker was never there). The move is the two lines
+of SSHD.md, "Moving to it" (`sshd handover 300; open SevenTTYd`).
+
+A. [ ] An older SevenTTY (v1.2.1-sshd or a test build before M5) with its
+       startup item on:
+       - within about a minute after the daemon binds, the old SevenTTY
+         quits (sshd log of the daemon: `asked the older SevenTTY to
+         quit`);
+       - `ssh mac` uses the same host key (no `known_hosts` warning), the
+         password and the keys work, the relay is up;
+       - Startup Items still holds `SevenTTY sshd` (the daemon makes no
+         alias of its own yet), and the daemon's `sshd status` names it.
+B. [ ] A SevenTTY of this version, opened by hand (a window shown): right
+       after the daemon binds, its sshd log says `the background sshd
+       took over; not taking it back`, and it keeps running with its
+       windows. Its `sshd status` shows `background sshd: running`.
+C. [ ] A SevenTTY of this version whose last window was closed while it
+       served (window hidden): after the move it quits by itself (sshd
+       log: `no window is shown, SevenTTY quits`).
+D. [ ] Second launch of the daemon (marker present) with an older
+       SevenTTY open by hand: the daemon sends it no quit; the older
+       SevenTTY keeps running (it fails to bind port 22 after its 30 s,
+       `last error` in its status) and does not take the server.
+E. [ ] [at the Mac] Restart: the old alias starts SevenTTY, which serves
+       after 3 minutes (no daemon runs); `open SevenTTYd` then moves the
+       server to the daemon as in M4.4 step 2b.
+F. [ ] Only once `DAEMON_STARTITEM` is 1 (a later build): after the
+       move and one login, Startup Items holds only `SevenTTY sshd
+       daemon`, Get Info shows it points at the daemon, and a restart
+       starts only the daemon. An older SevenTTY that runs `sshd
+       startitem on` afterwards brings `SevenTTY sshd` back: the
+       daemon's `sshd status` warns about it, and `sshd startitem on` in
+       the daemon removes it.
+
+### M5.5 activity summaries after the move to act_file.c
+
+1. [ ] Before installing this build, save `ssh mac 'sshd activity'` and
+       `ssh mac 'sshd activity summary'` (and the same for yesterday's
+       date) to files. After the install, the same commands give the
+       same output for the same days (lines added since then aside).
+2. [ ] The activity tab of a SevenTTY that serves sshd itself still opens
+       on the first new line, with `--- today so far: ... ---`.
+
+### M5.6 the activity tab follows the daemon's file
+
+Daemon running, a SevenTTY open at the Mac:
+
+1. [ ] `ssh mac 'sshd note -ok test'`: within 1–2 s a bold green line
+       appears in the SevenTTY's `sshd activity` tab (the tab opens if it
+       was not open).
+2. [ ] Run `ssh mac ls` five times, wait 10 s, then press a key at an
+       empty prompt in a local tab: a line `[since HH:MM over ssh: ...
+       commands ...]` appears above the prompt. Quit and open SevenTTY,
+       press a key: no `[since ...]` line for work from before the launch.
+3. [ ] A relay login with no key typed at the Mac for a minute: the
+       activity tab comes to the front. Type a key, log in through the
+       relay again: it does not jump.
+4. [ ] Trim: make the activity file larger than 128 KB (for example
+       many `sshd note` lines in a loop), then quit and open the daemon:
+       the tab shows `--- activity file trimmed ---` and today's lines,
+       without garbage.
+5. [ ] The terminal's own lines (`sshd note x` typed in a local tab)
+       appear once, not twice.
