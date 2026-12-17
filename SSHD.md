@@ -10,8 +10,10 @@ developing and testing classic Mac software from a modern computer.
 > outside review, and Mac OS 9 has no memory protection. To reach a Mac from
 > elsewhere, use the relay (below), which keeps the Mac behind NAT.
 
-Tested on Mac OS 9.2.1 under QEMU (mac99) and on a Power Mac G4 with Mac OS
-9.2.2. PPC builds only.
+v1.2.0-sshd was tested on Mac OS 9.2.1 under QEMU (mac99) and on a G4 with
+Mac OS 9.2.2. The changes since (version 1.2.1: prompts over ssh, headless
+exec, the background sshd) have not run on a real Mac yet; MACTEST.md lists
+the tests. PPC builds only.
 
 ## Getting started
 
@@ -68,6 +70,11 @@ Copy `SevenTTY-setup.bin` to the Mac and launch it while `wait-hello` runs.
 The Mac shows the host key fingerprint on screen; compare it with the one
 `wait-hello` prints, since the hello itself is not authenticated. Then
 `ssh mac@<address>` works with your key.
+
+Write the block into `SevenTTY.bin`. In `SevenTTYd.bin` (the background
+sshd, below) it works too, but `--startitem` does nothing yet and no
+fingerprint is shown at the Mac: compare with the `host key` line of
+`sshd status` in a SevenTTY at the Mac (they share the host key file).
 
 Other options: `--password-off` (turn off password login), `--no-autostart`,
 `--key` more than once (up to 8 ed25519 keys). `setup_block.py show <file>`
@@ -192,7 +199,7 @@ an escape sequence and takes the next key, so use Ctrl-C. No answer within
 nothing else (other windows, new logins, the activity tab). A command line needs a terminal for that: `ssh -t mac@<address>
 'scp user@192.0.2.10:/etc/hosts h.txt'`; without `-t` scp refuses with
 `needs a terminal: use ssh -t` (status 1). Key login uses the key files set
-once at the Mac in File > Connect.
+once at the Mac in File > Connect (not in the background sshd, below).
 `ftp` asks for a password the same way (unless the user is `anonymous` or
 the `ftp://` URL carries one).
 A host that the Mac has not seen before shows its key fingerprint
@@ -283,8 +290,9 @@ What happens:
 
 - SevenTTY stops its server when you log out, and the daemon binds port
   22. While a SevenTTY runs it tries for 3 minutes (2 minutes otherwise).
-- Once the daemon is reachable (relay link up, if a relay is on), it tells
-  every running SevenTTY that it has the server. A SevenTTY of this
+- Once the daemon has taken port 22 over from the SevenTTY (its first try
+  to bind was refused) and is reachable (relay link up, if a relay is on),
+  it tells every running SevenTTY that it has the server. A SevenTTY of this
   version or later ends its handover wait at once and leaves the server,
   the settings and the startup item to the daemon. It keeps running, also
   with its last window hidden: the daemon has not served a login yet, and
@@ -295,20 +303,28 @@ What happens:
   would try to take the server back when its handover time is over (and
   fail, as the daemon holds port 22). At the daemon's first launch (no
   marker file yet) and when no other daemon runs, the daemon asks such a
-  SevenTTY to quit. That is every older SevenTTY that runs, also one
+  SevenTTY to quit, but only if it had to wait for the port. That is every older SevenTTY that runs, also one
   opened by hand at the Mac. At later launches it never quits a
   SevenTTY: quit an older one yourself (`quit SSH7` in a login to the
   daemon) within its handover time. A SevenTTY that does not answer
   within 3 seconds is left alone.
+- If port 22 was already free at the daemon's first try (the SevenTTY's
+  server stopped before the daemon came up), the daemon sends no message
+  and asks no SevenTTY to quit. A current SevenTTY then leaves the server
+  to the daemon when its handover time is over; quit an older one
+  yourself (`quit SSH7`) within its handover time.
 - Everything carries over, as the files are the same: host key (no new
   `known_hosts` entry on the client), password, keys, relay, seed and
   activity. The daemon keeps its own run log (`lastrun`).
 - Log in again: `sshd status` says `background sshd: this program`.
 
-If the daemon never became reachable within the handover time, a current
-SevenTTY takes the server back after all (not its startup item). If the
-daemon was reachable and quits or dies later, a current SevenTTY that is
-still open serves sshd again once no daemon has run for 3 minutes.
+When its handover time is over, a current SevenTTY looks only at whether a
+daemon process runs, not whether it is reachable. If none runs (it quit or
+crashed), the SevenTTY takes the server back (not its startup item). If one
+runs, the SevenTTY leaves the server to it even if the daemon never bound
+port 22 or brought up its relay link; it serves sshd again only once no
+daemon has run for 3 minutes. The same holds if the daemon quits or dies
+later.
 
 **Startup items.** The daemon makes no startup item yet. The old alias
 `SevenTTY sshd` stays in Startup Items and starts SevenTTY at boot, which
@@ -342,10 +358,12 @@ trim the log or the activity file, apply a setup block, touch its startup
 item or save the seed at logout and quit, and it does not start its
 server at launch.
 
-**Changing settings while it runs.** While the daemon runs, `sshd`
-commands in the terminal that change settings are refused, with a hint:
-the daemon may write the same files at any time. `status`, `keys`,
-`hostkey`, `log`, `activity`, `daemon`, `stop` and `quit` work. To change
+**Changing settings while it runs.** While the daemon runs, only these
+`sshd` commands work in the terminal: `status`, `keys`, `hostkey`,
+`activity`, `daemon`, `stop`, `quit`, and without arguments `log`, `relay`,
+`startitem` and `exec headless`. All others (also `start`, `handover`,
+`note` and `log on|off`) are refused, with a hint: the daemon may write the
+same files at any time. To change
 settings, log in to the daemon from the terminal's own ssh client and type
 the command there:
 
@@ -382,7 +400,10 @@ off until `sshd start`. To make the terminal the only server again, use
 both run without a tab (`sshd exec headless` does not matter there). It
 has no activity tab of its own: `sshd activity` prints the day. `lastrun`
 shows the daemon's own run log, `SevenTTY sshd run log`. `ssh` and
-`telnet` are refused, as in every ssh session.
+`telnet` are refused, as in every ssh session. `scp` to another computer
+logs in with a password only: the daemon does not read SevenTTY's
+preferences, so it has no key files and no File > Connect (`k` at the
+prompt is refused).
 
 **On the screen.** A SevenTTY that runs beside the daemon shows what the
 daemon does, as it did for its own server:
@@ -448,7 +469,9 @@ first launch: an older SevenTTY that runs then is asked to quit (see
 to it:
 
 1. Wait 2–3 minutes. If the new copy did not take over within the
-   handover time, the old one (daemon or SevenTTY) takes the server back.
+   handover time, an old daemon takes the server back. An old SevenTTY
+   takes it back only if no daemon runs any more; while one runs, even
+   one that is not reachable, it leaves the server to it (step 2 and 4).
 2. If a SevenTTY is open at the Mac (also one whose last window is
    hidden: a SevenTTY that handed the server to the daemon keeps
    running), it serves sshd itself once no daemon has run for 3 minutes
