@@ -1,9 +1,9 @@
 name: host tests
 
 # Runs the tests that build on Linux: the sshd engine (hardening checks
-# and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer)
-# and the run log and MacBinary parsers. The Mac application itself needs
-# Retro68 and is not built here.
+# and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer),
+# the password hashes, and the run log and MacBinary parsers. The Mac
+# application itself needs Retro68 and is not built here.
 
 on:
   push:
@@ -27,8 +27,15 @@ jobs:
           cc -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
             -o fuzz_sshd fuzz_sshd.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
           ./fuzz_sshd 20000
+      - name: Password hash
+        run: |
+          cc -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o test_pwhash test_pwhash.c pwhash.c monocypher.c
+          ./test_pwhash
       - name: Warnings
-        run: cc -Wall -Wextra -Werror -c sshd.c -o /dev/null
+        run: |
+          cc -Wall -Wextra -Werror -c sshd.c -o /dev/null
+          cc -Wall -Wextra -Werror -c pwhash.c -o /dev/null
 
   parsers:
     runs-on: ubuntu-latest
