@@ -56,7 +56,7 @@ Preparation, on a Mac running v1.2.0-sshd with a password and a key:
 - [ ] Keep a key login open in another window during the whole test.
 - [ ] The old copy has a startup item: `ssh mac 'sshd startitem on'`, then
       `ssh mac 'sshd status'` shows `startup item: on`. Without it, steps 1,
-      6 and 7 cannot show the M0.1 lines.
+      6 and 7 cannot show the startup item lines.
 
 Steps and expected results:
 1. [ ] Run the install line.
@@ -76,7 +76,7 @@ Steps and expected results:
        `pwhash argon2id 256 1 <32 hex> <64 hex>` line and no `password ` line.
 5. [ ] Quit and relaunch the new copy: the password still works, and the log
        shows no second conversion.
-6. [ ] Startup item (M0.1). Any login to the new copy moves the alias, so
+6. [ ] Startup item. Any login to the new copy moves the alias, so
        read it from the log afterwards: `ssh mac 'sshd log'` shows `another
        copy runs: the startup item moves here after the first login` before
        the first login, then `startup item now points at this copy`.
@@ -160,10 +160,9 @@ Ctrl-D:
        with status 0; SevenTTY keeps running and the Mac shows the tab it
        showed before.
 6. [ ] Over ssh, the End key: no logout.
-7. [ ] Only note what happens: log in over ssh, close the Mac's local tab at
-       the Mac so the login tab is the window's last, then Ctrl-D remotely.
-       Expected today: the window hides and the client stays connected
-       (fixed later). Kill the client on your side.
+7. [ ] Log in over ssh, close the Mac's local tab at the Mac so the login
+       tab is the window's last, then Ctrl-D remotely: the login ends with
+       status 0 and the window shows a fresh local tab (as M3.3 step 2).
 
 Argon2 timing, on the slowest G3 and on a G4:
 - [ ] 5 password logins
@@ -172,15 +171,15 @@ Argon2 timing, on the slowest G3 and on a G4:
       `time` with a key login.
 - [ ] Move the mouse during a check: the pointer does not stop for long.
 - [ ] `free` in a local tab before and during a login.
-- [ ] Record median and maximum per CPU class. Decision (plan M0.9): under
+- [ ] Record median and maximum per CPU class. Decision: under
       1 s, keep 256 KiB and 1 pass; over 1 s, or a stuttering pointer, or an
       `out of memory` line: lower the default.
 
 scp exit status [at the Mac] (an sshd on the host that the Mac can reach,
-e.g. at 192.0.2.10). Every scp first shows the auth dialog at the Mac: pick
-password or key and type the credentials there, also when the command came
-in over ssh. Run the commands in the local tab, or over ssh as
-`ssh mac 'scp ...; echo $?'` with someone at the Mac for the dialog.
+e.g. at 192.0.2.10). Run the commands in a local tab at the Mac: there
+every scp first shows the auth dialog; pick password or key and type the
+credentials there. Over ssh scp asks in your terminal instead and needs
+`ssh -t` (M2.6).
 - [ ] (a) `scp user@192.0.2.10:/etc/hosts hosts.txt`, then `echo $?`:
       prints 0.
 - [ ] (b) A file that does not exist on the host: 1.
@@ -194,8 +193,10 @@ in over ssh. Run the commands in the local tab, or over ssh as
 - [ ] (f) An address where nothing answers (e.g. 192.0.2.99): the connect
       fails, `echo $?` prints 1.
 - [ ] (g) Cancel in the auth dialog: `scp: cancelled`, `echo $?` prints 130.
-- [ ] (h) Over ssh: `ssh mac 'scp user@192.0.2.10:/x x && echo ok'` with a
-      wrong password at the dialog does not print `ok`.
+- [ ] (h) Over ssh: `ssh -t mac 'scp user@192.0.2.10:/x x && echo ok'`
+      with a wrong password at the `password:` prompt does not print `ok`.
+      Without `-t` it prints `scp: needs a terminal: use ssh -t` and the
+      status is 1.
 
 Activity lines:
 - [ ] After an ssh login and a few exec commands, press a key at the Mac:
@@ -247,8 +248,8 @@ python3 -c 'import socket;s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socke
 4. [ ] Local tab [at the Mac]: `nc 192.0.2.10 7778 > err.txt`, then
        `cat err.txt`: the `Connecting...` line is in the file once, and the
        tab did not show it.
-5. [ ] Over ssh: `ssh mac 'scp user@192.0.2.10:/etc/hosts h.txt'` with
-       someone at the Mac for the auth dialog: the client now also sees the
+5. [ ] Over ssh: `ssh -t mac 'scp user@192.0.2.10:/etc/hosts h.txt'`,
+       answering the prompts in the client: the client also sees the
        connection lines that net.c prints (e.g. `Connecting...`).
 
 ### M1.2 received data through shell_term_out
@@ -298,8 +299,8 @@ python3 -c 'import socket;s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socke
 ## M2: no dialogs in remote sessions
 
 Install the build with the install line. From here on, scp and ftp over ssh
-no longer show a dialog at the Mac: the scp steps of M0.13 that say so
-apply to the 1.2.1 build only. The host you test from is 192.0.2.10 in the
+no longer show a dialog at the Mac (M0.13 runs its scp steps in a local
+tab, where the dialog stays). The host you test from is 192.0.2.10 in the
 examples and runs an sshd you can log in to; `<user>` is your account there.
 Keep a copy of the Mac's `known_hosts` (Preferences folder) before M2.7.
 
@@ -579,9 +580,9 @@ status'` shows `exec: headless`. Recovery if exec breaks: `ssh -t mac`, then
 
 Both programs come from one build: `build-ppc/SevenTTY.bin` and
 `build-ppc/SevenTTYd.bin`. Do these tests on a Mac someone can reach,
-with `SevenTTY-good` on it. Before the first daemon run, in the terminal:
-`sshd startitem off` (so a restart cannot start a broken setup) and note
-`ssh mac free`. "Recovery" below is SSHD.md, "Background sshd", "Back to
+with `SevenTTY-good` on it. After M4.1 and before the first daemon run
+(M4.4), in the terminal: `sshd startitem off` (so a restart cannot start a
+broken setup) and note `ssh mac free`. "Recovery" below is SSHD.md, "Background sshd", "Back to
 the terminal".
 
 ### M4.1 the terminal with a daemon installed (terminal build only)
@@ -605,9 +606,9 @@ the terminal".
        activity files are not trimmed, the startup item is unchanged.
 5. [ ] [at the Mac] `sshd stop`, then wait 3 minutes: the server stays
        stopped. `sshd start` starts it.
-6. [ ] [at the Mac] Restart the Mac with the marker still there and the
-       terminal's startup item on (the reboot case: nothing launches a
-       daemon). After about 3 minutes an ssh login reaches the terminal.
+6. [ ] [at the Mac] `sshd startitem on` in the terminal (allowed: no
+       daemon runs), then restart the Mac with the marker still there (the
+       reboot case: nothing launches a daemon). After about 3 minutes an ssh login reaches the terminal.
 7. [ ] [at the Mac] `sshd daemon forget`: within 2 s the sshd log says
        sshd belongs to SevenTTY again; the server keeps running. Quit and
        open the terminal: it starts its server at once (autostart on), and
@@ -620,16 +621,21 @@ the terminal".
        new `ssh mac 'sshd status'` answers with `background sshd: this
        program`. No window, tab or menu appears at the Mac, and SevenTTYd
        is not in the Application menu. `ssh mac ps` lists it with `S7sd`.
-2. [ ] The terminal keeps running; after its 300 s its `sshd status` (at
-       the Mac) shows `stopped` and `background sshd: running`, and the
-       sshd log has `the background sshd has the server`. The startup
-       item still points where it did. `sshd user x` in the terminal is
+2. [ ] The terminal keeps running. Right after the daemon is reachable,
+       the terminal's sshd log says `handover: the background sshd took
+       over; not taking it back` (if that event did not arrive: `the
+       background sshd has the server` after the 300 s), and its `sshd
+       status` (at the Mac) shows `stopped` and `background sshd:
+       running`. The startup item still points where it did. `sshd user x` in the terminal is
        refused with the hint to log in.
-2a. [ ] The daemon gone during the standby: repeat step 1 with the daemon
-        quit (`quit S7sd` in the terminal) before the 300 s are over. When
-        they are over, the terminal takes the server back (sshd log:
-        `taking the server back`) and an ssh login reaches the terminal.
-        The startup item is unchanged (the marker is still there).
+2a. [ ] The daemon gone during the 300 s: repeat step 1, then `quit
+        S7sd` in the terminal before the 300 s are over. The terminal
+        ended its standby in step 2, so about 3 minutes after the quit it
+        serves (sshd log: `has not run for 3 minutes`), and an ssh login
+        reaches it. Only if step 2 showed no `took over` line does it take
+        the server back when the 300 s are over (sshd log: `taking the
+        server back`). The startup item is unchanged (the marker is still
+        there).
 2b. [ ] The daemon back: with the terminal serving after 2a and no login
         open, `open SevenTTYd` at the Mac. Within a few seconds the
         terminal stops its server (sshd log: `leaving the server to it`),
@@ -647,6 +653,17 @@ the terminal".
 5. [ ] `ssh mac 'wget http://192.0.2.10/big.bin x.bin'; echo $?` is 0;
        scp to and from the Mac from inside `ssh -t mac` asks for the
        password in the client.
+5a. [ ] scp in the daemon leaves the terminal's preferences alone. Before:
+        in the terminal at the Mac, `ls -l` in the Preferences folder;
+        note whether `SevenTTY Preferences` exists, and its size and date.
+        In `ssh -t mac` (a login to the daemon): `scp
+        <user>@192.0.2.10:/etc/hosts h.txt` (password), an upload `scp
+        h.txt <user>@192.0.2.10:/tmp`, one with a wrong password (status
+        1), Ctrl-C at `password:` (status 130), and `k` at `[P/k]`: `scp:
+        no key files set ...`, status 1, also when key files are set in
+        the terminal's File > Connect. Expected: no crash; the login and
+        the daemon keep running. `SevenTTY Preferences` has the same size
+        and date as before, or still does not exist. `rm h.txt`.
 6. [ ] Through the relay, if one is set up: a login works, and the menu
        bar icon blinks at the Mac during it.
 7. [ ] `sshd activity` prints today's lines, with the logins above;
@@ -695,7 +712,8 @@ the terminal".
 
 For these the daemon needs a Startup Items alias, which it does not make
 yet: make one by hand (Make Alias in the Finder, into Startup Items) and
-remove the terminal's alias.
+remove the terminal's alias. Afterwards remove the hand-made alias and run
+`sshd startitem on` in the terminal again, with the daemon not running.
 
 1. [ ] Unplug Ethernet, restart, plug it in after one minute: an ssh login
        works within about 10 s after the Mac has its address, and the
@@ -727,10 +745,14 @@ remove the terminal's alias.
 
 ### M4.9 partition
 
-With virtual memory off, then on, in a login to the daemon: `free` (1)
-idle, (2) while a second client logs in with a password (Argon2; it waits
-for the first login), (3) during `ssh mac 'unbin - big' < 2mb.bin`, (4)
-during a wget. Write down the lowest free and largest block of each.
+With virtual memory off, then on, and no other login open (there is one
+login slot, and `free` shows the daemon's own heap): (1) `ssh mac free`
+idle; (2) five password logins, `ssh -o PubkeyAuthentication=no -o
+PreferredAuthentications=password mac free`, then `ssh mac 'sshd log'`
+shows no `out of memory` line (the Argon2 area is 256 KiB); (3) `ssh mac
+'unbin - big; free' < 2mb.bin`; (4) `ssh mac 'wget
+http://192.0.2.10/big.bin x.bin; free; rm x.bin'`. Write down the lowest
+free and largest block of each.
 
 1. [ ] At least 300 KB free at the worst point, with VM off.
 2. [ ] If not: the partition in `constants.r` (`DAEMON_*_PARTITION`) needs
@@ -766,7 +788,7 @@ With the daemon running, a relay set up and a SevenTTY open at the Mac:
        Write down whether it connects (Open Transport loopback). If it
        does: `sshd addkey ssh-ed25519 AAAA... test` there, `sshd keys`
        lists it, `sshd delkey <n>` removes it; `sshd hw on` there is
-       refused (`only at the Mac`). Log out.
+       refused (`can only be changed at the Mac itself`). Log out.
 3. [ ] If loopback does not work: `quit S7sd`, `sshd addkey ...` in
        SevenTTY works, open the daemon, and a login with that key works.
 
@@ -791,13 +813,13 @@ With the daemon running, a relay set up and a SevenTTY open at the Mac:
 
 ### M5.4 moving from SevenTTY's own server to the daemon
 
-Start each case from a SevenTTY that serves sshd, with the daemon not
-running and its marker deleted (`sshd daemon forget`; in case A from an
+Unless the case says otherwise, start each case from a SevenTTY that
+serves sshd, with the daemon not running and its marker deleted (`sshd daemon forget`; in case A from an
 older SevenTTY, the marker was never there). The move is the two lines
 of SSHD.md, "Moving to it" (`sshd handover 300; open SevenTTYd`).
 
-A. [ ] An older SevenTTY (v1.2.1-sshd or a test build before M5) with its
-       startup item on:
+A. [ ] An older SevenTTY (v1.2.0-sshd, or a build from before commit
+       903a066, which has no `yild` handler) with its startup item on:
        - within about a minute after the daemon binds, the old SevenTTY
          quits (sshd log of the daemon: `asked the older SevenTTY to
          quit`);
@@ -816,11 +838,13 @@ C. [ ] A SevenTTY of this version whose last window was closed while it
        stays hidden. Then `quit S7sd`: after about 3 minutes the hidden
        SevenTTY serves sshd (`ssh mac 'sshd status'` answers from it).
        Open the daemon again to move back.
-D. [ ] Second launch of the daemon (marker present) with an older
-       SevenTTY open by hand: the daemon sends it no quit; the older
-       SevenTTY keeps running (it fails to bind port 22 after its 30 s,
-       `last error` in its status) and does not take the server.
-E. [ ] [at the Mac] Restart: the old alias starts SevenTTY, which serves
+D. [ ] With the daemon already serving (marker present, a second or later
+       launch), open an older SevenTTY by hand at the Mac: the daemon
+       sends it no quit; it keeps running, fails to bind port 22 after its
+       30 s (`last error` in its status) and does not take the server.
+E. [ ] [at the Mac] With the terminal's startup item on (`sshd startitem
+       on` in the terminal while no daemon runs): restart. The old alias
+       starts SevenTTY, which serves
        after 3 minutes (no daemon runs); `open SevenTTYd` then moves the
        server to the daemon as in M4.4 step 2b.
 F. [ ] Only once `DAEMON_STARTITEM` is 1 (a later build): after the
