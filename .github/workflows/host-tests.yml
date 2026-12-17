@@ -2,8 +2,9 @@ name: host tests
 
 # Runs the tests that build on Linux: the sshd engine (hardening checks
 # and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer),
-# the password hashes, and the run log and MacBinary parsers. The Mac
-# application itself needs Retro68 and is not built here.
+# the password hashes, the run log and MacBinary parsers, and the prompt
+# line editor. The Mac application itself needs Retro68 and is not built
+# here.
 
 on:
   push:
@@ -60,6 +61,12 @@ jobs:
           ./test_macbinary out.bin back
           cmp data.in back.data
           cmp rsrc.in back.rsrc
+      - name: Line prompt
+        run: |
+          cc -g -std=c89 -pedantic -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o test_lineprompt tools/test_lineprompt.c lineprompt.c
+          ./test_lineprompt
       - name: Setup block check
         run: |
           printf 'code' > clean.bin

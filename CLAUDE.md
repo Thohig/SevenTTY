@@ -155,7 +155,7 @@ Do NOT modify files inside these submodule directories.
 | `tools/check_no_setup_block.sh` | ~20 | Exit status 1 if a file carries a setup block |
 | `tools/check_host_paths.sh` | ~45 | Exit status 1 if a file holds a home folder path of the build host; `--allow tools/host_paths_allow.txt` accepts the toolchain's newlib paths |
 | `tools/setup_block.py` | ~330 | Writes a setup block into a copy of a MacBinary build; receives the first-install hello (Python 3, stdlib). Its block format must match `apply_setup()` in `sshd_mac.c`; tests in `tools/test_setup_block.py` |
-| `.github/workflows/host-tests.yml` | ~80 | CI: the host tests below plus the parser tests in `tools/`, on every push |
+| `.github/workflows/host-tests.yml` | ~80 | CI: the host tests below plus the parser and line prompt tests in `tools/`, on every push |
 | `tools/relay.py` | ~230 | Relay server for `sshd relay` (Python 3, asyncio); its protocol must match `relay_poll()` in `sshd_mac.c` |
 | `SSHD.md` | | User documentation for sshd and the relay. Update it with any change to `sshd` commands or the relay |
 | `MACTEST.md` | | Checklist of tests on a real Mac, per milestone: steps and expected results only, no results or machine details |
