@@ -224,6 +224,12 @@ Do NOT modify files inside these submodule directories.
   `sshd_mac_title_status()`, which `set_window_title()` in app.c appends to
   every window title, and a Notification Manager icon (an SICN built in
   code) that blinks in the menu bar during and 30 s after a relay login.
+- pty: `cb_on_pty` and `cb_on_resize` keep `S.has_pty`, `S.cols` and
+  `S.rows` (cleared per connection); `sshd_mac_has_tty()` and
+  `sshd_mac_rows()` give them to the shell (prompts need a pty, `help`
+  pages by the client's rows). A session's `key_reader` flag keeps
+  `sshd_mac_idle()` from delivering the client's keys, so a worker thread
+  can read them (`shell_read_line(..., SRL_WORKER, ...)`).
 - Rekeying: between our KEXINIT and our NEWKEYS the engine holds channel
   output (`kex_hold`) and sends it in `kex_resume`.
 - Output to the client: everything a session prints goes through
