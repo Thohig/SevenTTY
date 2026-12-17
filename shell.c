@@ -1526,6 +1526,53 @@ static int shell_remote_event(int idx, EventRecord* evt)
 	return 1;
 }
 
+/* an update event during a nested loop: redraw that window */
+static void shell_handle_update(EventRecord* evt)
+{
+	WindowPtr evtWin = (WindowPtr)evt->message;
+	struct window_context* ewc = find_window_context(evtWin);
+	if (ewc)
+	{
+		SetPort(evtWin);
+		BeginUpdate(evtWin);
+		draw_screen(ewc, &(evtWin->portRect));
+		EndUpdate(evtWin);
+	}
+}
+
+/* one turn of a nested key loop on the main thread (y/n, --more--,
+   shell_read_line). Returns 1 = a key in *evt, 0 = nothing yet,
+   -1 = leave now: quit was asked for, or the ssh client is gone.
+   Of the high-level events only the quit Apple event is taken from the
+   queue (EventAvail peeks at the head without removing it): ae_quit sets
+   exit_requested and the reply goes back, so the Finder's Shut Down does
+   not wait on us. Any other high-level event stays queued for the main
+   loop. Waits with WaitNextEvent, so other processes get time as well. */
+static int shell_wait_event(int idx, EventRecord* evt)
+{
+	EventRecord hl;
+
+	if (exit_requested) return -1;
+	if (shell_remote_gone(idx)) return -1;
+	if (shell_remote_event(idx, evt)) return 1;
+	if (EventAvail(highLevelEventMask, &hl) && hl.what == kHighLevelEvent &&
+	    (OSType)hl.message == kCoreEventClass &&
+	    (((unsigned long)(unsigned short)hl.where.v << 16) |
+	      (unsigned short)hl.where.h) == (unsigned long)kAEQuitApplication)
+	{
+		if (WaitNextEvent(highLevelEventMask, &hl, 0, NULL))
+			AEProcessAppleEvent(&hl);
+		return -1;
+	}
+	if (WaitNextEvent(everyEvent & ~highLevelEventMask, evt, 10, NULL))
+	{
+		if (evt->what == updateEvt) shell_handle_update(evt);
+		else if (evt->what == keyDown) return 1;
+	}
+	YieldToAnyThread();
+	return 0;
+}
+
 static int shell_confirm(int idx)
 {
 	EventRecord evt;
@@ -1533,94 +1580,68 @@ static int shell_confirm(int idx)
 
 	while (1)
 	{
-		if (shell_remote_gone(idx)) return 0;  /* client gone: answer no */
-		if (shell_remote_event(idx, &evt) || WaitNextEvent(everyEvent, &evt, 10, NULL))
+		int r = shell_wait_event(idx, &evt);
+		char c;
+		if (r < 0)
 		{
-			if (evt.what == keyDown)
+			/* quit asked for, or the client is gone: answer no */
+			vt_write(idx, "n\r\n");
+			return 0;
+		}
+		if (r == 0) continue;
+		c = evt.message & charCodeMask;
+		if (c == 13 || c == 3) /* Return or Enter */
+		{
+			if (answer == 'y') { vt_write(idx, "\r\n"); return 1; }
+			if (answer == 'n') { vt_write(idx, "\r\n"); return 0; }
+			/* no valid input yet, default to no */
+			vt_write(idx, "n\r\n");
+			return 0;
+		}
+		else if (c == 27) /* Escape = cancel */
+		{
+			vt_write(idx, "n\r\n");
+			return 0;
+		}
+		else if (c == 'y' || c == 'Y')
+		{
+			answer = 'y';
+			vt_write(idx, "y");
+		}
+		else if (c == 'n' || c == 'N')
+		{
+			answer = 'n';
+			vt_write(idx, "n");
+		}
+		else if (c == 8 || c == 127) /* backspace/delete */
+		{
+			if (answer)
 			{
-				char c = evt.message & charCodeMask;
-				if (c == 13 || c == 3) /* Return or Enter */
-				{
-					if (answer == 'y') { vt_write(idx, "\r\n"); return 1; }
-					if (answer == 'n') { vt_write(idx, "\r\n"); return 0; }
-					/* no valid input yet, default to no */
-					vt_write(idx, "n\r\n");
-					return 0;
-				}
-				else if (c == 27) /* Escape = cancel */
-				{
-					vt_write(idx, "n\r\n");
-					return 0;
-				}
-				else if (c == 'y' || c == 'Y')
-				{
-					answer = 'y';
-					vt_write(idx, "y");
-				}
-				else if (c == 'n' || c == 'N')
-				{
-					answer = 'n';
-					vt_write(idx, "n");
-				}
-				else if (c == 8 || c == 127) /* backspace/delete */
-				{
-					if (answer)
-					{
-						vt_write(idx, "\b \b");
-						answer = 0;
-					}
-				}
-			}
-			else if (evt.what == updateEvt)
-			{
-				WindowPtr evtWin = (WindowPtr)evt.message;
-				struct window_context* ewc = find_window_context(evtWin);
-				if (ewc)
-				{
-					SetPort(evtWin);
-					BeginUpdate(evtWin);
-					draw_screen(ewc, &(evtWin->portRect));
-					EndUpdate(evtWin);
-				}
+				vt_write(idx, "\b \b");
+				answer = 0;
 			}
 		}
-		YieldToAnyThread();
 	}
 }
 
-/* simple --more-- pager: returns 0 to continue, 1 if user quit (q/Esc) */
+/* simple --more-- pager: returns 0 to continue, 1 if user quit (q/Esc),
+   quit was asked for or the client is gone */
 static int shell_more_prompt(int idx)
 {
 	EventRecord evt;
 	vt_write(idx, "\033[7m--more--\033[0m");
 	while (1)
 	{
-		if (shell_remote_gone(idx)) return 1;  /* client gone: stop paging */
-		if (shell_remote_event(idx, &evt) || WaitNextEvent(everyEvent, &evt, 10, NULL))
-		{
-			if (evt.what == keyDown)
-			{
-				char c = evt.message & charCodeMask;
-				/* erase the --more-- prompt */
-				vt_write(idx, "\r\033[K");
-				if (c == 'q' || c == 'Q' || c == 27) /* q or Escape = quit */
-					return 1;
-				return 0; /* any other key = next page */
-			}
-			else if (evt.what == updateEvt)
-			{
-				WindowPtr evtWin = (WindowPtr)evt.message;
-				struct window_context* ewc = find_window_context(evtWin);
-				if (ewc)
-				{
-					SetPort(evtWin);
-					BeginUpdate(evtWin);
-					draw_screen(ewc, &(evtWin->portRect));
-					EndUpdate(evtWin);
-				}
-			}
-		}
-		YieldToAnyThread();
+		int r = shell_wait_event(idx, &evt);
+		char c;
+		if (r == 0) continue;
+		/* erase the --more-- prompt */
+		vt_write(idx, "\r\033[K");
+		if (r < 0) return 1;
+		c = evt.message & charCodeMask;
+		if (c == 'q' || c == 'Q' || c == 27) /* q or Escape = quit */
+			return 1;
+		return 0; /* any other key = next page */
 	}
 }
 
