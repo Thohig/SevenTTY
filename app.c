@@ -2883,10 +2883,15 @@ int safety_checks(void)
 
 int ssh_connect(int session_idx)
 {
-	struct session* s = &sessions[session_idx];
-	struct window_context* wc = window_for_session(session_idx);
+	struct session* s;
+	struct window_context* wc;
 	OSStatus err = noErr;
 	int ok = 1;
+
+	/* every caller passes a valid index; the guard states the contract */
+	if (session_idx < 0 || session_idx >= MAX_SESSIONS) return 0;
+	s = &sessions[session_idx];
+	wc = window_for_session(session_idx);
 
 	ok = safety_checks();
 
