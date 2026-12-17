@@ -121,9 +121,13 @@ work: `;`, `&&`, `||`. There are no pipes on the Mac side, but pipes on your
 side work as usual. `help` lists all commands. `exit` ends the command with
 the status of the command before it (`ls nosuch; exit` gives 1); in an
 interactive login, `exit` and Ctrl-D also return the last status to your
-ssh client. Ending a login (`exit`, Ctrl-D, or a lost connection) closes its
+ssh client; a login whose tab is closed at the Mac (Cmd-W, close box)
+returns 0. Ending a login (`exit`, Ctrl-D, or a lost connection) closes its
 tab; if it was the window's only tab, the window gets a new local shell tab
-instead, and a hidden window stays hidden.
+instead, and a hidden window stays hidden. SevenTTY and the server keep
+running. If there is no memory or free tab for the new tab, the window
+hides and takes no keys or clicks until the tab can be opened (it shows
+again by itself).
 
 With `sshd exec headless on` (saved in the settings; default off), a
 command line runs in the background instead: no tab opens or flashes at the

@@ -181,12 +181,18 @@ Do NOT modify files inside these submodule directories.
   settings line `exec-headless 1` (`sshd exec headless on`, default off),
   runs in a headless session (`open_exec_session`, `new_headless_session`:
   no window, vterm, scrollback, history or tab; output only to the client).
-  At quit `main()` tears down windowless sessions after the windows. `exit`, Ctrl-D and a lost connection end it with
-  `end_session()` (session.c): close the tab, or give a window's last tab a
-  fresh local tab (`window_end_session`, in another slot, so callers up the
-  stack of `exit` see the old slot free). `session_teardown()` calls
-  `shell_session_closed()` and `sshd_mac_session_closed()`; the latter sets
-  `S.ended`, which `sshd_mac_idle` acts on (it no longer polls `in_use`).
+  At quit `main()` tears down windowless sessions after the windows.
+- In any remote session (tab or headless), `exit`, Ctrl-D and a lost
+  connection end the session with `end_session()` (session.c): close the
+  tab, or give a window's last tab a fresh local tab (`window_end_session`).
+  The fresh tab never takes the old slot, so callers up the stack of
+  `exit` see it free; with no other slot or no memory the window hides,
+  takes no input, and the event loop retries (`fresh_tab_poll`).
+  `session_teardown()` calls `shell_session_closed()` and
+  `sshd_mac_session_closed()`; the latter sets `S.ended`, which
+  `sshd_mac_idle` acts on (it no longer polls `in_use`). The client gets
+  the last status after `exit`/Ctrl-D (`sshd_mac_shell_exit`), 0 when the
+  tab was closed at the Mac.
 - One login at a time. `serve_connection()` runs on the listener's thread, so
   its loop calls `busy_poll()`: a second caller waits up to 5 s (`BUSY_WAIT`)
   for the live login to end and is then served by `server_thread`; otherwise
