@@ -1140,6 +1140,11 @@ static void act_trim(void)
 /* terminal: bytes of the activity file shown so far while it follows the
    file for a background sshd (act_tail); -1 = not following */
 static long tail_pos = -1;
+/* the bytes of our own last append [own_from, own_to): the tail skips
+   lines that start there, even when it had not reached the end of the
+   file before the append (act_append) */
+static long own_from = -1, own_to = -1;
+#define ACT_OWN(off) ((off) >= own_from && (off) < own_to)
 #endif
 
 static void act_append(void)
@@ -1160,7 +1165,9 @@ static void act_append(void)
 	}
 #ifndef SSHD_DAEMON
 	/* our own lines go to the tab directly: the tail skips them */
-	if (tail_pos == eof) GetEOF(ref, &tail_pos);
+	own_from = eof;
+	if (GetEOF(ref, &own_to) != noErr) own_to = own_from;
+	if (tail_pos == eof) tail_pos = own_to;
 #endif
 	FSClose(ref);
 	FlushVol(NULL, spec.vRefNum);
@@ -1303,7 +1310,8 @@ static void act_front(void)
    (force: now) new whole lines go into the tab, which opens on the
    first.  A last line without its CR yet waits.  A file that shrank was
    trimmed (the daemon does that at launch): the tab shows today again.
-   A relay login brings the tab to the front, as for our own logins.
+   A relay login, logout or command line brings the tab to the front,
+   as for our own logins (commands come grouped, after GROUP_GAP).
    Lines written before the terminal followed the file are shown only
    when the tab opens. */
 #define TAIL_POLL  60L      /* ticks */
@@ -1328,6 +1336,7 @@ static int act_tail_step(int force)
 	if (len < tail_pos)
 	{
 		tail_pos = len;
+		own_from = own_to = -1;
 		if (act_tab_open())
 		{
 			shell_write(A.tab, "\033[H\033[2J\033[36m--- activity file trimmed ---\033[0m\r\n");
@@ -1353,10 +1362,14 @@ static int act_tail_step(int force)
 			if (buf[i] == '\r' || buf[i] == 0)
 			{
 				buf[i] = 0;
-				if (i - b >= ACT_MIN_LINE)
+				if (i - b >= ACT_MIN_LINE && !ACT_OWN(start + b))
 				{
 					any = 1;
-					if (strstr(buf + b + 23, "relay: login")) front = 1;
+					/* the relay source's lines (login, logout, commands),
+					   as remote_session_opened does for our own; not
+					   the link's state ("relay connected") */
+					if (strncmp(buf + b + 23, "relay: ", 7) == 0 &&
+					    !strstr(buf + b + 23, "turned away")) front = 1;
 				}
 				used = i + 1;
 				b = i + 1;
@@ -1381,7 +1394,7 @@ static int act_tail_step(int force)
 			{
 				long e = b;
 				while (e < used && buf[e]) e++;
-				if (e - b >= ACT_MIN_LINE) act_write_line(A.tab, buf + b, 0);
+				if (e - b >= ACT_MIN_LINE && !ACT_OWN(start + b)) act_write_line(A.tab, buf + b, 0);
 				b = e + 1;
 			}
 		}
@@ -1799,7 +1812,16 @@ static pascal void* server_thread(void* arg)
 		ret.addr.maxlen = sizeof(raddr);
 		ret.qlen = 0;
 		err = OTBind(S.listener, &req, &ret);
-		if (err == noErr && raddr.fPort == cfg.port) { if (tries > 0) S.took_over = 1; break; }
+		if (err == noErr && raddr.fPort == cfg.port)
+		{
+			if (tries > 0) S.took_over = 1;
+#ifdef SSHD_DAEMON
+			/* bound at once: nobody handed the port over, and no later
+			   takeover in this process is a first launch */
+			else legacy_quit_ok = 0;
+#endif
+			break;
+		}
 		if (err == noErr) OTUnbind(S.listener);
 		if (S.stop || tries >= S.bind_tries) { set_error("could not bind port (in use?)"); goto out; }
 		if (tries == 0) { sshd_log("OTBind err %ld, got port %u", (long)err, (unsigned)raddr.fPort); set_error("port busy, retrying"); }
@@ -2744,9 +2766,10 @@ static void standby_begin(long secs)
 #ifndef SSHD_DAEMON
 
 /* A background sshd has the server: stand by no longer and leave the
-   port, the files and the startup item to it.  A SevenTTY that only ran
-   for its server (the last window hidden) quits; one with a window
-   stays, as a terminal and ssh client. */
+   port, the files and the startup item to it.  SevenTTY keeps running,
+   also with its last window hidden: the daemon has not yet served a
+   login, and if it quits or dies, daemon_poll serves sshd again after
+   DAEMON_GRACE, so the Mac stays reachable. */
 static void yield_to_daemon(const char* how)
 {
 	SB.on = 0;
@@ -2755,11 +2778,6 @@ static void yield_to_daemon(const char* how)
 	sshd_log("handover: %s; not taking it back", how);
 	runlog_line("sshd handover: %s", how);
 	actk(K_INFO, "handover: %s", how);
-	if (app_window_hidden())
-	{
-		sshd_log("handover: no window is shown, SevenTTY quits");
-		exit_requested = 1;
-	}
 }
 
 /* The daemon sends this once it has taken port 22 over and is reachable
@@ -2780,9 +2798,12 @@ static pascal OSErr ae_has_server(const AppleEvent* ev, AppleEvent* reply, long 
 
 #else /* SSHD_DAEMON */
 
+/* runs on the main thread while AESend waits: the server thread (listener,
+   relay keepalives, a new login) keeps running */
 static pascal Boolean ae_wait_idle(EventRecord* ev, long* sleep, RgnHandle* rgn)
 {
 	(void)ev;
+	YieldToAnyThread();
 	*sleep = 6;
 	*rgn = NULL;
 	return false;
@@ -2819,7 +2840,7 @@ static void terminals_yield(int quit_old)
 		if (err != noErr) { AEDisposeDesc(&target); continue; }
 		reply.descriptorType = typeNull;
 		reply.dataHandle = NULL;
-		err = AESend(&ev, &reply, kAEWaitReply, kAENormalPriority, 3 * 60, idle_upp, NULL);
+		err = AESend(&ev, &reply, kAEWaitReply | kAENeverInteract, kAENormalPriority, 3 * 60, idle_upp, NULL);
 		if (err == noErr)
 		{
 			DescType t;
@@ -2838,7 +2859,7 @@ static void terminals_yield(int quit_old)
 			if (AECreateAppleEvent(kCoreEventClass, kAEQuitApplication, &target,
 			                       kAutoGenerateReturnID, kAnyTransactionID, &q) == noErr)
 			{
-				AESend(&q, &qr, kAENoReply, kAENormalPriority, kAEDefaultTimeout, NULL, NULL);
+				AESend(&q, &qr, kAENoReply | kAENeverInteract, kAENormalPriority, kAEDefaultTimeout, NULL, NULL);
 				AEDisposeDesc(&q);
 				sshd_log("handover: asked the older SevenTTY to quit (first launch of the background sshd)");
 				actk(K_INFO, "handover: asked the older SevenTTY to quit");
