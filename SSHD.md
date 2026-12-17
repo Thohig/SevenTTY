@@ -99,10 +99,12 @@ refuses such a file; `build-ppc.bash` and `build-fat.bash` run it.
 | `sshd note [-ok\|-warn\|-fail] <text>` | A bold line in the activity tab, for scripts |
 | `sshd activity [summary] [YYYY-MM-DD]` | What sshd did that day |
 | `sshd log [on\|off]` | Show the end of the debug log, or turn it on or off |
+| `sshd daemon [forget]` | Is the background sshd installed or running? `forget` deletes its marker file, so SevenTTY runs sshd again. See "Background sshd" |
 
 Settings live in `System Folder:Preferences:` as `SevenTTY sshd` (text),
 `SevenTTY sshd host key`, `SevenTTY random seed`, `SevenTTY sshd log` and
-`SevenTTY activity`.
+`SevenTTY activity`. The background sshd adds `SevenTTY sshd daemon` (its
+marker) and `SevenTTY sshd run log`.
 
 Everything sshd does shows on the Mac: an `sshd activity` tab with a timestamped
 line per login and command, the login state at the end of every window title,
@@ -247,6 +249,99 @@ If sshd does not come back:
    `SevenTTY sshd host key` and `SevenTTY random seed` from the Preferences
    folder (keep one before risky updates). Without the host key file, a new
    key needs `sshd seed` at the Mac.
+
+## Background sshd (experimental)
+
+`build-ppc` also makes `SevenTTYd.bin`: sshd as a background-only
+application, built from the same sources (DAEMON.md step 4). It has no menu
+bar, no windows and no dialogs, and its own creator code, `S7sd`. It runs
+sshd, the relay link and the shells of ssh logins and exec commands; none of
+them has a tab, and their output goes only to the client. It does not show
+in the Application menu; `ps` lists it. Quitting or crashing the terminal no
+longer takes sshd along, and Cmd-Q cannot end it. Mac OS 9 has no memory
+protection, so a crash in a command still takes the daemon down, often the
+whole Mac.
+
+It is new and untested on a Mac: keep `SevenTTY-good` (the terminal), and
+try it first on a Mac someone can reach. It makes no Startup Items alias yet
+(this comes once its boot behaviour has passed its tests); start it by hand
+or by a handover.
+
+**Install and start**, from a terminal copy that serves sshd now:
+
+```bash
+ssh mac@<address> 'unbin - SevenTTYd' < build-ppc/SevenTTYd.bin
+ssh mac@<address> 'sshd handover 300; open SevenTTYd'
+```
+
+The terminal stops its server at logout, and the daemon binds port 22 (it
+tries for 2 minutes). Log in again: `sshd status` says `background sshd: this
+program`. A terminal from before the daemon existed tries to take the server and
+its startup item back when its handover time is over: quit it within that
+time (`quit SSH7` in a login to the daemon). A current terminal sees the daemon and leaves the
+server to it; it keeps running as an ssh client and local shell.
+
+**Shared files.** The terminal and the daemon use the same settings, host
+key, seed, debug log, activity file and `known_hosts`. At every launch the
+daemon writes the marker file `SevenTTY sshd daemon` in the Preferences
+folder. While a daemon runs or the marker exists, the terminal does not
+trim the log or the activity file, apply a setup block, touch its startup
+item, autostart its server or save the seed at logout and quit. While the
+daemon runs, `sshd` commands in the terminal that change settings are
+refused: log in to the daemon and type them there (`ssh mac@127.0.0.1` from
+the terminal's own ssh client should do; loopback is not tested on Mac OS 9
+yet). `status`, `keys`, `hostkey`, `log`, `activity`, `stop` and `quit`
+work. With the daemon installed but not running, the terminal may change the
+settings, for example to fix a daemon that cannot start.
+
+**Differences in the daemon.** Logins and `ssh mac@<address> '<command>'`
+both run without a tab (`sshd exec headless` does not matter there). There
+is no activity tab: `sshd activity` prints the day. `lastrun` shows the
+daemon's own run log, `SevenTTY sshd run log`. `ssh` and `telnet` are
+refused, as in every ssh session.
+
+**Quit** it with `sshd quit` in a login (it quits after logout), or
+`quit S7sd` in the terminal or a script. The Finder quits it at Shut Down
+and Restart.
+
+**At boot** (when it is started from Startup Items later): the port is
+retried for 2 minutes instead of 30 s, and if the server is still not
+running, starting it is retried every 10 s for 10 minutes after launch, as
+TCP/IP and DHCP may still be coming up. A newer copy that takes over from a
+daemon also has these 2 minutes.
+
+**Notes.** A background program cannot open a window; problems at launch
+show as an alert with a beep (a Notification Manager note), which waits
+until someone clicks it:
+
+- it did not quit normally last time (crash or power loss): log in and type
+  `lastrun`; `sshd activity` has the line too;
+- it does not start its server: autostart is off, or there is no password
+  or key;
+- it cannot make a host key, as `sshd seed` has never run;
+- it could not start its server within 10 minutes, with the error;
+- the Thread Manager or Open Transport is missing (it quits a minute later).
+
+In the last two cases, and when autostart or keys are missing, quit it,
+fix the settings in the terminal (allowed while the daemon is not
+running), and open it again.
+
+**Back to the terminal.** In one exec, so that the steps follow each other:
+
+```bash
+ssh mac@<address> 'sshd daemon forget; open SevenTTY-good; sshd quit'
+```
+
+`sshd daemon forget` deletes the marker (the daemon writes it again at its
+next launch). The daemon quits when you log out; the terminal binds port 22
+then (an older one within its 30 s of retries; a current one starts its
+server once the daemon is gone and the marker deleted, if autostart is on).
+At the Mac: `quit S7sd` in the terminal, then `sshd daemon forget` and
+`sshd start`.
+
+**Memory.** The partition is 3 MB, at least 2.5 MB (Get Info). That is a
+first guess, to be checked with `free` during a password login and an scp
+transfer with virtual memory off.
 
 ## Relay
 
