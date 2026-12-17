@@ -1724,37 +1724,6 @@ void printf_i(const char* str, ...)
 	va_end(args);
 }
 
-void printf_s(int session_idx, const char* str, ...)
-{
-	char buf[512];
-	int len;
-	va_list args;
-	struct session* s;
-
-	if (session_idx < 0 || session_idx >= MAX_SESSIONS) return;
-	s = &sessions[session_idx];
-	/* an ssh-server session may have no vterm (headless exec, later) */
-	if (s->vterm == NULL && !s->remote) return;
-
-	va_start(args, str);
-	len = vsnprintf(buf, sizeof(buf), str, args);
-	va_end(args);
-
-	if (len <= 0) return;
-	if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
-
-	/* write to redirect file if active */
-	if (s->redir_refnum != 0)
-	{
-		long count = len;
-		FSWrite(s->redir_refnum, &count, buf);
-	}
-
-	/* write to terminal and ssh client (unless quiet redirect) */
-	if (!s->redir_quiet)
-		shell_term_out(session_idx, buf, (size_t)len, 1);
-}
-
 int bell(void* user)
 {
 	int idx = (int)(intptr_t)user;

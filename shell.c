@@ -226,6 +226,40 @@ void shell_term_out(int idx, const char* buf, size_t len, int judge)
 	if (sessions[idx].remote) sshd_mac_output(idx, buf, len);
 }
 
+/* formatted output to a session (console.h): the redirect file, then
+   the terminal and the ssh client.  Here rather than in console.c, so
+   the background sshd, which has no console.c, shares it. */
+void printf_s(int session_idx, const char* str, ...)
+{
+	char buf[512];
+	int len;
+	va_list args;
+	struct session* s;
+
+	if (session_idx < 0 || session_idx >= MAX_SESSIONS) return;
+	s = &sessions[session_idx];
+	/* an ssh-server session may have no vterm (headless exec, the daemon) */
+	if (s->vterm == NULL && !s->remote) return;
+
+	va_start(args, str);
+	len = vsnprintf(buf, sizeof(buf), str, args);
+	va_end(args);
+
+	if (len <= 0) return;
+	if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
+
+	/* write to redirect file if active */
+	if (s->redir_refnum != 0)
+	{
+		long count = len;
+		FSWrite(s->redir_refnum, &count, buf);
+	}
+
+	/* write to terminal and ssh client (unless quiet redirect) */
+	if (!s->redir_quiet)
+		shell_term_out(session_idx, buf, (size_t)len, 1);
+}
+
 /* Write Mac Roman data to vterm as UTF-8.  Bytes 0x00-0x7F pass through
    unchanged (ASCII = UTF-8).  Bytes 0x80-0xFF are looked up in the Mac
    Roman table and encoded as multi-byte UTF-8. */
