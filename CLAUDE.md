@@ -297,6 +297,18 @@ Each command is `static void cmd_foo(int idx, int argc, char* argv[])` where `id
 Output goes through `vt_write(idx, str)` (null-terminated) and `vt_print_long(idx, num)`.
 The shell has its own working directory per session (`shell_vRefNum`, `shell_dirID`).
 
+Prompts in remote sessions: `shell_read_line()` reads a line (password,
+yes/no) from the ssh client with `lineprompt.c`, and never opens a dialog.
+Its prompt and echo go through `shell_term_out(..., 0)`: not into a
+redirect file, not counted for the exit status. It needs a pty
+(`sshd_mac_has_tty()`): without one, callers refuse rather than read the
+exec command's stdin. On the main thread it waits in `shell_wait_event()`
+(the nested-loop helper of `shell_confirm()` and `shell_more_prompt()`:
+quit Apple event, `exit_requested`, client gone; local keys are dropped
+for remote sessions). A worker thread passes `SRL_WORKER`: it sets the
+session's `key_reader`, so `sshd_mac_idle()` leaves the keys alone, and
+polls `sshd_mac_getkey()` with `YieldToAnyThread()` only.
+
 Variables: `expand_vars()` replaces `$?` (status of the last command) and
 `$membuf.<name>.phys|log|size` before each command of a line or chain runs.
 There are no other variables.

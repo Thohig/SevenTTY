@@ -24,6 +24,19 @@ unsigned char shell_unicode_to_macroman(unsigned long cp);
    judge != 0: the line also counts for the exit-status rule */
 void shell_term_out(int session_idx, const char* buf, size_t len, int judge);
 
+/* a line typed by the ssh client of a remote session, for passwords and
+   yes/no questions. The prompt and echo go to the client (and the tab),
+   never into a redirect file. 1 = a line in buf; 0 = cancelled (Ctrl-C,
+   Esc, Ctrl-D on an empty line), client gone, quit, timeout, not a remote
+   session, or no pty ("ssh mac cmd" without -t): callers test
+   sshd_mac_has_tty() first to say why. buf is wiped unless 1.
+   SRL_WORKER: the caller is a worker thread (no WaitNextEvent).
+   timeout_ticks 0 = none */
+#define SRL_SECRET 1   /* no echo */
+#define SRL_WORKER 2
+int shell_read_line(int session_idx, const char* prompt, char* buf, int max,
+                    int flags, long timeout_ticks);
+
 /* restart/shutdown: called from the main loop and at the end of main() */
 void shell_idle(void);              /* lists waiting for a worker, restart */
 void shell_power_finish(void);

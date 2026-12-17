@@ -20,6 +20,7 @@
 #include "telnet.h"
 #include "runlog.h"
 #include "input.h"
+#include "lineprompt.h"
 
 #include <Files.h>
 #include <Folders.h>
@@ -1573,6 +1574,98 @@ static int shell_wait_event(int idx, EventRecord* evt)
 	}
 	YieldToAnyThread();
 	return 0;
+}
+
+/* prompt text and echo of shell_read_line: Mac Roman to UTF-8, to the
+   session's terminal and client only. Not vt_write: a redirect
+   ("scp ... > log") must not swallow the prompt, and a prompt line such
+   as "scp: ..." must not count for the exit status (judge = 0) */
+static void srl_out(int idx, const char* s)
+{
+	char u[96];
+	int n = 0;
+	const unsigned char* p = (const unsigned char*)s;
+	for (; *p; p++)
+	{
+		unsigned short cp = *p < 0x80 ? *p : mac_roman_to_unicode[*p - 0x80];
+		if (cp < 0x80) u[n++] = (char)cp;
+		else if (cp < 0x800)
+		{
+			u[n++] = (char)(0xC0 | (cp >> 6));
+			u[n++] = (char)(0x80 | (cp & 0x3F));
+		}
+		else
+		{
+			u[n++] = (char)(0xE0 | (cp >> 12));
+			u[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+			u[n++] = (char)(0x80 | (cp & 0x3F));
+		}
+		if (n > (int)sizeof(u) - 4) { shell_term_out(idx, u, (size_t)n, 0); n = 0; }
+	}
+	if (n > 0) shell_term_out(idx, u, (size_t)n, 0);
+}
+
+/* Read one line from the ssh client of a remote session (see shell.h).
+   Main thread: waits through shell_wait_event, which leaves on quit or
+   when the client is gone; sshd_mac_idle does not run meanwhile, so no
+   one else takes the keys. Worker thread (SRL_WORKER): sets key_reader,
+   so sshd_mac_idle leaves the keys in the buffer, and polls
+   sshd_mac_getkey with YieldToAnyThread (only the main thread may call
+   WaitNextEvent). Every way out goes through the end of the function,
+   which clears key_reader again. */
+int shell_read_line(int idx, const char* prompt, char* buf, int max,
+                    int flags, long timeout_ticks)
+{
+	struct lp_state lp;
+	int r = LP_MORE;
+	int worker = (flags & SRL_WORKER) != 0;
+	unsigned long t0;
+
+	if (idx < 0 || idx >= MAX_SESSIONS || buf == NULL || max < 1) return 0;
+	buf[0] = 0;
+	/* local sessions keep their dialogs; without a pty the client would
+	   echo a password, and the keys would come from the command's stdin */
+	if (!sessions[idx].remote || !sshd_mac_has_tty(idx)) return 0;
+
+	lp_init(&lp, buf, max, (flags & SRL_SECRET) != 0);
+	srl_out(idx, prompt ? prompt : "");
+	t0 = TickCount();
+	if (worker) sessions[idx].key_reader = 1;
+
+	while (r == LP_MORE)
+	{
+		const char* echo;
+		int k;
+
+		if (timeout_ticks > 0 && (long)(TickCount() - t0) > timeout_ticks) break;
+		if (worker)
+		{
+			if (exit_requested || sshd_mac_no_keys(idx) ||
+			    sessions[idx].thread_command == EXIT)
+				break;
+			k = sshd_mac_getkey(idx);
+			if (k < 0) { YieldToAnyThread(); continue; }
+		}
+		else
+		{
+			EventRecord evt;
+			int w = shell_wait_event(idx, &evt);
+			if (w < 0) break;
+			if (w == 0) continue;
+			k = (int)(evt.message & 0xFFFF);
+		}
+		r = lp_key(&lp, k, &echo);
+		if (echo[0]) srl_out(idx, echo);
+	}
+
+	if (worker) sessions[idx].key_reader = 0;
+	srl_out(idx, "\r\n");
+	if (r != LP_DONE)
+	{
+		memset(buf, 0, (size_t)max);
+		return 0;
+	}
+	return 1;
 }
 
 static int shell_confirm(int idx)
