@@ -11821,6 +11821,13 @@ static void scp_normalize_remote(char* path)
 	}
 }
 
+/* status of a transfer that stopped before its end: 130 after Ctrl-C,
+   1 otherwise (the error line need not start with "scp: ") */
+static void scp_fail_status(int idx)
+{
+	shell_set_status(idx, sessions[idx].thread_command == EXIT ? 130 : 1);
+}
+
 static void scp_download(int idx)
 {
 	struct session* s = &sessions[idx];
@@ -11853,6 +11860,7 @@ static void scp_download(int idx)
 	if (InitOpenTransport() != noErr)
 	{
 		printf_s(idx, "scp: failed to initialize Open Transport\r\n");
+		scp_fail_status(idx);
 		return;
 	}
 
@@ -11864,6 +11872,7 @@ static void scp_download(int idx)
 		if (s->recv_buffer) { OTFreeMem(s->recv_buffer); s->recv_buffer = NULL; }
 		if (s->send_buffer) { OTFreeMem(s->send_buffer); s->send_buffer = NULL; }
 		printf_s(idx, "scp: failed to allocate buffers\r\n");
+		scp_fail_status(idx);
 		return;
 	}
 
@@ -11873,6 +11882,7 @@ static void scp_download(int idx)
 		/* ssh_connect_and_auth cleaned up on failure */
 		OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
 		OTFreeMem(s->send_buffer); s->send_buffer = NULL;
+		scp_fail_status(idx);
 		return;
 	}
 
@@ -11905,6 +11915,7 @@ static void scp_download(int idx)
 		end_connection(idx);
 		OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
 		OTFreeMem(s->send_buffer); s->send_buffer = NULL;
+		scp_fail_status(idx);
 		return;
 	}
 
@@ -11930,6 +11941,7 @@ static void scp_download(int idx)
 			end_connection(idx);
 			OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
 			OTFreeMem(s->send_buffer); s->send_buffer = NULL;
+			scp_fail_status(idx);
 			return;
 		}
 
@@ -11940,6 +11952,7 @@ static void scp_download(int idx)
 			end_connection(idx);
 			OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
 			OTFreeMem(s->send_buffer); s->send_buffer = NULL;
+			scp_fail_status(idx);
 			return;
 		}
 		file_open = 1;
@@ -12080,6 +12093,7 @@ static int scp_upload(int idx)
 		if (ferr != noErr)
 		{
 			printf_s(idx, "scp: failed to open local file (err=%d)\r\n", (int)ferr);
+			scp_fail_status(idx);
 			return 0;
 		}
 	}
@@ -12100,6 +12114,7 @@ static int scp_upload(int idx)
 	{
 		FSClose(in_ref);
 		printf_s(idx, "scp: failed to initialize Open Transport\r\n");
+		scp_fail_status(idx);
 		return 0;
 	}
 
@@ -12112,6 +12127,7 @@ static int scp_upload(int idx)
 		if (s->send_buffer) { OTFreeMem(s->send_buffer); s->send_buffer = NULL; }
 		FSClose(in_ref);
 		printf_s(idx, "scp: failed to allocate buffers\r\n");
+		scp_fail_status(idx);
 		return 0;
 	}
 
@@ -12121,6 +12137,7 @@ static int scp_upload(int idx)
 		OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
 		OTFreeMem(s->send_buffer); s->send_buffer = NULL;
 		FSClose(in_ref);
+		scp_fail_status(idx);
 		return 0;
 	}
 
@@ -12154,6 +12171,7 @@ static int scp_upload(int idx)
 		OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
 		OTFreeMem(s->send_buffer); s->send_buffer = NULL;
 		FSClose(in_ref);
+		scp_fail_status(idx);
 		return 0;
 	}
 
@@ -12729,6 +12747,7 @@ static void cmd_scp(int idx, int argc, char** argv)
 	if (!scp_auth_prompt(s))
 	{
 		vt_write(idx, "scp: cancelled\r\n");
+		shell_set_status(idx, 130);
 		return;
 	}
 
