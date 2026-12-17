@@ -545,9 +545,16 @@ static int save_config(void)
 static void save_seed(void)
 {
 	uint8_t seed[32];
-	if (!files_owned()) return;   /* the daemon's seed file */
 	pool_random(seed, 32);
 	write_file(SEED_FILE, seed, 32, 'rand');
+}
+
+/* the routine saves (after a connection, at quit): not while the
+   background sshd owns the seed file; explicit ones ('sshd seed',
+   starting the server) always save */
+static void save_seed_owned(void)
+{
+	if (files_owned()) save_seed();
 }
 
 /* ------------------------------------------------------------------ */
@@ -2740,7 +2747,7 @@ void sshd_mac_idle(void)
 	{
 		S.closed_pending = 0;
 		S.ended = 0;
-		save_seed();
+		save_seed_owned();
 		if (S.session_idx >= 0)
 		{
 			int sid = S.session_idx;
@@ -3151,7 +3158,7 @@ void sshd_mac_shutdown(void)
 	group_flush();
 	if (A.n) { act_append(); A.n = 0; }
 	if (nm_on) { NMRemove(&nm); nm_on = 0; }
-	if (pool_samples > 0) save_seed();
+	if (pool_samples > 0) save_seed_owned();
 }
 
 /* ------------------------------------------------------------------ */
@@ -3284,11 +3291,15 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 {
 	const char* sub = argc > 1 ? argv[1] : "status";
 
-	if (changes_files(argc, argv) && !files_owned())
+	/* while the daemon runs it may write the same files any time;
+	   installed but not running, explicit changes here are allowed
+	   (to fix a daemon that cannot start), only the routine writes
+	   are skipped (files_owned) */
+	if (changes_files(argc, argv) && !daemon_self() && sshd_daemon_present() == 2)
 	{
 		char m[200];
-		snprintf(m, sizeof(m), "sshd: the settings belong to the background sshd; use: ssh %s@127.0.0.1,\r\n"
-		         "      then sshd %s there ('sshd daemon' for more)\r\n", cfg.user, sub);
+		snprintf(m, sizeof(m), "sshd: the background sshd runs and owns the settings; use: ssh %s@127.0.0.1,\r\n"
+		         "      then sshd %s there (or quit it first: quit S7sd)\r\n", cfg.user, sub);
 		fail(idx, m);
 		return;
 	}
