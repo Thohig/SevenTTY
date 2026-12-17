@@ -508,6 +508,7 @@ static struct
 	int session_idx;        /* SevenTTY session for this login, -1 = none */
 	int opening;            /* inside new_session(): adopt the remote tab */
 	int want_shell, want_exec, exec_mode, exec_running;
+	int has_pty, cols, rows;  /* the client asked for a pty, and its size */
 	char exec_cmd[512];
 	int closed_pending;     /* connection ended, main thread must clean up */
 	int stdin_eof;          /* client sent EOF on the channel (end of stdin) */
@@ -640,7 +641,18 @@ static int cb_auth_pubkey(void* ctx, const char* user, const uint8_t pk[32])
 	return 0;
 }
 
-static int cb_on_pty(void* ctx, const char* term, uint32_t cols, uint32_t rows) { return 1; }
+static int cb_on_pty(void* ctx, const char* term, uint32_t cols, uint32_t rows)
+{
+	S.has_pty = 1;
+	S.cols = cols > 1000 ? 1000 : (int)cols;
+	S.rows = rows > 1000 ? 1000 : (int)rows;
+	return 1;
+}
+static void cb_on_resize(void* ctx, uint32_t cols, uint32_t rows)
+{
+	S.cols = cols > 1000 ? 1000 : (int)cols;
+	S.rows = rows > 1000 ? 1000 : (int)rows;
+}
 static int cb_on_shell(void* ctx) { S.want_shell = 1; return 1; }
 static int cb_on_exec(void* ctx, const char* cmd)
 {
@@ -1491,7 +1503,7 @@ static void serve_connection(void)
 {
 	static const sshd_callbacks cbs = {
 		NULL, cb_send, cb_random, cb_auth_password, cb_auth_pubkey,
-		cb_on_pty, cb_on_shell, cb_on_exec, NULL, cb_on_data, cb_on_eof, cb_log
+		cb_on_pty, cb_on_shell, cb_on_exec, cb_on_resize, cb_on_data, cb_on_eof, cb_log
 	};
 	uint8_t buf[2048];
 	int done = 0;
@@ -1504,6 +1516,7 @@ static void serve_connection(void)
 	S.tx_head = S.tx_len = S.rx_head = S.rx_len = S.tout_len = 0;
 	S.esc_state = 0; S.utf8_need = 0;
 	S.stdin_eof = 0;
+	S.has_pty = S.cols = S.rows = 0;
 	{
 		/* with the password off, "password" is not even offered; through
 		   the relay (the internet) it never is */
@@ -2010,6 +2023,17 @@ void sshd_mac_logline(const char* msg) { sshd_log("%s", msg); }
 int sshd_mac_active(void) { return S.conn != NULL || S.closed_pending; }
 int sshd_mac_running(void) { return S.running; }
 
+int sshd_mac_has_tty(int session_idx)
+{
+	return session_idx >= 0 && session_idx == S.session_idx && S.conn != NULL && S.has_pty;
+}
+
+int sshd_mac_rows(int session_idx)
+{
+	if (session_idx < 0 || session_idx != S.session_idx || !S.has_pty) return 0;
+	return S.rows;
+}
+
 int sshd_mac_is_remote(int session_idx)
 {
 	return session_idx >= 0 && session_idx == S.session_idx;
@@ -2492,6 +2516,7 @@ void sshd_mac_idle(void)
 			if (strcmp(S.act_src, "relay") == 0) A.front = 1;
 		}
 		S.want_shell = S.want_exec = S.exec_mode = S.exec_running = 0;
+		S.has_pty = S.cols = S.rows = 0;
 		if (S.quit_after) exit_requested = 1;
 		else if (S.handover_after)
 		{
