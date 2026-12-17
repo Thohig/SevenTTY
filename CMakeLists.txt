@@ -12,7 +12,7 @@ project(SevenTTY)
 add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.)
 # sources of both programs: the terminal SevenTTY and the background-only
 # sshd SevenTTYd (DAEMON.md step 4). Each target compiles them itself.
-set(SEVENTTY_CORE_SOURCES session.c net.c telnet.c debug.c shell.c
+set(SEVENTTY_CORE_SOURCES session.c net.c telnet.c debug.c shell.c act_file.c
     macbinary.c binhex.c rsrcfork.c runlog.c input.c lineprompt.c sshd_mac.c sshd-core/sshd.c sshd-core/pwhash.c sshd-core/sha256.c sshd-core/monocypher.c sshd-core/monocypher-ed25519.c)
 add_application(SevenTTY CREATOR "SSH7" app.c console.c resources.r symbolfont.r ${SEVENTTY_CORE_SOURCES})
 
