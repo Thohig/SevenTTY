@@ -1,14 +1,19 @@
 #!/bin/bash
 set -e
 
-# set this to the root of your Retro68 build folder, e.g. ~/src/Retro68-build/
-RETRO68_PATH=/home/xero/git/Retro68-build
+# upstream's fat build: needs both the 68K and the PPC toolchain.
+# This fork builds PPC only, with build-ppc.bash.
+# RETRO68_PATH: the root of your Retro68 build folder, e.g. ~/src/Retro68-build
+: "${RETRO68_PATH:?set RETRO68_PATH to your Retro68-build folder}"
 
-# check for nproc to count processors to build parallel
+# count processors to build in parallel (nproc on Linux, sysctl on macOS)
 BUILD_PARALLEL=
-if command -v nproc 2>&1 >/dev/null
+if command -v nproc >/dev/null 2>&1
 then
   BUILD_PARALLEL="--parallel $(nproc)"
+elif sysctl -n hw.ncpu >/dev/null 2>&1
+then
+  BUILD_PARALLEL="--parallel $(sysctl -n hw.ncpu)"
 fi
 
 ################################################################################
