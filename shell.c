@@ -12035,11 +12035,23 @@ static void scp_download(int idx)
 	if (progress_live)
 		vt_write(idx, "\r\n");
 
+	/* status: 130 cancelled (Ctrl-C, as run), 1 incomplete, 0 done */
 	if (s->thread_command == EXIT)
+	{
 		printf_s(idx, "scp: cancelled\r\n");
+		shell_set_status(idx, 130);
+	}
+	else if (total_read < (long)sb.st_size)
+	{
+		printf_s(idx, "scp: download incomplete (%ld of %ld bytes) -> %s\r\n",
+		         total_read, (long)sb.st_size, s->scp_local_path);
+		shell_set_status(idx, 1);
+	}
 	else
+	{
 		printf_s(idx, "scp: downloaded %ld bytes -> %s\r\n", total_read, s->scp_local_path);
 		shell_set_status(idx, 0);
+	}
 
 	/* cleanup: caller owns connection after successful auth */
 	end_connection(idx);
@@ -12221,13 +12233,22 @@ upload_done:
 	if (progress_live)
 		vt_write(idx, "\r\n");
 
+	/* status: 130 cancelled (Ctrl-C, as run), 1 incomplete, 0 done */
 	if (s->thread_command == EXIT)
+	{
 		printf_s(idx, "scp: cancelled\r\n");
+		shell_set_status(idx, 130);
+	}
 	else if (!upload_ok || remaining > 0)
+	{
 		printf_s(idx, "scp: upload incomplete (%ld bytes sent)\r\n", total_written);
+		shell_set_status(idx, 1);
+	}
 	else
+	{
 		printf_s(idx, "scp: uploaded %ld bytes -> %s\r\n", total_written, s->scp_remote_path);
 		shell_set_status(idx, 0);
+	}
 
 	end_connection(idx);
 	OTFreeMem(s->recv_buffer); s->recv_buffer = NULL;
@@ -12313,12 +12334,23 @@ static void scp_upload_glob(int idx)
 			fail_count++;
 	}
 
+	/* the summary line starts with "scp: ", which alone would mean
+	   failure: set the status after it */
 	if (s->thread_command == EXIT)
+	{
 		printf_s(idx, "scp: cancelled after %d file(s)\r\n", count);
-	else if (count == 0)
+		shell_set_status(idx, 130);
+	}
+	else if (count == 0 && fail_count == 0)
+	{
 		printf_s(idx, "scp: no matching files\r\n");
+		shell_set_status(idx, 1);
+	}
 	else
+	{
 		printf_s(idx, "scp: %d file(s) uploaded (%d failed)\r\n", count, fail_count);
+		shell_set_status(idx, fail_count == 0 ? 0 : 1);
+	}
 }
 
 static void* scp_worker_thread(void* arg)
