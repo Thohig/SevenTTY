@@ -165,6 +165,11 @@ the Mac: `scp: password or key? [P/k]`, then `password:`. Ctrl-C cancels
 once at the Mac in File > Connect.
 `ftp` asks for a password the same way (unless the user is `anonymous` or
 the `ftp://` URL carries one).
+A host that the Mac has not seen before shows its key fingerprint
+(`SHA256:...`, compare with `ssh-keygen -lf` on that host) and asks
+`Accept and save this host key? (yes/no)`; only `yes` or `y` saves it, and
+no answer within 2 minutes is a no. Without `-t`, scp refuses an unknown
+host: `unknown host key; run once with ssh -t`.
 
 `ssh` and `telnet` are refused inside an ssh login (exit status 1): they
 would open a window, and for `ssh` a dialog, at the Mac. Use `nc` for raw

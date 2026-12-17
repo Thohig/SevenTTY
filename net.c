@@ -9,6 +9,8 @@
 #include "net.h"
 #include "console.h"
 #include "debug.h"
+#include "shell.h"
+#include "sshd_mac.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -371,6 +373,42 @@ char* known_hosts_full_path(int* found)
 	return NULL;
 }
 
+/* a new host key in an ssh login: ask the client in its terminal, not
+   with a dialog at the Mac. hash_string is host_hash()'s Pascal string.
+   The only way a remote session gets here is the scp worker thread:
+   scp_worker_thread -> scp_download/scp_upload -> ssh_connect_and_auth ->
+   known_hosts, so the prompt is read with SRL_WORKER. ssh tabs
+   (read_thread) are never remote: cmd_ssh refuses over ssh.
+   Returns 1 = accept and save, 0 = reject */
+static int remote_accept_host(int session_idx, const char* hash_string)
+{
+	char fp[72];
+	char prompt[200];
+	char ans[8];
+	int n = (unsigned char)hash_string[0];
+	int i;
+
+	/* without a pty the answer would come from the command's stdin */
+	if (!sshd_mac_has_tty(session_idx))
+	{
+		printf_s(session_idx, "unknown host key; run once with ssh -t\r\n");
+		return 0;
+	}
+	if (n > (int)sizeof(fp) - 1) n = (int)sizeof(fp) - 1;
+	memcpy(fp, hash_string + 1, n);
+	while (n > 0 && fp[n - 1] == '=') n--;   /* as ssh-keygen -l prints it */
+	fp[n] = '\0';
+	snprintf(prompt, sizeof(prompt),
+	         "Host key fingerprint: SHA256:%s\r\n"
+	         "Accept and save this host key? (yes/no) ", fp);
+	/* 2 minutes, like a server's LoginGraceTime */
+	if (!shell_read_line(session_idx, prompt, ans, sizeof(ans), SRL_WORKER, 120L * 60))
+		return 0;
+	for (i = 0; ans[i]; i++)
+		if (ans[i] >= 'A' && ans[i] <= 'Z') ans[i] = (char)(ans[i] - 'A' + 'a');
+	return strcmp(ans, "yes") == 0 || strcmp(ans, "y") == 0;
+}
+
 static int known_hosts(int session_idx, const char* host, int port)
 {
 	struct session* s = &sessions[session_idx];
@@ -455,7 +493,11 @@ static int known_hosts(int session_idx, const char* host, int port)
 	hash_string = host_hash(session_idx);
 
 	/* ask the user to confirm if we're seeing a new host+key combo */
-	if (safe_to_connect && !recognized_key)
+	if (safe_to_connect && !recognized_key && s->remote)
+	{
+		safe_to_connect = remote_accept_host(session_idx, hash_string);
+	}
+	else if (safe_to_connect && !recognized_key)
 	{
 		DialogPtr dlg = GetNewDialog(DLOG_NEW_HOST, 0, (WindowPtr)-1);
 
@@ -483,9 +525,10 @@ static int known_hosts(int session_idx, const char* host, int port)
 
 		DisposeDialog(dlg);
 		FlushEvents(everyEvent, -1);
+	}
 
-		if (!safe_to_connect) goto kh_done;
-
+	if (safe_to_connect && !recognized_key)
+	{
 		printf_s(session_idx, "Saving host and key... ");
 
 		{
@@ -544,7 +587,6 @@ static int known_hosts(int session_idx, const char* host, int port)
 		}
 	}
 
-kh_done:
 	free(hash_string);
 
 	libssh2_knownhost_free(kh);
