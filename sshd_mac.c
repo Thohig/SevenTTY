@@ -42,6 +42,9 @@
 #include "sshd-core/sshd.h"
 #include "sshd-core/sha256.h"
 #include "sshd-core/pwhash.h"
+#ifdef SSHD_DAEMON
+#include "daemon.h"
+#endif
 
 #define TX_SIZE      65536u   /* encrypted bytes waiting for OTSnd */
 #define TX_RESERVE   24576u   /* free tx space required before sshd_write */
@@ -561,6 +564,9 @@ static void save_seed_owned(void)
 /* server state                                                        */
 /* ------------------------------------------------------------------ */
 
+#define BIND_TRIES        30    /* s; a handover must finish within this */
+#define BIND_TRIES_DAEMON 120
+
 static struct
 {
 	int running;            /* thread alive */
@@ -606,7 +612,9 @@ static struct
 	int listening;          /* port bound, the listener loop runs */
 	long listen_since;      /* TickCount when the port was bound */
 	int alias_pending;      /* launched beside another copy: startup item not yet moved */
+	int bind_tries;         /* seconds the server thread retries a busy port 22 */
 } S = {
+	.bind_tries = BIND_TRIES,
 	.tid = kNoThreadID,
 	.listener = kOTInvalidEndpointRef,
 	.ep = kOTInvalidEndpointRef,
@@ -616,13 +624,21 @@ static struct
 
 static int in_dispatch;
 static int daemon_wait;            /* terminal: a background sshd owned sshd at launch */
+#ifdef SSHD_DAEMON
+static long boot_t0;               /* TickCount at launch */
+#endif
 static struct { int on; long until; long quit_at; } SB;   /* handover standby ("sshd handover") */
 static void flush_output(void);
 static int hello_pending;          /* first install: report to setup_block.py */
 static void send_hello(void);
 
 static void set_error_quiet(const char* msg) { strncpy(S.last_error, msg, sizeof(S.last_error) - 1); }
-static void set_error(const char* msg) { set_error_quiet(msg); sshd_log("error: %s", msg); }
+static int boot_retrying;           /* daemon: retries after boot log each error once */
+static void set_error(const char* msg)
+{
+	if (!boot_retrying || strcmp(msg, S.last_error) != 0) sshd_log("error: %s", msg);
+	set_error_quiet(msg);
+}
 
 /* ---- engine callbacks (run in the server thread) ---- */
 
@@ -1728,8 +1744,9 @@ static pascal void* server_thread(void* arg)
 	req.addr.maxlen = sizeof(addr);
 	req.qlen = 1;
 	/* the port may still be held by the previous SevenTTY version that is
-	   quitting (see "sshd quit"): retry once a second for 30 s.  OT may
-	   also bind a different port than asked, so check what we got. */
+	   quitting (see "sshd quit"): retry once a second for S.bind_tries s
+	   (30; the daemon 120, as TCP/IP may still be starting at boot).  OT
+	   may also bind a different port than asked, so check what we got. */
 	for (tries = 0; ; tries++)
 	{
 		TBind ret;
@@ -1742,7 +1759,7 @@ static pascal void* server_thread(void* arg)
 		err = OTBind(S.listener, &req, &ret);
 		if (err == noErr && raddr.fPort == cfg.port) { if (tries > 0) S.took_over = 1; break; }
 		if (err == noErr) OTUnbind(S.listener);
-		if (S.stop || tries >= 30) { set_error("could not bind port (in use?)"); goto out; }
+		if (S.stop || tries >= S.bind_tries) { set_error("could not bind port (in use?)"); goto out; }
 		if (tries == 0) { sshd_log("OTBind err %ld, got port %u", (long)err, (unsigned)raddr.fPort); set_error("port busy, retrying"); }
 		{
 			long t0 = TickCount();
@@ -2611,6 +2628,62 @@ static void alias_poll(void)
 	}
 }
 
+#ifdef SSHD_DAEMON
+
+/* At boot from Startup Items, Open Transport may still be loading
+   TCP/IP or waiting for DHCP, so the first start can fail (no OT, no
+   endpoint, port not bound in 2 minutes).  For BOOT_RETRY_SECS after
+   launch the daemon tries again every 10 s, logging each distinct error
+   once; then it gives up with a note.  A missing seed is no passing
+   problem: noted at once. */
+#define BOOT_RETRY_SECS  600L
+#define BOOT_RETRY_EVERY (10L * 60)   /* ticks */
+#define SEED_ERROR "no host key, and sshd seed has never run"
+static long boot_next;
+static int boot_done;
+
+void sshd_mac_boot_retry(void)
+{
+	long now = TickCount();
+	if (boot_done) return;
+	if (S.running)
+	{
+		if (S.listening) { boot_done = 1; boot_retrying = 0; }   /* up: done */
+		return;                                                    /* still binding */
+	}
+	if (!sshd_mac_wants_server()) { boot_done = 1; return; }    /* noted at launch */
+	if (SB.on) return;                                           /* handing over */
+	if (strcmp(S.last_error, SEED_ERROR) == 0)
+	{
+		boot_done = 1;
+		daemon_note("SevenTTY sshd cannot make its host key: 'sshd seed' has never run. "
+		            "Quit it (quit S7sd), run sshd seed in SevenTTY, open it again.");
+		return;
+	}
+	if (now - boot_t0 > BOOT_RETRY_SECS * 60)
+	{
+		char m[160];
+		boot_done = 1;
+		boot_retrying = 0;
+		snprintf(m, sizeof(m), "SevenTTY sshd could not start its server in %ld minutes: %s.",
+		         BOOT_RETRY_SECS / 60, S.last_error[0] ? S.last_error : "unknown error");
+		daemon_note(m);
+		actk(K_FAIL, "sshd could not start: %s", S.last_error[0] ? S.last_error : "unknown error");
+		return;
+	}
+	if (now - boot_next < 0) return;
+	boot_next = now + BOOT_RETRY_EVERY;
+	if (!boot_retrying)
+	{
+		boot_retrying = 1;
+		sshd_log("server not running (%s): trying again every 10 s for up to %ld minutes",
+		         S.last_error[0] ? S.last_error : "not started", BOOT_RETRY_SECS / 60);
+	}
+	server_start();
+}
+
+#endif /* SSHD_DAEMON */
+
 /* The terminal launched while a background sshd was installed or ran:
    once there is none (it quit and its marker was deleted), sshd is the
    terminal's again, with the settings as the daemon left them. */
@@ -3106,6 +3179,8 @@ void sshd_mac_init(void)
 
 	load_config();
 #ifdef SSHD_DAEMON
+	S.bind_tries = BIND_TRIES_DAEMON;
+	boot_t0 = TickCount();
 	{
 		static const char mark[] = "The background sshd (SevenTTYd) is installed: SevenTTY leaves the sshd\r"
 		                           "settings to it. 'sshd daemon forget' in SevenTTY deletes this file.\r";

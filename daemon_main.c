@@ -23,7 +23,6 @@
 #include <Notification.h>
 #include <Gestalt.h>
 #include <string.h>
-#include <stdio.h>
 
 #include "app.h"
 #include "shell.h"
@@ -192,12 +191,8 @@ int main(void)
 	if (!sshd_mac_wants_server())
 		daemon_note("SevenTTY sshd does not start its server: sshd autostart is off, or there is "
 		            "no password or key. Quit it (quit S7sd in SevenTTY), set them there, open it again.");
-	else if (!sshd_mac_running() && sshd_mac_last_error()[0])
-	{
-		char m[160];
-		snprintf(m, sizeof(m), "SevenTTY sshd could not start its server: %s.", sshd_mac_last_error());
-		daemon_note(m);
-	}
+	/* a server that failed to start is retried at first (boot), and
+	   noted when that gives up: sshd_mac_boot_retry() */
 
 	while (!exit_requested)
 	{
@@ -210,6 +205,7 @@ int main(void)
 		}
 		YieldToAnyThread();
 		reap_detached_sessions();
+		sshd_mac_boot_retry();
 		sshd_mac_idle();
 		shell_idle();
 	}

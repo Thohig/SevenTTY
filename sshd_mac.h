@@ -52,6 +52,9 @@ const char* sshd_mac_last_error(void);
 int  sshd_mac_wants_server(void);
 /* a line in the activity file (and tab): level 0 info, 1 warning, 2 failure */
 void sshd_mac_activity(int level, const char* text);
+/* the background sshd, from its loop: for 10 minutes after launch, start
+   the server again every 10 s while it is not running (boot) */
+void sshd_mac_boot_retry(void);
 
 /* the background sshd (SevenTTYd): 2 = a process with its creator runs
    (background only), 1 = it is installed (its marker file exists in the
