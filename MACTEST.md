@@ -41,8 +41,10 @@ next login gets in within a few seconds: there is only one login slot.
 
 ## M0: v1.2.1 before release
 
-Build: `RETRO68_PATH=... ./build-ppc.bash` from a clean checkout; write down
-the sha256 sum it prints. All tests of this section use that one build.
+Build: `RETRO68_PATH=... ./build-ppc.bash --strict` from a clean checkout;
+write down the sha256 sum it prints. All tests of this section use that one
+build. Without `--strict` (a toolchain not under a neutral folder) the tests
+still count, but M0.14 then needs a rebuild and a repeat of its steps.
 
 ### M0.10 Upgrade from v1.2.0-sshd (most important)
 
@@ -52,6 +54,9 @@ Preparation, on a Mac running v1.2.0-sshd with a password and a key:
       Check that the file has a `password ` line; keep the copy to yourself.
 - [ ] Copy the old application to `SevenTTY-good` if that is not done yet.
 - [ ] Keep a key login open in another window during the whole test.
+- [ ] The old copy has a startup item: `ssh mac 'sshd startitem on'`, then
+      `ssh mac 'sshd status'` shows `startup item: on`. Without it, steps 1,
+      6 and 7 cannot show the M0.1 lines.
 
 Steps and expected results:
 1. [ ] Run the install line.
@@ -75,7 +80,9 @@ Steps and expected results:
        read it from the log afterwards: `ssh mac 'sshd log'` shows `another
        copy runs: the startup item moves here after the first login` before
        the first login, then `startup item now points at this copy`.
-       `sshd status` shows `startup item: on`, and the alias in Startup Items
+       `sshd status` and `sshd startitem` show `startup item: on` (before
+       the first login: `on (older copy until a login here)`), and the alias
+       in Startup Items
        points at `SevenTTY-test` (Get Info at the Mac, or the next restart).
 7. [ ] A copy that never binds keeps its hands off the alias:
        `ssh mac 'unbin - SevenTTY-test2' < build-ppc/SevenTTY.bin`, then
@@ -169,16 +176,26 @@ Argon2 timing, on the slowest G3 and on a G4:
       1 s, keep 256 KiB and 1 pass; over 1 s, or a stuttering pointer, or an
       `out of memory` line: lower the default.
 
-scp exit status (an sshd on the host that the Mac can reach, e.g. at
-192.0.2.10):
-- [ ] (a) `ssh mac 'scp user@192.0.2.10:/etc/hosts hosts.txt'; echo $?`
+scp exit status [at the Mac] (an sshd on the host that the Mac can reach,
+e.g. at 192.0.2.10). Every scp first shows the auth dialog at the Mac: pick
+password or key and type the credentials there, also when the command came
+in over ssh. Run the commands in the local tab, or over ssh as
+`ssh mac 'scp ...; echo $?'` with someone at the Mac for the dialog.
+- [ ] (a) `scp user@192.0.2.10:/etc/hosts hosts.txt`, then `echo $?`:
       prints 0.
 - [ ] (b) A file that does not exist on the host: 1.
 - [ ] (c) An upload with a glob that matches 2 files (`scp *.txt
       user@192.0.2.10:/tmp`): 0, and the last line says
       `2 file(s) uploaded (0 failed)`.
-- [ ] (d) A large download in the local tab at the Mac, stopped with
-      Ctrl-C: `scp: cancelled`, then `echo $?` prints 130.
+- [ ] (d) A large download, stopped with Ctrl-C in the local tab:
+      `scp: cancelled`, then `echo $?` prints 130.
+- [ ] (e) A wrong password in the dialog: `Wrong password.` or a similar
+      line, then `echo $?` prints 1.
+- [ ] (f) An address where nothing answers (e.g. 192.0.2.99): the connect
+      fails, `echo $?` prints 1.
+- [ ] (g) Cancel in the auth dialog: `scp: cancelled`, `echo $?` prints 130.
+- [ ] (h) Over ssh: `ssh mac 'scp user@192.0.2.10:/x x && echo ok'` with a
+      wrong password at the dialog does not print `ok`.
 
 Activity lines:
 - [ ] After an ssh login and a few exec commands, press a key at the Mac:
@@ -194,8 +211,11 @@ Client and relay:
 
 ### M0.14 Release smoke test
 
-With the exact file to be published (built by `build-ppc.bash` from the
-tested commit, `setup_block.py show` saying "no setup block"):
+With the exact file to be published (built by `build-ppc.bash --strict`
+from the tested commit, with a toolchain built under a neutral folder, and
+`setup_block.py show` saying "no setup block"). A build that passes only
+without `--strict` carries the toolchain's folder and the builder's user
+name: do not publish it.
 - [ ] Install it on each test Mac with the install line (this repeats the
       M0.10 path).
 - [ ] Key login and password login work; `sshd status` looks right.
