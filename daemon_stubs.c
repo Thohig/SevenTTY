@@ -152,6 +152,15 @@ int new_host_dialog(const unsigned char* hash_pstr)
 	return 0;
 }
 
+/* net.c (ssh_connect_and_auth, run by scp in the daemon) saves the
+   terminal's preferences after each connection.  The daemon's prefs are
+   defaults only, and it must never write the terminal's preferences
+   file: nothing to save.  Returns 1 like a successful save. */
+int save_prefs(void)
+{
+	return 1;
+}
+
 /* net.c (an ssh client's disconnect message): to the sshd log, since
    there is no front tab */
 void printf_i(const char* str, ...)
