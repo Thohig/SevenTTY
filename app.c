@@ -1039,12 +1039,13 @@ static void adjust_window_for_tabs(struct window_context* wc, int tabs_appeared)
 	}
 }
 
-int new_session(struct window_context* wc, enum SESSION_TYPE type)
+/* avoid: a slot not to use (-1 = any), see window_end_session */
+static int new_session_in(struct window_context* wc, enum SESSION_TYPE type, int avoid)
 {
 	if (wc->num_sessions >= MAX_SESSIONS) return -1;
 
 	// find a free slot in global sessions array
-	int idx = find_free_session_slot(-1);
+	int idx = find_free_session_slot(avoid);
 	if (idx < 0) return -1;
 
 	init_session(&sessions[idx]);
@@ -1122,29 +1123,16 @@ int new_session(struct window_context* wc, enum SESSION_TYPE type)
 	return idx;
 }
 
-void close_session(int idx)
+/* after a tab went away or was replaced: the window title, the File
+   menu and a redraw follow the window's active tab */
+static void window_tabs_changed(struct window_context* wc)
 {
-	if (idx < 0 || idx >= MAX_SESSIONS) return;
-	if (!sessions[idx].in_use) return;
-
-	struct window_context* wc = window_for_session(idx);
-	if (wc == NULL) return;
-	if (wc->num_sessions <= 1) return; // don't close the last session in a window
-
-	/* disconnect, stop the worker, free the session (session.c) */
-	session_teardown(idx);
-	remove_session_from_window(wc, idx);
-
 	// update window title to reflect the now-active session
 	{
 		int new_sid = wc->session_ids[wc->active_session_idx];
 		set_window_title(wc->win, sessions[new_sid].tab_label,
 			strlen(sessions[new_sid].tab_label));
 	}
-
-	// shrink window if tab bar just disappeared (2 -> 1 sessions)
-	if (wc->num_sessions == 1)
-		adjust_window_for_tabs(wc, 0);
 
 	/* update menu state */
 	{
@@ -1183,6 +1171,61 @@ void close_session(int idx)
 	SetPort(wc->win);
 	InvalRect(&(wc->win->portRect));
 	wc->needs_redraw = 1;
+}
+
+void close_session(int idx)
+{
+	if (idx < 0 || idx >= MAX_SESSIONS) return;
+	if (!sessions[idx].in_use) return;
+
+	struct window_context* wc = window_for_session(idx);
+	if (wc == NULL) { session_teardown(idx); return; }   /* no tab (headless) */
+	if (wc->num_sessions <= 1) return; // don't close the last session in a window
+
+	/* disconnect, stop the worker, free the session (session.c) */
+	session_teardown(idx);
+	remove_session_from_window(wc, idx);
+
+	// shrink window if tab bar just disappeared (2 -> 1 sessions)
+	if (wc->num_sessions == 1)
+		adjust_window_for_tabs(wc, 0);
+
+	window_tabs_changed(wc);
+}
+
+int new_session(struct window_context* wc, enum SESSION_TYPE type)
+{
+	return new_session_in(wc, type, -1);
+}
+
+/* end_session() (session.c) for a session that has a window: close its
+   tab, or its window when it is the window's only tab. The last tab of
+   the last window gets a fresh local shell tab instead, so a remote
+   exit never hides or quits SevenTTY; the window stays shown or hidden
+   as it was. The new tab takes another slot when there is one: callers
+   further up the stack (a list after "exit", glob_run_each, the Return
+   key) test in_use of the old slot and must see it free. */
+void window_end_session(int idx)
+{
+	struct window_context* wc = window_for_session(idx);
+	int nidx;
+
+	if (wc == NULL) { session_teardown(idx); return; }
+	if (wc->num_sessions > 1) { close_session(idx); return; }
+	if (num_windows > 1) { close_window((int)(wc - windows)); return; }
+
+	session_teardown(idx);
+	remove_session_from_window(wc, idx);
+	nidx = new_session_in(wc, SESSION_LOCAL, idx);
+	if (nidx < 0) nidx = new_session_in(wc, SESSION_LOCAL, -1);
+	if (nidx < 0)
+	{
+		runlog_line("no memory for a new tab after a remote exit: quitting");
+		close_window((int)(wc - windows));
+		exit_requested = 1;
+		return;
+	}
+	window_tabs_changed(wc);
 }
 
 void switch_session(struct window_context* wc, int idx)

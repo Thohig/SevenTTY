@@ -261,6 +261,17 @@ void session_teardown(int idx)
 	session_teardown_by(idx, TickCount() + SESSION_WORKER_WAIT);
 }
 
+/* End any session: "exit", Ctrl-D or a lost client in an ssh login, a
+   finished ssh exec. A session without a window is torn down here; one
+   with a window goes to app.c, which closes its tab or window, or gives
+   the last window a fresh local tab. Never quits SevenTTY. */
+void end_session(int idx)
+{
+	if (idx < 0 || idx >= MAX_SESSIONS || !sessions[idx].in_use) return;
+	if (window_for_session(idx) == NULL) session_teardown(idx);
+	else window_end_session(idx);
+}
+
 /* slots whose thread outlived their session (it timed out at close) */
 void reap_detached_sessions(void)
 {

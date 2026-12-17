@@ -291,6 +291,10 @@ void session_teardown(int idx);          /* disconnect and free; no window work 
 void session_teardown_by(int idx, unsigned long deadline);
 void reap_detached_sessions(void);
 int session_any_local_worker(void);
+/* end any session, also a window's last tab; never quits SevenTTY.
+   Main thread only. */
+void end_session(int idx);
+void window_end_session(int idx);        /* app.c: end_session with a window */
 
 // window management
 int new_window(void);
