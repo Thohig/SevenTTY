@@ -12,8 +12,8 @@ shell and terminal for Mac OS 7/8/9, itself a fork of
 (Thohig/SevenTTY) first added an SSH server to the terminal, then a
 background-only build of it; now only that server is left. The terminal,
 the ssh, scp and telnet clients, md5sum/sha1sum, wget over https, libvterm,
-libssh2 and mbedtls are gone. The last version with the terminal is on the
-branch `sshd-server`. There is no remote for upstream.
+libssh2 and mbedtls are gone. The last version with the terminal is the tag
+`v1.2.1-terminal`. The default branch is `main`. There is no remote for upstream.
 
 This repository is public: no machine names, addresses, owners, secrets or
 notes about the computers it is tested on, in files or commit messages.
