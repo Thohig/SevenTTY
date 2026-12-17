@@ -992,10 +992,20 @@ static struct
 static void act_add_at(unsigned long secs, int kind, int note, const char* text)
 {
 	DateTimeRec d;
+	char* line;
+	int n;
 	if (A.n >= ACT_QUEUE) return;
 	SecondsToDate(secs, &d);
-	snprintf(A.q[A.n++], ACT_WIDTH, "%04d-%02d-%02d %02d:%02d:%02d %c%c %s", d.year, d.month, d.day,
-	         d.hour, d.minute, d.second, kind, note ? '*' : ' ', text);
+	line = A.q[A.n++];
+	n = snprintf(line, ACT_WIDTH, "%04d-%02d-%02d %02d:%02d:%02d %c%c ", d.year, d.month, d.day,
+	             d.hour, d.minute, d.second, kind, note ? '*' : ' ');
+	if (n < 0 || n >= ACT_WIDTH) n = 0;
+	/* the text is cut to fit; no control characters (a note or a command
+	   name from a client): a CR would start a line of its own in the file,
+	   an ESC would reach the activity tab's terminal */
+	for (; *text && n < ACT_WIDTH - 1; text++, n++)
+		line[n] = ((unsigned char)*text < 0x20 || *text == 0x7f) ? '?' : *text;
+	line[n] = 0;
 }
 
 /* runs of commands from one source become one line ("relay: 7 commands
