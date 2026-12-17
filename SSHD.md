@@ -267,21 +267,64 @@ try it first on a Mac someone can reach. It makes no Startup Items alias yet
 (this comes once its boot behaviour has passed its tests); start it by hand
 or by a handover.
 
-**Install and start**, from a terminal copy that serves sshd now:
+**Moving to it** from a SevenTTY that serves sshd now (any version with
+`sshd handover`, v1.2.0-sshd on):
 
 ```bash
 ssh mac@<address> 'unbin - SevenTTYd' < build-ppc/SevenTTYd.bin
 ssh mac@<address> 'sshd handover 300; open SevenTTYd'
 ```
 
-The terminal stops its server at logout, and the daemon binds port 22 (it
-tries for 2 minutes). Log in again: `sshd status` says `background sshd: this
-program`. A terminal from before the daemon existed tries to take the server and
-its startup item back when its handover time is over: quit it within that
-time (`quit SSH7` in a login to the daemon). A current terminal sees the daemon and leaves the
-server to it; it keeps running as an ssh client and local shell. If the
-daemon has quit or died by the end of the handover time, the terminal takes
-the server back after all (not its startup item).
+What happens:
+
+- SevenTTY stops its server when you log out, and the daemon binds port
+  22. While a SevenTTY runs it tries for 3 minutes (2 minutes otherwise).
+- Once the daemon is reachable (relay link up, if a relay is on), it tells
+  every running SevenTTY that it has the server. A SevenTTY of this
+  version or later ends its handover wait at once and leaves the server,
+  the settings and the startup item to the daemon. If it ran only for
+  sshd (its last window hidden), it quits; with a window it stays open as
+  a terminal and ssh client.
+- An older SevenTTY does not understand that message. Left alone, it
+  would try to take the server back when its handover time is over (and
+  fail, as the daemon holds port 22). At the daemon's first launch (no
+  marker file yet) and when no other daemon runs, the daemon asks such a
+  SevenTTY to quit. That is every older SevenTTY that runs, also one
+  opened by hand at the Mac. At later launches it never quits a
+  SevenTTY: quit an older one yourself (`quit SSH7` in a login to the
+  daemon) within its handover time. A SevenTTY that does not answer
+  within 3 seconds is left alone.
+- Everything carries over, as the files are the same: host key (no new
+  `known_hosts` entry on the client), password, keys, relay, seed and
+  activity. The daemon keeps its own run log (`lastrun`).
+- Log in again: `sshd status` says `background sshd: this program`.
+
+If the daemon has quit or died by the end of the handover time, a current
+SevenTTY takes the server back after all (not its startup item).
+
+**Startup items.** The daemon makes no startup item yet. The old alias
+`SevenTTY sshd` stays in Startup Items and starts SevenTTY at boot, which
+serves sshd after 3 minutes while no daemon runs (below). `sshd status` in
+the daemon names that alias. A later version of the daemon makes its own
+alias, `SevenTTY sshd daemon`, and replaces the old one once it has
+served a login (or listened for 10 minutes); `sshd startitem on` in it
+replaces it at once. From then on, do not let an old SevenTTY run `sshd
+startitem on`: the Mac would start both at boot. `sshd status` in the
+daemon warns when the old alias is back.
+
+**Updating the daemon** works like updating SevenTTY, with a new name
+each time:
+
+```bash
+ssh mac@<address> 'unbin - SevenTTYd-2' < build-ppc/SevenTTYd.bin
+ssh mac@<address> 'sshd handover; open SevenTTYd-2'
+```
+
+The new copy retries port 22 for 3 minutes while the old one runs, and
+asks it to quit once it is reachable. A handover between daemons only
+ever quits background copies, never a terminal. If the new copy has not
+taken over within the handover time (120 s), the old one asks it to quit
+and takes the server back.
 
 **Shared files.** The terminal and the daemon use the same settings, host
 key, seed, debug log, activity file and `known_hosts`. At every launch the
