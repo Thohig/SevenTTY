@@ -499,32 +499,8 @@ static int known_hosts(int session_idx, const char* host, int port)
 	}
 	else if (safe_to_connect && !recognized_key)
 	{
-		DialogPtr dlg = GetNewDialog(DLOG_NEW_HOST, 0, (WindowPtr)-1);
-
-		DialogItemType type;
-		Handle itemH;
-		Rect box;
-
-		GetDialogItem(dlg, 2, &type, &itemH, &box);
-		SetDialogItem(dlg, 2, type, (Handle)NewUserItemUPP(&ButtonFrameProc), &box);
-
-		ControlHandle hash_text_box;
-		GetDialogItem(dlg, 4, &type, &itemH, &box);
-		hash_text_box = (ControlHandle)itemH;
-		SetDialogItemText((Handle)hash_text_box, (ConstStr255Param)hash_string);
-
-		short item;
-		do {
-			ModalDialog(NULL, &item);
-		} while(item != 1 && item != 5);
-
-		if (item == 1)
-		{
-			safe_to_connect = 0;
-		}
-
-		DisposeDialog(dlg);
-		FlushEvents(everyEvent, -1);
+		/* a dialog at the Mac (app.c) */
+		safe_to_connect = new_host_dialog((const unsigned char*)hash_string);
 	}
 
 	if (safe_to_connect && !recognized_key)

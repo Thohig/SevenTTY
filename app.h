@@ -275,6 +275,7 @@ pascal Boolean TwoItemFilter(DialogPtr dlog, EventRecord *event, short *itemHit)
 int password_dialog(int dialog_resource);
 int key_dialog(void);
 int scp_auth_dialog(int* use_password);   /* 1 = ok, 0 = cancel */
+int new_host_dialog(const unsigned char* hash_pstr);   /* 1 = accept */
 
 // session management
 int new_session(struct window_context* wc, enum SESSION_TYPE type);

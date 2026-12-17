@@ -2704,6 +2704,39 @@ int scp_auth_dialog(int* use_password)
 	return item != 6;   /* 6 = cancel */
 }
 
+/* known hosts at the Mac: show a new host's key hash (a Pascal string)
+   and ask whether to trust it (DLOG_NEW_HOST). Moved here from net.c, so
+   that net.c calls no Dialog Manager function itself.
+   1 = accept (item 5), 0 = reject (item 1) */
+int new_host_dialog(const unsigned char* hash_pstr)
+{
+	DialogPtr dlg;
+	DialogItemType type;
+	Handle itemH;
+	Rect box;
+	ControlHandle hash_text_box;
+	short item;
+
+	dlg = GetNewDialog(DLOG_NEW_HOST, 0, (WindowPtr)-1);
+	if (!dlg) return 0;
+
+	GetDialogItem(dlg, 2, &type, &itemH, &box);
+	SetDialogItem(dlg, 2, type, (Handle)NewUserItemUPP(&ButtonFrameProc), &box);
+
+	GetDialogItem(dlg, 4, &type, &itemH, &box);
+	hash_text_box = (ControlHandle)itemH;
+	SetDialogItemText((Handle)hash_text_box, (ConstStr255Param)hash_pstr);
+
+	do {
+		ModalDialog(NULL, &item);
+	} while (item != 1 && item != 5);
+
+	DisposeDialog(dlg);
+	FlushEvents(everyEvent, -1);
+
+	return item == 5;
+}
+
 int intro_dialog(void)
 {
 	// modal dialog setup
