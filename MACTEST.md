@@ -1,0 +1,204 @@
+# Tests on a real Mac
+
+Tests that only a Mac running Mac OS 9 can answer: the host tests and CI
+cannot run the application. Each milestone of the work on sshd adds its
+section here. This file is a checklist of steps and expected results only;
+keep the results, and anything about the machines they ran on, out of the
+repository. Report results by CPU class (G3, G4), not by machine.
+
+`mac` below stands for the Mac's ssh address (`mac@<address>`, or a host
+alias in `~/.ssh/config`); `<host>` is the computer you test from. The
+addresses in the examples are documentation addresses: use your own.
+
+## Common routines
+
+**Install line.** Every test that installs a build uses one exec for the
+handover, so that the new copy's 30 s of bind retries cover it (see SSHD.md,
+"Updating and recovery"):
+
+```bash
+ssh mac 'unbin - SevenTTY-test' < build-ppc/SevenTTY.bin
+ssh mac 'sshd handover; open SevenTTY-test'
+```
+
+`unbin` overwrites nothing: remove an older `SevenTTY-test` first (when it is
+not running), or use a new name. v1.2.0-sshd also knows `sshd handover`.
+
+**Before a test.**
+- `ssh mac lastrun` reports a clean last run; note the output of `ssh mac free`.
+- A second way in works (LAN and relay, if a relay is set up).
+- Before any test that touches the settings: copy `SevenTTY sshd`,
+  `SevenTTY sshd host key` and `SevenTTY random seed` from the Preferences
+  folder into a folder `sshd-backup`.
+- A copy known to work, `SevenTTY-good`, is on the Mac and is never
+  overwritten.
+
+**[at the Mac]** marks steps that need someone at the Mac: restarts, Shut
+Down, settings moved away, sshd stopped.
+
+**Hung client.** If a client hangs, kill it on your side and check that the
+next login gets in within a few seconds: there is only one login slot.
+
+## M0: v1.2.1 before release
+
+Build: `RETRO68_PATH=... ./build-ppc.bash` from a clean checkout; write down
+the sha256 sum it prints. All tests of this section use that one build.
+
+### M0.10 Upgrade from v1.2.0-sshd (most important)
+
+Preparation, on a Mac running v1.2.0-sshd with a password and a key:
+- [ ] Keep copies of the settings and the host key, for example
+      `ssh mac 'tx "<Preferences path>:SevenTTY sshd"' > old-settings.txt`.
+      Check that the file has a `password ` line; keep the copy to yourself.
+- [ ] Copy the old application to `SevenTTY-good` if that is not done yet.
+- [ ] Keep a key login open in another window during the whole test.
+
+Steps and expected results:
+1. [ ] Run the install line.
+   - The new copy's log (`ssh mac 'sshd log'` once it serves) has
+     `--- SevenTTY launched` and `password: old clear-text setting replaced
+     by a hash (N ms, 256 KiB, 1 pass)`.
+   - The log has `another copy runs: the startup item moves here after the
+     first login`.
+   - The old copy quits within about 30 tries of the new copy's bind.
+2. [ ] `ssh mac true` with the key: works, same host key fingerprint, no
+       known_hosts warning.
+3. [ ] `ssh -o PubkeyAuthentication=no mac true` with the right password:
+       works; the log shows `password auth for 'mac': ok (check N ms,
+       256 KiB, 1 pass)`. With a wrong password: refused, and the log shows
+       `wrong user or password (check N ms, ...; failure 1, waiting 2 s)`.
+4. [ ] `ssh mac 'tx "<Preferences path>:SevenTTY sshd"'` shows a
+       `pwhash argon2id 256 1 <32 hex> <64 hex>` line and no `password ` line.
+5. [ ] Quit and relaunch the new copy: the password still works, and the log
+       shows no second conversion.
+6. [ ] Startup item (M0.1). Any login to the new copy moves the alias, so
+       read it from the log afterwards: `ssh mac 'sshd log'` shows `another
+       copy runs: the startup item moves here after the first login` before
+       the first login, then `startup item now points at this copy`.
+       `sshd status` shows `startup item: on`, and the alias in Startup Items
+       points at `SevenTTY-test` (Get Info at the Mac, or the next restart).
+7. [ ] A copy that never binds keeps its hands off the alias:
+       `ssh mac 'unbin - SevenTTY-test2' < build-ppc/SevenTTY.bin`, then
+       `ssh mac 'open SevenTTY-test2'` without `sshd handover`. After 30 s
+       its server gives up (`could not bind port`), and the alias still
+       points at `SevenTTY-test`. Then `ssh mac 'quit SevenTTY-test2'`.
+
+Note any of these: a handover timeout (the old copy takes the server back
+after 120 s), `out of memory (... largest block N)` in the password lines.
+
+### M0.11 Seed requirement [at the Mac]
+
+Move `SevenTTY sshd`, `SevenTTY sshd host key` and `SevenTTY random seed` to
+`sshd-backup`, then launch SevenTTY.
+
+1. [ ] `sshd password test1234` then `sshd start`: refused with the text
+       about no host key yet and `sshd seed` never run. No host key file is
+       created.
+2. [ ] `sshd seed abc`: "too little"; `sshd start` is still refused.
+3. [ ] `sshd seed <32 hex characters>` (for example from `openssl rand -hex
+       16` on the host): "entropy added"; the settings file has `seeded 1`.
+4. [ ] `sshd start`: `generating host key` in the log, the server runs, ssh
+       from the host shows a new fingerprint.
+5. [ ] `sshd autostart on`, quit, launch again: the server starts with no
+       question about the seed.
+6. [ ] Put the files from `sshd-backup` back and relaunch: the old host key
+       is back (same fingerprint as before the test).
+
+### M0.12 First install with a setup block [at the Mac]
+
+On the host (never in the repository or the build folder):
+
+```bash
+python3 -I tools/setup_block.py add build-ppc/SevenTTY.bin <scratch>/SevenTTY-setup.bin \
+    --key ~/.ssh/id_ed25519.pub --startitem --hello 192.0.2.10:8001
+python3 -I tools/setup_block.py show <scratch>/SevenTTY-setup.bin
+sh tools/check_no_setup_block.sh <scratch>/SevenTTY-setup.bin
+```
+
+- [ ] `show` prints the block without the seed; the check exits 1.
+- [ ] Port 8001 is open on the host for the test.
+
+On a Mac without sshd settings (moved to `sshd-backup` as in M0.11):
+
+- A. [ ] Launch the clean build first: the log has no `setup ... applied`
+     line and the settings file is unchanged (marker fix).
+- B. [ ] Run `python3 -I tools/setup_block.py wait-hello --port 8001
+     --known-hosts <scratch>/kh`, then launch the setup build on the Mac.
+     - The window shows "first install", the address and the host key
+       fingerprint.
+     - `wait-hello` prints the same fingerprint and writes `kh`.
+     - The log has `setup <id> applied`, `generating host key` and
+       `hello ... sent`. An alias is in Startup Items.
+- C. [ ] `ssh -o UserKnownHostsFile=<scratch>/kh mac 'sshd status'` works
+     with the key.
+- D. [ ] Quit and launch the same file again: nothing is applied a second
+     time.
+- E. [ ] With a new block and `wait-hello` not running: `hello ...: no
+     connection` after about 10 s, and sshd serves anyway.
+- F. [ ] Last, after `sshd status` and `ls` of Startup Items over ssh look
+     right: restart the Mac. sshd comes up from the startup item.
+
+Afterwards: delete the setup file on the host and on the Mac (it carries the
+key and the seed), and put the settings back from `sshd-backup`.
+
+### M0.13 Ctrl-D, Argon2 timing, regressions
+
+Ctrl-D:
+1. [ ] Local, sshd running, one window with one tab: Ctrl-D on an empty line
+       prints `exit`; the window hides; `ssh mac true` still works.
+2. [ ] Local, sshd stopped (`sshd stop`), one tab: Ctrl-D quits SevenTTY.
+3. [ ] Local, two tabs: Ctrl-D closes only the active tab.
+4. [ ] Local, the End key on an empty line: nothing closes.
+5. [ ] Over ssh, interactive login: Ctrl-D on an empty line ends the login
+       with status 0; SevenTTY keeps running and the Mac shows the tab it
+       showed before.
+6. [ ] Over ssh, the End key: no logout.
+7. [ ] Only note what happens: log in over ssh, close the Mac's local tab at
+       the Mac so the login tab is the window's last, then Ctrl-D remotely.
+       Expected today: the window hides and the client stays connected
+       (fixed later). Kill the client on your side.
+
+Argon2 timing, on the slowest G3 and on a G4:
+- [ ] 5 password logins
+      (`time ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password mac true`)
+      and 2 wrong passwords. Read `check N ms` in `sshd log`; compare
+      `time` with a key login.
+- [ ] Move the mouse during a check: the pointer does not stop for long.
+- [ ] `free` in a local tab before and during a login.
+- [ ] Record median and maximum per CPU class. Decision (plan M0.9): under
+      1 s, keep 256 KiB and 1 pass; over 1 s, or a stuttering pointer, or an
+      `out of memory` line: lower the default.
+
+scp exit status (an sshd on the host that the Mac can reach, e.g. at
+192.0.2.10):
+- [ ] (a) `ssh mac 'scp user@192.0.2.10:/etc/hosts hosts.txt'; echo $?`
+      prints 0.
+- [ ] (b) A file that does not exist on the host: 1.
+- [ ] (c) An upload with a glob that matches 2 files (`scp *.txt
+      user@192.0.2.10:/tmp`): 0, and the last line says
+      `2 file(s) uploaded (0 failed)`.
+- [ ] (d) A large download in the local tab at the Mac, stopped with
+      Ctrl-C: `scp: cancelled`, then `echo $?` prints 130.
+
+Activity lines:
+- [ ] After an ssh login and a few exec commands, press a key at the Mac:
+      the cyan `[since HH:MM over ssh: ...]` line ends with a line break and
+      the prompt is on its own line.
+- [ ] Open the `sshd activity` tab: the `--- today so far: ... ---` line is
+      followed by a line break.
+
+Client and relay:
+- [ ] Cmd-K (or File > Connect) to an ssh host still connects.
+- [ ] If a relay is set up, it is connected again after the update
+      (`sshd status` shows it).
+
+### M0.14 Release smoke test
+
+With the exact file to be published (built by `build-ppc.bash` from the
+tested commit, `setup_block.py show` saying "no setup block"):
+- [ ] Install it on each test Mac with the install line (this repeats the
+      M0.10 path).
+- [ ] Key login and password login work; `sshd status` looks right.
+- [ ] Get Info in the Finder shows 1.2.1 (both the short and the long
+      version).
+- [ ] The next restart brings sshd up from Startup Items.
