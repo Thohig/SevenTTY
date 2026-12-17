@@ -152,10 +152,12 @@ int new_host_dialog(const unsigned char* hash_pstr)
 	return 0;
 }
 
-/* net.c (ssh_connect_and_auth, run by scp in the daemon) saves the
-   terminal's preferences after each connection.  The daemon's prefs are
-   defaults only, and it must never write the terminal's preferences
-   file: nothing to save.  Returns 1 like a successful save. */
+/* net.c's read_thread (the ssh tab's thread, which only app.c starts)
+   saves the terminal's preferences after a connection.  The daemon
+   never starts it, and scp's ssh_connect_and_auth does not save; this
+   keeps the link free of undefined symbols.  It must never write the
+   terminal's preferences file: nothing to save.  Returns 1 like a
+   successful save. */
 int save_prefs(void)
 {
 	return 1;
