@@ -22,6 +22,8 @@ void sshd_mac_output(int session_idx, const char* utf8, size_t len);
    returns a Mac Roman key code for a remote session, or -1 if none */
 int  sshd_mac_getkey(int session_idx);
 int  sshd_mac_is_remote(int session_idx);
+/* session_teardown(): this session is going away (any thread, idempotent) */
+void sshd_mac_session_closed(int session_idx);
 /* 1 = the client of this session asked for a pty (an interactive login or
    "ssh -t mac cmd"); a plain "ssh mac cmd" has none */
 int  sshd_mac_has_tty(int session_idx);

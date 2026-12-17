@@ -249,8 +249,9 @@ void session_teardown_by(int idx, unsigned long deadline)
 	}
 
 	/* while in_use is still 1: the shell closes its redirect file and
-	   its script */
+	   script, sshd notes that its login session has ended */
 	shell_session_closed(idx);
+	sshd_mac_session_closed(idx);
 
 	s->in_use = 0;
 }

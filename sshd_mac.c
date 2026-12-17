@@ -511,6 +511,8 @@ static struct
 	int has_pty, cols, rows;  /* the client asked for a pty, and its size */
 	char exec_cmd[512];
 	int closed_pending;     /* connection ended, main thread must clean up */
+	int ended;              /* the login's session was ended ("exit", tab closed) */
+	int ended_status;       /* its last exit status */
 	int stdin_eof;          /* client sent EOF on the channel (end of stdin) */
 	int exec_status;        /* exit status sent when the exec command ends */
 	int raw_out;            /* sshd_mac_write_raw() is sending */
@@ -1517,6 +1519,7 @@ static void serve_connection(void)
 	S.esc_state = 0; S.utf8_need = 0;
 	S.stdin_eof = 0;
 	S.has_pty = S.cols = S.rows = 0;
+	S.ended = 0;
 	{
 		/* with the password off, "password" is not even offered; through
 		   the relay (the internet) it never is */
@@ -2025,6 +2028,22 @@ int sshd_mac_hw_allowed(int session_idx, int write, char* why, size_t why_len)
 void sshd_mac_logline(const char* msg) { sshd_log("%s", msg); }
 
 int sshd_mac_active(void) { return S.conn != NULL || S.closed_pending; }
+
+/* session_teardown(): a session is going away. For the login's own
+   session sshd_mac_idle ends the login on its next pass; this replaces
+   polling in_use, which missed a slot that new_session() had already
+   handed out again. Safe to call twice. */
+void sshd_mac_session_closed(int session_idx)
+{
+	if (session_idx < 0) return;
+	if (session_idx == S.session_idx)
+	{
+		S.session_idx = -1;
+		S.ended = 1;
+		S.ended_status = shell_get_status(session_idx);
+	}
+	if (session_idx == A.tab) A.tab = -1;
+}
 int sshd_mac_running(void) { return S.running; }
 
 int sshd_mac_has_tty(int session_idx)
@@ -2406,6 +2425,17 @@ static void alias_poll(void)
 	}
 }
 
+/* an exec command is done: its status to the client, and a line in the
+   activity tab (none for "sshd note") */
+static void exec_done(int status)
+{
+	S.exec_status = status;
+	sshd_log("exec finished, status %d", status);
+	if (!S.act_quiet) act_exec(S.act_src, S.act_name, status);
+	S.act_quiet = 0;
+	sshd_exit(S.conn, (uint32_t)status);
+}
+
 void sshd_mac_idle(void)
 {
 	int idx;
@@ -2450,14 +2480,28 @@ void sshd_mac_idle(void)
 	}
 	idx = S.session_idx;
 
-	/* the shell tab was closed ("exit" or by the user) */
-	if (idx >= 0 && !sessions[idx].in_use)
+	/* the session ended under us ("exit", Ctrl-D, or the tab was closed
+	   at the Mac); its output is sent first, then its status */
+	if (S.ended)
 	{
-		S.session_idx = -1;
-		sshd_log("shell tab closed");
-		restore_prev_tab();
-		if (S.conn) { flush_output(); sshd_exit(S.conn, 0); }
 		idx = -1;
+		if (S.conn) flush_output();
+		if (!S.conn || S.tout_len == 0)
+		{
+			S.ended = 0;
+			restore_prev_tab();
+			if (S.exec_mode)
+			{
+				S.exec_running = 0;
+				sshd_log("exec ended its session");
+				if (S.conn) exec_done(S.ended_status);
+			}
+			else
+			{
+				sshd_log("shell tab closed");
+				if (S.conn) sshd_exit(S.conn, (uint32_t)S.ended_status);
+			}
+		}
 	}
 
 	/* keystrokes from the client; a worker thread that reads them itself
@@ -2484,11 +2528,7 @@ void sshd_mac_idle(void)
 		flush_output();
 		if (S.tout_len == 0 && S.conn)
 		{
-			S.exec_status = shell_get_status(sid);
-			sshd_log("exec finished, status %d", S.exec_status);
-			if (!S.act_quiet) act_exec(S.act_src, S.act_name, S.exec_status);
-			S.act_quiet = 0;
-			sshd_exit(S.conn, (uint32_t)S.exec_status);
+			exec_done(shell_get_status(sid));
 			S.session_idx = -1;
 			close_session(sid);
 			restore_prev_tab();
@@ -2500,6 +2540,7 @@ void sshd_mac_idle(void)
 	if (S.closed_pending)
 	{
 		S.closed_pending = 0;
+		S.ended = 0;
 		save_seed();
 		if (S.session_idx >= 0)
 		{

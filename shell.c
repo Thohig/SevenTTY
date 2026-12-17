@@ -136,6 +136,7 @@ static const unsigned short mac_roman_to_unicode[128] = {
 static struct
 {
 	int status;
+	int prev;           /* status before this command ("exit" returns it) */
 	char cmd[32];
 	char line[48];
 	int line_len, line_done;
@@ -175,6 +176,7 @@ static void st_watch(int idx, const char* p, size_t len)
 
 static void st_begin(int idx, const char* cmd)
 {
+	st[idx].prev = shell_get_status(idx);
 	st[idx].status = 0;
 	st[idx].line_len = 0;
 	st[idx].line_done = 0;
@@ -14818,6 +14820,8 @@ static void shell_dispatch(int idx, int argc, char* argv[])
 	else if (strcmp(cmd, "?") == 0)          cmd_help(idx, argc, argv);
 	else if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "quit") == 0)
 	{
+		/* the status of the command before: "ls nosuch; exit" fails */
+		shell_set_status(idx, st[idx].prev);
 		shell_close_tab(idx);
 		return;
 	}

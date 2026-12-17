@@ -481,3 +481,24 @@ the host you test from.
        Cmd-W. Open and close a new tab eight times: every time a tab
        opens (no slot is lost after an nc tab).
 7. [ ] `ssh mac 'echo hi'` still works and its exec tab closes.
+
+### M3.2 teardown hooks; sshd notices a closed session by hook
+
+1. [ ] `ssh -t mac` with at least one other tab open at the Mac; type
+       `exit`. The client returns status 0, the tab closes and the window
+       shows the tab that was active before.
+2. [ ] `ssh mac 'exit'; echo $?` prints 0, and the activity tab gets an
+       exec line for `exit`.
+3. [ ] `ssh mac 'ls nosuch; exit'; echo $?` prints 1.
+4. [ ] In an interactive login: `ls nosuch`, then `exit`: the client's
+       `echo $?` prints 1. Again with `echo ok`, then Ctrl-D: 0.
+5. [ ] [at the Mac] In a local tab: `nc 192.0.2.10 80 > out.txt`, then
+       close the tab with Cmd-W. In another tab `rm out.txt` works (the
+       file is no longer open).
+6. [ ] Two interactive logins in a row, each ended with `exit`: the second
+       one gets a prompt and works normally (nothing left over from the
+       first).
+7. [ ] [at the Mac] During an interactive login (not the window's last
+       tab), close the ssh tab with Cmd-W and at once open a new local tab
+       with File > New Local. The client is disconnected; the new tab
+       shows its banner, and nothing typed in it reaches the client.

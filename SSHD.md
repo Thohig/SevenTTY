@@ -116,7 +116,10 @@ Ctrl-C stopped `run` waiting (the program keeps running) or cancelled an `scp`
 transfer. An incomplete or failed `scp` gives 1; an upload of several files
 (`scp *.txt host:dir`) gives 0 only if every file went through. Lists
 work: `;`, `&&`, `||`. There are no pipes on the Mac side, but pipes on your
-side work as usual. `help` lists all commands.
+side work as usual. `help` lists all commands. `exit` ends the command with
+the status of the command before it (`ls nosuch; exit` gives 1); in an
+interactive login, `exit` and Ctrl-D also return the last status to your
+ssh client.
 
 Moving files (nothing is overwritten; an interrupted transfer is removed):
 
