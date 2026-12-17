@@ -449,11 +449,12 @@ to it:
    old daemon again (`open SevenTTYd`), or go back to the terminal as
    above.
 3. If only the relay answers: the same through the relay.
-4. If nothing answers, someone at the Mac opens `SevenTTY-good`. With the
-   daemon gone it serves after 3 minutes (a current SevenTTY) or at once
-   (an older one, after `sshd start`); `quit S7sd` first if the daemon
-   still runs but does not answer. The steps under "Updating and
-   recovery" above apply from there.
+4. If nothing answers, someone at the Mac types `quit S7sd` in a
+   SevenTTY (if the daemon still runs but does not answer) and opens
+   `SevenTTY-good`. An older SevenTTY starts its server at once (with
+   autostart on); a current one after 3 minutes, or at once with `sshd
+   start`. The steps under "Updating and recovery" above apply from
+   there.
 
 **Memory.** The partition is 3 MB, at least 2.5 MB (Get Info). That is a
 first guess, to be checked with `free` during a password login and an scp
