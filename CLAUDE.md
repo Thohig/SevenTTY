@@ -60,8 +60,13 @@ the toolchain's libc remain until the toolchain is built under a neutral
 folder; `tools/host_paths_allow.txt` lists them. The list is for
 development builds only: they carry the toolchain's folder, and with it the
 builder's user name. A build to publish must pass `build-ppc.bash --strict`,
-which needs a toolchain built under a neutral folder (for example
-`/opt/Retro68-build`).
+which needs a toolchain built under a neutral folder: the Retro68 source
+tree and its build folder both, since newlib records its source path. For
+example `/Users/Shared/Retro68` and `/Users/Shared/Retro68-build`
+(`check_host_paths.sh` accepts `/Users/Shared/`, which names no user) or
+`/opt`. It is a full toolchain build (`build-toolchain.bash --no-68k
+--no-carbon --universal`), not `--skip-thirdparty`, since newlib is built
+with gcc.
 
 Always delete and recreate build directories when cmake config changes (target rename, new files, etc.) — stale CMakeCache.txt causes cryptic errors.
 
