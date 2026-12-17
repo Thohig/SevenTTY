@@ -623,7 +623,9 @@ static struct
 };
 
 static int in_dispatch;
-static int daemon_wait;            /* terminal: a background sshd owned sshd at launch */
+static int daemon_wait;            /* terminal: a background sshd is installed or ran (daemon_poll) */
+static long daemon_absent_since;   /* terminal: TickCount since when none runs; 0 = one runs */
+static int daemon_no_fallback;     /* terminal: "sshd stop" typed: no fallback server */
 #ifdef SSHD_DAEMON
 static long boot_t0;               /* TickCount at launch */
 #endif
@@ -2499,6 +2501,20 @@ static void status_poll(void)
 #define HANDOVER_QUIT_WAIT (20L * 60)
 
 
+/* the Startup Items alias (startitem_create, further down) */
+#ifdef SSHD_DAEMON
+/* its own name: older terminals only repoint an alias named
+   "SevenTTY sshd".  DAEMON_STARTITEM 0: the daemon makes no startup
+   item until its boot behaviour has passed its tests on a Mac
+   (MACTEST.md M4.6 and M4.7) */
+#define STARTITEM_NAME "SevenTTY sshd daemon"
+#ifndef DAEMON_STARTITEM
+#define DAEMON_STARTITEM 0
+#endif
+#else
+#define STARTITEM_NAME "SevenTTY sshd"
+#define DAEMON_STARTITEM 1
+#endif
 static int startitem_exists(void);
 static OSErr startitem_create(void);
 
@@ -2577,11 +2593,15 @@ static void handover_poll(void)
 	if (!SB.on) return;
 	if (S.running) { SB.on = 0; return; }   /* "sshd start" typed meanwhile */
 	if (now - SB.until < 0) return;
-	if (!SB.quit_at && !files_owned())
+	if (!SB.quit_at && !daemon_self() && sshd_daemon_present() == 2)
 	{
-		/* a background sshd took over (or is installed): it keeps the
-		   server, the settings and the startup item */
+		/* a background sshd took over: it keeps the server, the settings
+		   and the startup item.  daemon_poll notices if it goes away.
+		   Only its marker left (it quit or died) is no reason to stay
+		   down: then the server is taken back below. */
 		SB.on = 0;
+		daemon_wait = 1;
+		daemon_absent_since = 0;
 		sshd_log("handover: the background sshd has the server; not taking it back");
 		runlog_line("sshd handover: the background sshd has the server");
 		actk(K_INFO, "handover: the background sshd has the server");
@@ -2598,7 +2618,15 @@ static void handover_poll(void)
 	}
 	if (other_copies(0) > 0 && now - SB.quit_at < HANDOVER_QUIT_WAIT) return;
 	SB.on = 0;
-	if (startitem_exists() && startitem_create() != noErr) sshd_log("could not take back the startup item");
+	if (DAEMON_STARTITEM && files_owned() && startitem_exists() && startitem_create() != noErr)
+		sshd_log("could not take back the startup item");
+	if (!daemon_self() && !files_owned())
+	{
+		/* a daemon is installed but does not run: serve, and leave the
+		   port to it if it runs again (daemon_poll) */
+		daemon_wait = 1;
+		daemon_absent_since = TickCount();
+	}
 	sshd_log("handover: taking the server back");
 	server_start();
 }
@@ -2614,10 +2642,10 @@ static void alias_poll(void)
 {
 	OSErr e;
 	if (!S.alias_pending || !S.running || !S.listening) return;
-	if (!files_owned()) { S.alias_pending = 0; return; }
 	if (!(S.conn && sshd_is_authenticated(S.conn)) &&
 	    TickCount() - S.listen_since < ALIAS_PROBATION) return;
 	S.alias_pending = 0;
+	if (!files_owned()) return;        /* a daemon was installed meanwhile */
 	if (!startitem_exists()) return;   /* removed meanwhile */
 	e = startitem_create();
 	if (e != noErr) sshd_log("could not update the startup item (%d)", (int)e);
@@ -2651,11 +2679,12 @@ void sshd_mac_boot_retry(void)
 		if (S.listening) { boot_done = 1; boot_retrying = 0; }   /* up: done */
 		return;                                                    /* still binding */
 	}
-	if (!sshd_mac_wants_server()) { boot_done = 1; return; }    /* noted at launch */
+	if (!sshd_mac_wants_server()) { boot_done = 1; boot_retrying = 0; return; }   /* noted at launch */
 	if (SB.on) return;                                           /* handing over */
 	if (strcmp(S.last_error, SEED_ERROR) == 0)
 	{
 		boot_done = 1;
+		boot_retrying = 0;
 		daemon_note("SevenTTY sshd cannot make its host key: 'sshd seed' has never run. "
 		            "Quit it (quit S7sd), run sshd seed in SevenTTY, open it again.");
 		return;
@@ -2684,22 +2713,65 @@ void sshd_mac_boot_retry(void)
 
 #endif /* SSHD_DAEMON */
 
-/* The terminal launched while a background sshd was installed or ran:
-   once there is none (it quit and its marker was deleted), sshd is the
-   terminal's again, with the settings as the daemon left them. */
-#define DAEMON_POLL (2L * 60)   /* ticks */
+/* The terminal while a background sshd is installed or ran (daemon_wait:
+   set at launch and by a handover to it).  Checked every 2 s:
+   - none installed any more (it quit and its marker was deleted): sshd
+     is the terminal's again, with the settings as the daemon left them;
+   - it runs: it owns the port.  A server the terminal runs meanwhile
+     stops once no client is connected, so the daemon can bind;
+   - installed but not running for DAEMON_GRACE (it quit or crashed,
+     or nothing launched it after a restart: the daemon makes no
+     startup item yet): the terminal serves, if autostart is on, so the
+     Mac stays reachable.  The daemon still owns the files: no trims,
+     seed saves or startup item here (files_owned). */
+#define DAEMON_POLL  (2L * 60)        /* ticks */
+#define DAEMON_GRACE (3L * 60 * 60)   /* ticks: 3 minutes */
 static long daemon_poll_last;
 
 static void daemon_poll(void)
 {
-	if (!daemon_wait || TickCount() - daemon_poll_last < DAEMON_POLL) return;
-	daemon_poll_last = TickCount();
-	if (sshd_daemon_present() != 0) return;
-	daemon_wait = 0;
-	load_config();
-	sshd_log("the background sshd is gone: sshd belongs to SevenTTY again, autostart %s",
-	         cfg.autostart ? "on" : "off");
-	if (cfg.autostart && (cfg.have_pw || cfg.nkeys > 0)) server_start();
+	long now = TickCount();
+	int d;
+	if (!daemon_wait || now - daemon_poll_last < DAEMON_POLL) return;
+	daemon_poll_last = now;
+	d = sshd_daemon_present();
+	if (d == 0)
+	{
+		daemon_wait = 0;
+		if (S.running)
+		{
+			/* the settings in memory stay: reloading them under a live
+			   server could change them under its thread */
+			sshd_log("the background sshd is gone: sshd belongs to SevenTTY again (server already running)");
+			return;
+		}
+		load_config();
+		sshd_log("the background sshd is gone: sshd belongs to SevenTTY again, autostart %s",
+		         cfg.autostart ? "on" : "off");
+		if (cfg.autostart && (cfg.have_pw || cfg.nkeys > 0)) server_start();
+		return;
+	}
+	if (d == 2)
+	{
+		daemon_absent_since = 0;
+		if (S.running && !S.conn && !SB.on)
+		{
+			sshd_log("the background sshd runs: leaving the server to it");
+			actk(K_INFO, "the background sshd runs: SevenTTY stops its server");
+			server_stop();
+		}
+		return;
+	}
+	/* installed, not running */
+	if (!daemon_absent_since) { daemon_absent_since = now; return; }
+	if (S.running || SB.on || daemon_no_fallback) return;
+	if (now - daemon_absent_since < DAEMON_GRACE) return;
+	daemon_absent_since = now;   /* if the start fails: again after DAEMON_GRACE */
+	if (!sshd_mac_wants_server()) return;
+	sshd_log("the background sshd is installed but has not run for %ld minutes: SevenTTY serves sshd until it runs",
+	         DAEMON_GRACE / 3600);
+	actk(K_WARN, "the background sshd does not run: SevenTTY serves sshd meanwhile");
+	server_start();
 }
 
 /* an exec command is done: its status to the client, and a line in the
@@ -2854,20 +2926,6 @@ void sshd_mac_idle(void)
 /* ------------------------------------------------------------------ */
 /* Startup Items alias, so SevenTTY (and sshd) start after a power cut  */
 /* ------------------------------------------------------------------ */
-
-#ifdef SSHD_DAEMON
-/* its own name: older terminals only repoint an alias named
-   "SevenTTY sshd".  DAEMON_STARTITEM 0: the daemon makes no startup
-   item until its boot behaviour has passed its tests on a Mac
-   (MACTEST.md M4.6 and M4.7) */
-#define STARTITEM_NAME "SevenTTY sshd daemon"
-#ifndef DAEMON_STARTITEM
-#define DAEMON_STARTITEM 0
-#endif
-#else
-#define STARTITEM_NAME "SevenTTY sshd"
-#define DAEMON_STARTITEM 1
-#endif
 
 static OSErr startitem_spec(FSSpec* spec)
 {
@@ -3192,11 +3250,14 @@ void sshd_mac_init(void)
 	{
 		/* a background sshd is installed or runs: it owns the files and
 		   the server.  No trims, setup block, startup item or autostart
-		   here; if it goes away (quit, marker deleted), daemon_poll
-		   starts the server after all */
+		   here.  daemon_poll starts the server after all if the marker
+		   is deleted, or if no daemon runs within DAEMON_GRACE (after a
+		   restart nothing may launch it) */
+		int d = sshd_daemon_present();
 		sshd_log("--- SevenTTY launched (sshd built %s %s): the background sshd %s, it owns sshd",
-		         __DATE__, __TIME__, sshd_daemon_present() == 2 ? "runs" : "is installed");
+		         __DATE__, __TIME__, d == 2 ? "runs" : "is installed (not running)");
 		daemon_wait = 1;
+		daemon_absent_since = d == 2 ? 0 : TickCount();
 		return;
 	}
 	log_trim();
@@ -3208,7 +3269,7 @@ void sshd_mac_init(void)
 #endif
 	/* a new version (SevenTTY-NNN) takes over the startup item; while
 	   another copy runs, only after it has served a login (alias_poll) */
-	if (startitem_exists())
+	if (DAEMON_STARTITEM && startitem_exists())
 	{
 		if (other_copies(0) > 0)
 		{
@@ -3387,6 +3448,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			fail(idx, "sshd: set a password or add a key first (sshd password ... / sshd addkey ...)\r\n");
 			return;
 		}
+		daemon_no_fallback = 0;
 		if (!cfg.have_hostkey && !cfg.seeded)
 		{
 			fail(idx, "sshd: no host key yet, and sshd seed has never run.\r\n"
@@ -3408,6 +3470,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 	else if (strcmp(sub, "stop") == 0)
 	{
 		if (sshd_mac_is_remote(idx)) { fail(idx, "sshd: refusing to stop from inside the ssh session\r\n"); return; }
+		daemon_no_fallback = 1;   /* no fallback server while a daemon is installed */
 		server_stop();
 		print_status(idx);
 	}
