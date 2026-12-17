@@ -1951,6 +1951,10 @@ static int decode_byte(unsigned char b)
 
 int sshd_mac_getkey(int session_idx)
 {
+	/* not the login's session: touch nothing. During auth (the engine
+	   yields in cb_auth_password) S.session_idx is -1, so a caller in
+	   another thread never runs flush_output or sshd_consumed then */
+	if (session_idx < 0 || session_idx != S.session_idx) return -1;
 	flush_output();
 	while (session_idx == S.session_idx && S.rx_len > 0)
 	{

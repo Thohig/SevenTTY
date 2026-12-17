@@ -166,7 +166,10 @@ Do NOT modify files inside these submodule directories.
   platform feeds bytes in (`sshd_feed`) and gets bytes out through callbacks.
   curve25519-sha256 with strict kex (required), ssh-ed25519, chacha20-poly1305,
   password and ed25519 keys. Crypto: Monocypher + own SHA-256. Engine calls
-  never yield.
+  do not yield, except the auth callbacks: `cb_auth_password` yields while
+  it hashes (`pw_yield`) and during the failure delay. That is safe because
+  `S.session_idx` is -1 during auth, and `sshd_mac_getkey()` returns at once
+  for any other session, before it flushes output or reopens the window.
 - **Server thread** (`sshd_mac.c`): a cooperative Thread Manager thread that
   only moves bytes between Open Transport and the engine and queues requests.
 - **Main thread**: all shell work happens in `sshd_mac_idle()`, called from
