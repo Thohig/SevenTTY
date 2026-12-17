@@ -3008,6 +3008,13 @@ static void cmd_telnet(int idx, int argc, char* argv[])
 		telnet_disconnect(new_idx);
 }
 
+/* nc_told: a key at the Mac (cancel or Ctrl-C/D) already printed the
+   end of this nc and a prompt, so nc_finish stays silent.
+   nc_done_at: tick when shell_idle first saw a DONE nc thread it could
+   not reap (0 = not yet); see shell_idle */
+static char nc_told[MAX_SESSIONS];
+static unsigned long nc_done_at[MAX_SESSIONS];
+
 static void cmd_nc(int idx, int argc, char* argv[])
 {
 	/* nc host port — runs inline in the current session */
@@ -3023,6 +3030,8 @@ static void cmd_nc(int idx, int argc, char* argv[])
 	s->telnet_host[255] = '\0';
 	s->telnet_port = (unsigned short)atoi(argv[2]);
 
+	nc_told[idx] = 0;
+	nc_done_at[idx] = 0;
 	if (nc_inline_connect(idx) == 0)
 	{
 		nc_inline_disconnect(idx);
@@ -8907,7 +8916,8 @@ void shell_idle(void)
 	int i;
 	/* nc whose connection closed (or never opened): finish it here, not
 	   at the next key, so ssh exec and lists like "nc a b; ls" go on.
-	   Main thread only; after nc_finish worker_mode is WORKER_NONE */
+	   Main thread only; after nc_finish worker_mode is WORKER_NONE
+	   unless the thread could not be reclaimed */
 	for (i = 0; i < MAX_SESSIONS; i++)
 	{
 		struct session* s = &sessions[i];
@@ -8916,9 +8926,19 @@ void shell_idle(void)
 		if (s->thread_id != kNoThreadID)
 		{
 			session_reap_thread(i, 0);
-			if (s->thread_id != kNoThreadID) continue;   /* next pass */
+			if (s->thread_id != kNoThreadID)
+			{
+				/* try again next pass; after 2 s nc_finish forces the
+				   reap and warns, as a key used to, so an ssh exec
+				   client is not left waiting */
+				if (nc_done_at[i] == 0) nc_done_at[i] = TickCount() | 1;
+				if ((unsigned long)(TickCount() - nc_done_at[i]) < 120) continue;
+			}
 		}
+		nc_done_at[i] = 0;
 		nc_finish(i);
+		if (s->worker_mode == WORKER_NC)
+			nc_done_at[i] = TickCount() | 1;   /* still stuck: retry in 2 s */
 	}
 	shell_chain_idle();
 	if (power_request && !exit_requested && (long)(TickCount() - power_at) >= 0)
@@ -14770,7 +14790,15 @@ static void nc_finish(int idx)
 		s->send_buffer != NULL)
 		return;
 	redir_close(idx);
+	nc_done_at[idx] = 0;
 	if (s->remote == 2) return;
+	if (nc_told[idx])
+	{
+		/* cancel or Ctrl-C/D already said so and printed the prompt
+		   (or a running list prints it when it is done) */
+		nc_told[idx] = 0;
+		return;
+	}
 	vt_write(idx, "\r\n(connection closed)\r\n");
 	if (!chain[idx].active) shell_prompt(idx);
 }
@@ -14806,6 +14834,7 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 			{
 				nc_inline_disconnect(session_idx);
 				redir_close(session_idx);
+				nc_told[session_idx] = 1;
 				s->shell_line_len = 0;
 				s->shell_line[0] = '\0';
 				vt_write(session_idx, "\r\n(disconnected)\r\n");
@@ -14851,6 +14880,7 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 		{
 			nc_inline_disconnect(session_idx);
 			redir_close(session_idx);
+			nc_told[session_idx] = 1;
 			vt_write(session_idx, "\r\n(cancelled)\r\n");
 			shell_prompt(session_idx);
 			return;

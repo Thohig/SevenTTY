@@ -127,14 +127,14 @@ Do NOT modify files inside these submodule directories.
 | `app.h` | ~300 | All shared types: `struct session` (incl. `thread_id`), `struct window_context`, `struct console_metrics`, `struct preferences` |
 | `console.c` | ~2300 | Terminal drawing (color + fast mode), symbol font, 256-color/RGB, font metrics, scrollback, cursor, mouse selection, tab bar |
 | `console.h` | ~42 | Console function prototypes (incl. `output_callback`) |
-| `shell.c` | ~15100 | Local shell: many commands (ls, cd, cat, cp, mv, rm, mkdir, ps, free, df, etc.), wildcards, `;`/`&&`/`\|\|` lists, tab completion, history, FTP client, wget/scp file transfer, test-bench commands (peek/poke, pcicfg, rlist, osa, ...) |
+| `shell.c` | ~15200 | Local shell: many commands (ls, cd, cat, cp, mv, rm, mkdir, ps, free, df, etc.), wildcards, `;`/`&&`/`\|\|` lists, tab completion, history, FTP client, wget/scp file transfer, test-bench commands (peek/poke, pcicfg, rlist, osa, ...) |
 | `sshd_mac.c` | ~3200 | sshd on Mac OS: Open Transport listener, server thread, session tab, `sshd` command, prefs/keys, setup block (`--first`), relay link, handover, activity tab |
 | `sshd-core/sshd.c` | ~900 | Portable SSH-2 server engine, no OS calls (see below) |
 | `sshd-core/pwhash.c` | ~180 | Argon2id password hash for the settings file (`pwhash` line), conversion of old clear-text `password` lines |
 | `input.c` | ~280 | Synthetic mouse/keyboard (`mouse`, `click`, `drag`, `key`): a step script run by a Time Manager task, so a press is released even while the front app tracks the mouse. Moves via `CursorDeviceMoveTo` (Menu Manager tracking ignores the low-memory globals alone; needs `CursorDevicesGlue`), buttons via `MBState` + `PPostEvent` with our own where/modifiers |
 | `runlog.c` | ~300 | Run log with BEGIN/END lines and crash analysis (`lastrun`) |
 | `macbinary.c`, `binhex.c`, `rsrcfork.c` | ~100-220 | MacBinary, BinHex 4.0 and resource fork parsers (host tests in `tools/test_*.c`) |
-| `shell.h` | ~12 | Shell function prototypes |
+| `shell.h` | ~37 | Shell function prototypes |
 | `telnet.c` | ~1070 | Telnet and raw TCP (nc): OT connection, telnet IAC negotiation, read threads, inline nc |
 | `telnet.h` | ~17 | Telnet/nc function prototypes (incl. `tcp_output_callback`) |
 | `net.c` | ~890 | SSH networking: Open Transport TCP, libssh2 session, read thread, known hosts, EAGAIN handling |

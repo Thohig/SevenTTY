@@ -279,14 +279,18 @@ python3 -c 'import socket;s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socke
        `Connection closed (rc=...)` the line `(connection closed)` and the
        prompt come without pressing a key, and only one prompt.
 6. [ ] Local tab [at the Mac]: `nc 192.0.2.99 7777` (nothing answers), then
-       Ctrl-C while it says `Connecting...`: `(cancelled)` and the prompt.
-       Note whether a second `(connection closed)` and prompt follow a
-       moment later (known, harmless; it used to wait for the next key).
+       Ctrl-C while it says `Connecting...`: `(cancelled)`, then exactly
+       one prompt (at once, or a moment later). No `(connection closed)`
+       line may follow, and two prompts are a bug. Repeat with Esc.
 7. [ ] Local tab [at the Mac]: an nc session that you end with Ctrl-C still
-       prints `(disconnected)` and one prompt.
+       prints `(disconnected)` and one prompt, and no `(connection closed)`
+       follows. Then `nc 192.0.2.10 7777` against the one-shot server still
+       prints `(connection closed)` (the flag is cleared per nc).
 8. [ ] `ssh mac 'nc 192.0.2.10 7777'` against `nc -l 7777` that never
        closes: kill the client on your side; the next login
        (`ssh mac true`) gets in within a few seconds. Then check `ssh mac
        ps` or the Mac's tabs: no leftover nc tab. Note what happens.
 9. [ ] `sshd log` shows no line repeated on every idle pass after an nc
-       ended (e.g. `worker thread could not be reclaimed`).
+       ended. If the nc thread cannot be reclaimed (rare), `Warning: worker
+       thread could not be reclaimed.` appears about every 2 s instead of
+       the client hanging silently; note it if you ever see it.
