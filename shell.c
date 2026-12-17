@@ -14311,6 +14311,23 @@ static void glob_run_each(int idx, struct glob_job* g)
 	shell_set_status(idx, worst);
 }
 
+/* exit, quit and Ctrl-D: close the tab, or the window when it is the
+   last tab. The last window is hidden while sshd runs, so that an exit
+   (also one typed in an ssh login) does not quit the server; Cmd-Q
+   still quits. */
+static void shell_close_tab(int idx)
+{
+	struct window_context* wc = window_for_session(idx);
+	if (wc && wc->num_sessions > 1)
+		close_session(idx);
+	else if (wc && num_windows > 1)
+		close_window(wc - windows);
+	else if (hide_window_of_session(idx))
+		vt_write(idx, "sshd is running: window hidden instead of quitting (Cmd-Q quits)\r\n");
+	else
+		exit_requested = 1;
+}
+
 static void shell_execute_one(int idx, char* line)
 {
 	char line_copy[SHELL_LINE_MAX];
@@ -14511,17 +14528,7 @@ static void shell_dispatch(int idx, int argc, char* argv[])
 	else if (strcmp(cmd, "?") == 0)          cmd_help(idx, argc, argv);
 	else if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "quit") == 0)
 	{
-		{
-			struct window_context* wc = window_for_session(idx);
-			if (wc && wc->num_sessions > 1)
-				close_session(idx);
-			else if (wc && num_windows > 1)
-				close_window(wc - windows);
-			else if (hide_window_of_session(idx))
-				vt_write(idx, "sshd is running: window hidden instead of quitting (Cmd-Q quits)\r\n");
-			else
-				exit_requested = 1;
-		}
+		shell_close_tab(idx);
 		return;
 	}
 	else
@@ -14787,14 +14794,8 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 	{
 		if (s->shell_line_len == 0)
 		{
-			struct window_context* wc = window_for_session(session_idx);
 			vt_write(session_idx, "exit\r\n");
-			if (wc && wc->num_sessions > 1)
-				close_session(session_idx);
-			else if (wc && num_windows > 1)
-				close_window(wc - windows);
-			else
-				exit_requested = 1;
+			shell_close_tab(session_idx);
 		}
 		return;
 	}
