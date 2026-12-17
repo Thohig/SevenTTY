@@ -156,6 +156,14 @@ In a command line it prints only the data (and errors) and sends nothing:
 stdin is not passed on. In an interactive login, type a line and press
 Return to send it; Ctrl-C ends `nc`.
 
+`scp` from the Mac to another computer asks for the password, or the key
+passphrase, in your terminal over ssh, without echo, and shows nothing at
+the Mac: `scp: password or key? [P/k]`, then `password:`. Ctrl-C cancels
+(status 130). A command line needs a terminal for that: `ssh -t mac@<address>
+'scp user@192.0.2.10:/etc/hosts h.txt'`; without `-t` scp refuses with
+`needs a terminal: use ssh -t` (status 1). Key login uses the key files set
+once at the Mac in File > Connect.
+
 `ssh` and `telnet` are refused inside an ssh login (exit status 1): they
 would open a window, and for `ssh` a dialog, at the Mac. Use `nc` for raw
 TCP and `scp` for files.

@@ -12584,6 +12584,8 @@ static void* scp_worker_thread(void* arg)
 	else
 		scp_upload(idx);
 
+	/* the password or passphrase is not needed any more */
+	memset(s->scp_password, 0, sizeof(s->scp_password));
 	s->worker_mode = WORKER_NONE;
 	s->thread_state = DONE;
 	s->thread_command = WAIT;
@@ -12594,11 +12596,70 @@ static void* scp_worker_thread(void* arg)
 	return 0;
 }
 
-/* show SCP auth dialog: pick password/key, then prompt for credentials.
-   populates s->scp_password, scp_pubkey_path, scp_privkey_path, scp_use_key.
-   returns 1=ok 0=cancel. */
-static int scp_auth_prompt(struct session* s)
+/* scp over ssh: ask the client in its terminal, never at the Mac. Key
+   login uses the key files of the terminal's preferences (File >
+   Connect); prefs is not changed. 1 = ok, 0 = cancelled, -1 = refused
+   (message printed) */
+static int scp_auth_terminal(int idx)
 {
+	struct session* s = &sessions[idx];
+	char ans[4];
+	int have_keys, use_key;
+
+	/* refuse before any prompt: without a pty the answers would come
+	   from the command's stdin, and the client would echo a password */
+	if (!sshd_mac_has_tty(idx))
+	{
+		vt_write(idx, "scp: needs a terminal: use ssh -t\r\n");
+		return -1;
+	}
+	have_keys = prefs.pubkey_path != NULL && prefs.pubkey_path[0] != '\0' &&
+	            prefs.privkey_path != NULL && prefs.privkey_path[0] != '\0';
+	use_key = prefs.auth_type == USE_KEY && have_keys;   /* the default */
+
+	if (!shell_read_line(idx, use_key ? "scp: password or key? [p/K] " :
+	                     "scp: password or key? [P/k] ", ans, sizeof(ans), 0, 0))
+		return 0;
+	if (ans[0] == 'p' || ans[0] == 'P') use_key = 0;
+	else if (ans[0] == 'k' || ans[0] == 'K') use_key = 1;
+	else if (ans[0] != '\0')
+	{
+		vt_write(idx, "scp: answer p (password) or k (key)\r\n");
+		return -1;
+	}
+
+	if (!use_key)
+	{
+		if (!shell_read_line(idx, "password: ", s->scp_password,
+		                     sizeof(s->scp_password), SRL_SECRET, 0))
+			return 0;
+		s->scp_use_key = 0;
+		s->scp_pubkey_path[0] = '\0';
+		s->scp_privkey_path[0] = '\0';
+		return 1;
+	}
+	if (!have_keys)
+	{
+		vt_write(idx, "scp: no key files set; choose them once at the Mac "
+		              "(File > Connect) or use a password\r\n");
+		return -1;
+	}
+	if (!shell_read_line(idx, "key passphrase (Return for none): ", s->scp_password,
+	                     sizeof(s->scp_password), SRL_SECRET, 0))
+		return 0;
+	copy_cstr_trunc(s->scp_pubkey_path, sizeof(s->scp_pubkey_path), prefs.pubkey_path);
+	copy_cstr_trunc(s->scp_privkey_path, sizeof(s->scp_privkey_path), prefs.privkey_path);
+	s->scp_use_key = 1;
+	return 1;
+}
+
+/* pick password or key, then read the credentials: in the client's
+   terminal for an ssh login, else in dialogs at the Mac.
+   populates s->scp_password, scp_pubkey_path, scp_privkey_path, scp_use_key.
+   returns 1=ok 0=cancel -1=refused (message printed). */
+static int scp_auth_prompt(int idx)
+{
+	struct session* s = &sessions[idx];
 	DialogPtr dlg;
 	DialogItemType type;
 	Handle itemH;
@@ -12612,6 +12673,8 @@ static int scp_auth_prompt(struct session* s)
 	char* saved_privkey;
 	int ok;
 	unsigned int plen;
+
+	if (s->remote) return scp_auth_terminal(idx);
 
 	/* TEInit + InitDialogs may not have been called yet if the user
 	   went straight to local shell without opening any dialog first */
@@ -12945,11 +13008,15 @@ static void cmd_scp(int idx, int argc, char** argv)
 	}
 
 	/* prompt for auth method + credentials (runs on main thread) */
-	if (!scp_auth_prompt(s))
 	{
-		vt_write(idx, "scp: cancelled\r\n");
-		shell_set_status(idx, 130);
-		return;
+		int r = scp_auth_prompt(idx);
+		if (r < 0) { shell_set_status(idx, 1); return; }
+		if (r == 0)
+		{
+			vt_write(idx, "scp: cancelled\r\n");
+			shell_set_status(idx, 130);
+			return;
+		}
 	}
 
 	/* set up thread state */
