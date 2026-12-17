@@ -56,4 +56,8 @@ ELSE()
   set_target_properties(SevenTTYd PROPERTIES COMPILE_FLAGS "${SEVENTTY_COMPILE_FLAGS}")
   set_target_properties(SevenTTYd PROPERTIES LINK_FLAGS "${SEVENTTY_LINK_FLAGS}")
   target_link_libraries(SevenTTYd ${SEVENTTY_LIBS})
+# after every link: no dialog, window, menu or TextEdit calls can be reached
+  add_custom_command(TARGET SevenTTYd POST_BUILD
+    COMMAND sh ${CMAKE_SOURCE_DIR}/tools/check_daemon_link.sh $<TARGET_FILE:SevenTTYd> ${CMAKE_NM} $<TARGET_OBJECTS:SevenTTYd>
+    COMMAND_EXPAND_LISTS VERBATIM)
 ENDIF()

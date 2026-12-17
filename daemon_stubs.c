@@ -27,7 +27,6 @@
 /* no windows: every loop over windows[] is empty */
 struct window_context windows[MAX_WINDOWS];
 int num_windows = 0;
-int active_window = 0;
 
 /* the terminal's preferences as init_prefs() sets them, minus display,
    palette and fonts.  Never read from or written to the terminal's
