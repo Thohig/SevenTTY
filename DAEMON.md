@@ -8,7 +8,8 @@ daemon, `SevenTTYd`, which makes no startup item yet (`DAEMON_STARTITEM`
 daemon through `ssh` to 127.0.0.1 instead of Apple events, which is still
 untested. Of step 8 the activity view from the file is built; the server
 stays in the terminal until the daemon has proven itself (MACTEST.md M5,
-then two weeks without an unclean `lastrun`).
+then two weeks without an unclean `lastrun`); the removal waits on the
+branch `terminal-without-sshd`.
 
 ## Goal
 
@@ -291,6 +292,13 @@ Interfaces) and a test on a Mac before the next one starts.
    - [ ] The server out of the terminal: only after two weeks on every
      Mac without an unclean `lastrun` in the daemon and at least one
      handover between daemons, with `SevenTTY-good` kept as the fallback.
+     The work is done and waits, unmerged, on the local branch
+     `terminal-without-sshd` (shared `sshd_config.c` and `sshd_files.c`,
+     the terminal's `sshd_ctl.c` and `sshd_stub.c`, MACTEST.md M6) until
+     the daemon has met that criterion. It also needs the daemon's own
+     startup item (`DAEMON_STARTITEM` 1): without a server in the
+     terminal, the old `SevenTTY sshd` alias brings sshd back after a
+     restart only while it points at a terminal with a server.
 
 ## Rejected
 
