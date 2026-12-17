@@ -1550,11 +1550,11 @@ static void shell_handle_update(EventRecord* evt)
 /* one turn of a nested key loop on the main thread (y/n, --more--,
    shell_read_line). Returns 1 = a key in *evt, 0 = nothing yet,
    -1 = leave now: quit was asked for, or the ssh client is gone.
-   Of the high-level events only the quit Apple event is taken from the
-   queue (EventAvail peeks at the head without removing it): ae_quit sets
-   exit_requested and the reply goes back, so the Finder's Shut Down does
-   not wait on us. Any other high-level event stays queued for the main
-   loop. A remote session takes keys only from its client: keys typed at
+   High-level events are taken and dispatched as in the main loop: the
+   handlers (app.c) ignore oapp/odoc/pdoc, and ae_quit sets
+   exit_requested, so the reply goes back and the Finder's Shut Down does
+   not wait on us. Leaving an odoc at the head of the queue would hide a
+   quit behind it. A remote session takes keys only from its client: keys typed at
    the Mac are dropped. Waits with WaitNextEvent, so other processes get
    time as well. */
 static int shell_wait_event(int idx, EventRecord* evt)
@@ -1564,14 +1564,12 @@ static int shell_wait_event(int idx, EventRecord* evt)
 	if (exit_requested) return -1;
 	if (shell_remote_gone(idx)) return -1;
 	if (shell_remote_event(idx, evt)) return 1;
-	if (EventAvail(highLevelEventMask, &hl) && hl.what == kHighLevelEvent &&
-	    (OSType)hl.message == kCoreEventClass &&
-	    (((unsigned long)(unsigned short)hl.where.v << 16) |
-	      (unsigned short)hl.where.h) == (unsigned long)kAEQuitApplication)
+	if (EventAvail(highLevelEventMask, &hl) && hl.what == kHighLevelEvent)
 	{
-		if (WaitNextEvent(highLevelEventMask, &hl, 0, NULL))
+		if (WaitNextEvent(highLevelEventMask, &hl, 0, NULL) &&
+		    hl.what == kHighLevelEvent)
 			AEProcessAppleEvent(&hl);
-		return -1;
+		if (exit_requested) return -1;
 	}
 	if (WaitNextEvent(everyEvent & ~highLevelEventMask, evt, 10, NULL))
 	{
@@ -1634,9 +1632,11 @@ int shell_read_line(int idx, const char* prompt, char* buf, int max,
 	if (!sessions[idx].remote || !sshd_mac_has_tty(idx)) return 0;
 
 	lp_init(&lp, buf, max, (flags & SRL_SECRET) != 0);
+	/* before the prompt: srl_out can yield when the channel is full, and
+	   sshd_mac_idle must not take the answer's keys meanwhile */
+	if (worker) sessions[idx].key_reader = 1;
 	srl_out(idx, prompt ? prompt : "");
 	t0 = TickCount();
-	if (worker) sessions[idx].key_reader = 1;
 
 	while (r == LP_MORE)
 	{
@@ -8466,7 +8466,7 @@ static void cmd_ftp(int idx, int argc, char** argv)
 			return;
 		}
 		if (!shell_read_line(idx, "password: ", s->ftp_password,
-		                     sizeof(s->ftp_password), SRL_SECRET, 0))
+		                     sizeof(s->ftp_password), SRL_SECRET, SRL_WAIT_TICKS))
 		{
 			vt_write(idx, "ftp: cancelled\r\n");
 			shell_set_status(idx, 130);
@@ -12643,7 +12643,8 @@ static int scp_auth_terminal(int idx)
 	use_key = prefs.auth_type == USE_KEY && have_keys;   /* the default */
 
 	if (!shell_read_line(idx, use_key ? "scp: password or key? [p/K] " :
-	                     "scp: password or key? [P/k] ", ans, sizeof(ans), 0, 0))
+	                     "scp: password or key? [P/k] ", ans, sizeof(ans), 0,
+	                     SRL_WAIT_TICKS))
 		return 0;
 	if (ans[0] == 'p' || ans[0] == 'P') use_key = 0;
 	else if (ans[0] == 'k' || ans[0] == 'K') use_key = 1;
@@ -12656,7 +12657,7 @@ static int scp_auth_terminal(int idx)
 	if (!use_key)
 	{
 		if (!shell_read_line(idx, "password: ", s->scp_password,
-		                     sizeof(s->scp_password), SRL_SECRET, 0))
+		                     sizeof(s->scp_password), SRL_SECRET, SRL_WAIT_TICKS))
 			return 0;
 		s->scp_use_key = 0;
 		s->scp_pubkey_path[0] = '\0';
@@ -12670,7 +12671,7 @@ static int scp_auth_terminal(int idx)
 		return -1;
 	}
 	if (!shell_read_line(idx, "key passphrase (Return for none): ", s->scp_password,
-	                     sizeof(s->scp_password), SRL_SECRET, 0))
+	                     sizeof(s->scp_password), SRL_SECRET, SRL_WAIT_TICKS))
 		return 0;
 	copy_cstr_trunc(s->scp_pubkey_path, sizeof(s->scp_pubkey_path), prefs.pubkey_path);
 	copy_cstr_trunc(s->scp_privkey_path, sizeof(s->scp_privkey_path), prefs.privkey_path);
@@ -13000,6 +13001,7 @@ static void cmd_scp(int idx, int argc, char** argv)
 		s->thread_command = WAIT;
 		s->thread_state = DONE;
 		s->thread_id = kNoThreadID;
+		memset(s->scp_password, 0, sizeof(s->scp_password));
 		printf_s(idx, "scp: failed to create worker thread (err=%d)\r\n", (int)err);
 		return;
 	}

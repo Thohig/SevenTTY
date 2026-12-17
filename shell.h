@@ -29,11 +29,17 @@ void shell_term_out(int session_idx, const char* buf, size_t len, int judge);
    never into a redirect file. 1 = a line in buf; 0 = cancelled (Ctrl-C,
    Esc, Ctrl-D on an empty line), client gone, quit, timeout, not a remote
    session, or no pty ("ssh mac cmd" without -t): callers test
-   sshd_mac_has_tty() first to say why. buf is wiped unless 1.
+   sshd_mac_has_tty() first to say why. buf is wiped unless 1. A lone
+   Esc from the client never arrives as a key (the terminal decoder
+   waits for the rest of an escape sequence), so over ssh only Ctrl-C
+   cancels.
    SRL_WORKER: the caller is a worker thread (no WaitNextEvent).
-   timeout_ticks 0 = none */
+   timeout_ticks 0 = none. On the main thread a prompt blocks the event
+   loop (sshd_mac_idle, other windows), so main-thread callers pass
+   SRL_WAIT_TICKS as well. */
 #define SRL_SECRET 1   /* no echo */
 #define SRL_WORKER 2
+#define SRL_WAIT_TICKS (120L * 60)   /* 2 minutes, like LoginGraceTime */
 int shell_read_line(int session_idx, const char* prompt, char* buf, int max,
                     int flags, long timeout_ticks);
 

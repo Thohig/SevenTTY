@@ -401,8 +401,8 @@ static int remote_accept_host(int session_idx, const char* hash_string)
 	snprintf(prompt, sizeof(prompt),
 	         "Host key fingerprint: SHA256:%s\r\n"
 	         "Accept and save this host key? (yes/no) ", fp);
-	/* 2 minutes, like a server's LoginGraceTime */
-	if (!shell_read_line(session_idx, prompt, ans, sizeof(ans), SRL_WORKER, 120L * 60))
+	if (!shell_read_line(session_idx, prompt, ans, sizeof(ans), SRL_WORKER,
+	                     SRL_WAIT_TICKS))
 		return 0;
 	for (i = 0; ans[i]; i++)
 		if (ans[i] >= 'A' && ans[i] <= 'Z') ans[i] = (char)(ans[i] - 'A' + 'a');
