@@ -156,6 +156,10 @@ In a command line it prints only the data (and errors) and sends nothing:
 stdin is not passed on. In an interactive login, type a line and press
 Return to send it; Ctrl-C ends `nc`.
 
+`ssh` and `telnet` are refused inside an ssh login (exit status 1): they
+would open a window, and for `ssh` a dialog, at the Mac. Use `nc` for raw
+TCP and `scp` for files.
+
 ## Updating and recovery
 
 Keep a copy that is known to work on every Mac, named `SevenTTY-good`, and

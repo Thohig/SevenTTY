@@ -3033,6 +3033,14 @@ static void cmd_open(int idx, int argc, char* argv[]);   /* with the application
 
 static void cmd_ssh(int idx, int argc, char* argv[])
 {
+	/* an ssh login would open a tab and the connect dialog at the Mac,
+	   where nobody may be; refuse before prefs is touched */
+	if (sessions[idx].remote)
+	{
+		vt_write(idx, "ssh: opens a window at the Mac; not available over ssh (scp works)\r\n");
+		shell_set_status(idx, 1);
+		return;
+	}
 	/* parse: ssh [user@]host[:port] */
 	if (argc > 1)
 	{
@@ -3107,6 +3115,13 @@ static void cmd_telnet(int idx, int argc, char* argv[])
 	struct window_context* wc;
 	int new_idx;
 
+	/* a telnet tab would open at the Mac, out of the client's reach */
+	if (sessions[idx].remote)
+	{
+		vt_write(idx, "telnet: opens a window at the Mac; not available over ssh (nc works)\r\n");
+		shell_set_status(idx, 1);
+		return;
+	}
 	if (argc < 2)
 	{
 		vt_write(idx, "usage: telnet <host> [port]\r\n");
