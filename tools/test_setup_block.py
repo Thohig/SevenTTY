@@ -24,6 +24,9 @@ spec.loader.exec_module(sb)
 fails = 0
 
 
+# the string constant read_setup() searches for, as it sits in a build
+CODE_MARK = b"%c %s\0\0\0#SevenTTY-setup-1\0\0\0ssh-"
+
 def check(ok, what):
     global fails
     print("%s %s" % ("ok  " if ok else "FAIL", what))
@@ -94,9 +97,11 @@ def unit_tests():
     check(raises(sb.parse_hostport, "192.0.2.1:0"), "--hello port 0: refused")
     check(sb.parse_hostport("192.0.2.1:8001") == ("192.0.2.1", 8001), "--hello IPv4:port")
 
-    # MacBinary
-    data, rsrc = os.urandom(3001), os.urandom(701)
+    # MacBinary. Every real build holds the bare marker (followed by a NUL)
+    # as a string in its code; that must not count as a block.
+    data, rsrc = os.urandom(1500) + CODE_MARK + os.urandom(1480), os.urandom(701)
     app = macbinary(data, rsrc)
+    check(sb.find_block(data) is None, "the marker string in the code is no block")
     out = sb.add_block(app, blk)
     _, _, d2, r2, _, v = sb.parse_macbinary(out)
     check(v == 2 and d2 == data + blk and r2 == rsrc, "block appended to the data fork, resource fork kept")
@@ -167,7 +172,7 @@ def hello_roundtrip():
 def integration(encoder, decoder):
     with tempfile.TemporaryDirectory() as t:
         p = lambda n: os.path.join(t, n)
-        data, rsrc = os.urandom(3001), os.urandom(701)
+        data, rsrc = os.urandom(1500) + CODE_MARK + os.urandom(1480), os.urandom(701)
         open(p("data.in"), "wb").write(data)
         open(p("rsrc.in"), "wb").write(rsrc)
         subprocess.run([encoder, p("data.in"), p("rsrc.in"), p("app.bin")], check=True, stdout=subprocess.DEVNULL)

@@ -32,6 +32,9 @@ import urllib.parse
 
 MARK = b"#SevenTTY-setup-1"
 END = b"#end"
+# A block is the marker followed by a line break. The bare marker, followed
+# by a NUL, is also in every build: it is the string read_setup() looks for.
+BLOCK_RE = re.compile(rb"#SevenTTY-setup-\d+[\r\n]")
 SETUP_MAX = 4096          # the Mac reads only the last 4096 bytes of the data fork
 MAX_KEYS = 8              # MAX_KEYS in sshd_mac.c
 COMMENT_MAX = 47          # key_comment[48] in sshd_mac.c
@@ -167,13 +170,13 @@ def make_block(keys, autostart=True, startitem=False, password_off=False, hello=
 def find_block(data):
     """The block text at the end of a data fork (as read_setup() finds it), or None."""
     tail = data[-SETUP_MAX:]
-    i = tail.rfind(MARK)
-    return None if i < 0 else tail[i:]
+    found = [m.start() for m in re.finditer(re.escape(MARK) + rb"[\r\n]", tail)]
+    return tail[found[-1]:] if found else None
 
 
 def add_block(app_bin, block):
     hdr, secondary, data, rsrc, rest, version = parse_macbinary(app_bin)
-    if MARK in app_bin:
+    if BLOCK_RE.search(app_bin):
         raise SetupError("the file already carries a setup block; start from a clean build")
     if not rsrc:
         raise SetupError("no resource fork: this is not a SevenTTY application")

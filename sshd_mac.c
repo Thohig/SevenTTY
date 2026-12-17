@@ -2559,8 +2559,10 @@ static long read_setup(char* text, long max)
 	if (FSRead(ref, &n, buf) != noErr && n <= 0) n = 0;
 	FSClose(ref);
 	buf[n] = 0;
-	for (i = n - ml; i >= 0; i--)
-		if (memcmp(buf + i, SETUP_MARK, ml) == 0)
+	/* a block is the marker followed by a line break; the bare marker,
+	   followed by a NUL, is this string constant in our own code */
+	for (i = n - ml - 1; i >= 0; i--)
+		if (memcmp(buf + i, SETUP_MARK, ml) == 0 && (buf[i + ml] == '\r' || buf[i + ml] == '\n'))
 		{
 			long len = n - i - ml;
 			if (len > max - 1) len = max - 1;
