@@ -128,7 +128,7 @@ Do NOT modify files inside these submodule directories.
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `app.c` | ~2900 | Main event loop, windows and tabs (`new_session`, `close_session`, `close_window`), menus, preferences, dialogs, ssh client connection, key batching |
+| `app.c` | ~3000 | Main event loop, windows and tabs (`new_session`, `close_session`, `close_window`), menus, preferences, dialogs, ssh client connection, key batching |
 | `session.c` | ~470 | Session slots without windows: `sessions[]`, `exit_requested`, `init_session`, thread reaping, `session_teardown()` (disconnect, worker wait, free; no window work), `end_session()`, `new_headless_session(history)`, `FSpPathFromLocation`. Linked by the daemon too |
 | `app.h` | ~300 | All shared types: `struct session` (incl. `thread_id`), `struct window_context`, `struct console_metrics`, `struct preferences` |
 | `console.c` | ~2300 | Terminal drawing (color + fast mode), symbol font, 256-color/RGB, font metrics, scrollback, cursor, mouse selection, tab bar |
@@ -148,7 +148,7 @@ Do NOT modify files inside these submodule directories.
 | `shell.h` | ~60 | Shell function prototypes |
 | `telnet.c` | ~1070 | Telnet and raw TCP (nc): OT connection, telnet IAC negotiation, read threads, inline nc |
 | `telnet.h` | ~20 | Telnet/nc function prototypes (incl. `tcp_output_callback`) |
-| `net.c` | ~890 | SSH networking: Open Transport TCP, libssh2 session, read thread, known hosts, EAGAIN handling |
+| `net.c` | ~910 | SSH networking: Open Transport TCP, libssh2 session, read thread, known hosts, EAGAIN handling |
 | `net.h` | ~27 | Network function prototypes |
 | `debug.c` | ~200 | libssh2 and Open Transport error code to string conversion |
 | `debug.h` | ~12 | Debug macros: `OT_CHECK()`, `SSH_CHECK()` |
