@@ -1,11 +1,14 @@
 name: host tests
 
 # Runs the tests that build on Linux: the sshd engine (hardening checks
-# and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer),
-# the password hashes, the run log and MacBinary parsers, the prompt
-# line editor and the activity file summaries; and checks that the
-# daemon's sources call no dialogs. The Mac applications (SevenTTY,
-# SevenTTYd) need Retro68 and are not built here.
+# and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer,
+# and a -Werror compile), the password hashes, the run log (terminal and
+# daemon builds), the MacBinary round trip, the prompt line editor and
+# the activity file summaries; tests the release check scripts (setup
+# block, host paths, no dialogs in the daemon's sources, the daemon link
+# check with a stand-in nm and toolchain), the setup block tool, and
+# compiles relay.py. The Mac applications (SevenTTY, SevenTTYd) need
+# Retro68 and are not built here.
 
 on:
   push:
@@ -122,7 +125,7 @@ jobs:
           sh tools/check_daemon_link.sh fake.xcoff ./fake_nm
           printf '00001000 T .InitGraf\n00001010 T .StopAlert\n' > syms.txt
           if sh tools/check_daemon_link.sh fake.xcoff ./fake_nm; then exit 1; fi
-          # no file given: a usage error, not a pass
+          # no nm given: a usage error, not a pass
           if sh tools/check_daemon_link.sh fake.xcoff; then exit 1; fi
           # undefined symbols: a stand-in toolchain folder whose import
           # library provides InitGraf only
