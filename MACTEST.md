@@ -500,8 +500,9 @@ the host you test from.
        first).
 7. [ ] [at the Mac] During an interactive login (not the window's last
        tab), close the ssh tab with Cmd-W and at once open a new local tab
-       with File > New Local. The client is disconnected; the new tab
-       shows its banner, and nothing typed in it reaches the client.
+       with File > New Local. The client is disconnected with status 0
+       (also after `ls nosuch` just before); the new tab shows its banner,
+       and nothing typed in it reaches the client.
 
 ### M3.3 end_session(): also a window's last tab
 

@@ -14611,7 +14611,12 @@ static void glob_run_each(int idx, struct glob_job* g)
 static void shell_close_tab(int idx)
 {
 	struct window_context* wc;
-	if (sessions[idx].remote) { end_session(idx); return; }
+	if (sessions[idx].remote)
+	{
+		sshd_mac_shell_exit(idx);
+		end_session(idx);
+		return;
+	}
 	wc = window_for_session(idx);
 	if (wc && wc->num_sessions > 1)
 		close_session(idx);

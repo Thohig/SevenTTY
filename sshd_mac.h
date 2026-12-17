@@ -24,6 +24,9 @@ int  sshd_mac_getkey(int session_idx);
 int  sshd_mac_is_remote(int session_idx);
 /* session_teardown(): this session is going away (any thread, idempotent) */
 void sshd_mac_session_closed(int session_idx);
+/* the login's session is about to end by "exit" or Ctrl-D: its client
+   gets the last status (otherwise 0) */
+void sshd_mac_shell_exit(int session_idx);
 /* 1 = the client of this session asked for a pty (an interactive login or
    "ssh -t mac cmd"); a plain "ssh mac cmd" has none */
 int  sshd_mac_has_tty(int session_idx);

@@ -516,7 +516,8 @@ static struct
 	char exec_cmd[512];
 	int closed_pending;     /* connection ended, main thread must clean up */
 	int ended;              /* the login's session was ended ("exit", tab closed) */
-	int ended_status;       /* its last exit status */
+	int ended_status;       /* its last exit status (0 if closed at the Mac) */
+	int shell_exit;         /* the session is ending by "exit" or Ctrl-D */
 	int stdin_eof;          /* client sent EOF on the channel (end of stdin) */
 	int exec_status;        /* exit status sent when the exec command ends */
 	int raw_out;            /* sshd_mac_write_raw() is sending */
@@ -2044,10 +2045,21 @@ void sshd_mac_session_closed(int session_idx)
 	{
 		S.session_idx = -1;
 		S.ended = 1;
-		S.ended_status = shell_get_status(session_idx);
+		/* "exit" and Ctrl-D return the last status; a tab closed at
+		   the Mac (Cmd-W, close box) returns 0 */
+		S.ended_status = S.shell_exit ? shell_get_status(session_idx) : 0;
+		S.shell_exit = 0;
 	}
 	if (session_idx == A.tab) A.tab = -1;
 }
+
+/* shell_close_tab(): the login's session ends by "exit" or Ctrl-D, so
+   its teardown reports the last status to the client */
+void sshd_mac_shell_exit(int session_idx)
+{
+	if (session_idx >= 0 && session_idx == S.session_idx) S.shell_exit = 1;
+}
+
 int sshd_mac_running(void) { return S.running; }
 
 int sshd_mac_has_tty(int session_idx)
@@ -2179,6 +2191,7 @@ static void open_remote_session(int exec_mode)
 	S.prev_sid = windows[wid].num_sessions > 0 ? windows[wid].session_ids[windows[wid].active_session_idx] : -1;
 
 	shell_next_session_remote(exec_mode ? 2 : 1);
+	S.shell_exit = 0;
 	S.opening = 1;
 	idx = new_session(&windows[wid], SESSION_LOCAL);
 	S.opening = 0;
@@ -2203,6 +2216,7 @@ static void open_exec_session(void)
 	sshd_log("opening exec (no tab)");
 	S.prev_sid = -1;   /* no tab of ours to give back */
 
+	S.shell_exit = 0;
 	shell_next_session_remote(2);
 	S.opening = 1;
 	idx = new_headless_session();
