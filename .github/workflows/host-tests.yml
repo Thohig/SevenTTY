@@ -66,5 +66,8 @@ jobs:
           printf 'code#SevenTTY-setup-1\nid x\n#end\n' > dirty.bin
           sh tools/check_no_setup_block.sh clean.bin
           if sh tools/check_no_setup_block.sh dirty.bin; then exit 1; fi
+      - name: Setup block tool
+        # uses the MacBinary test programs built in the round trip step
+        run: python3 -I tools/test_setup_block.py ./test_macbin_encode ./test_macbinary
       - name: Relay compiles
         run: python3 -I -m py_compile tools/relay.py
