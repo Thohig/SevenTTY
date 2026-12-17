@@ -1,11 +1,14 @@
 # Plan: sshd as a background-only application
 
-Status: steps 1 to 4 are done in code and wait for their tests on a Mac
-(MACTEST.md, M1 to M4). Headless exec (step 2) is behind a setting that is
-off by default (`sshd exec headless on`). Step 4 builds the daemon,
-`SevenTTYd`, which makes no startup item yet (`DAEMON_STARTITEM` 0), and
-takes the minimum of step 5 along (a marker file; the terminal leaves the
-files alone). Steps 5 to 8 are not built otherwise.
+Status: steps 1 to 5 and 7 are done in code and wait for their tests on
+a Mac (MACTEST.md, M1 to M5). Headless exec (step 2) is behind a setting
+that is off by default (`sshd exec headless on`). Step 4 builds the
+daemon, `SevenTTYd`, which makes no startup item yet (`DAEMON_STARTITEM`
+0). Of step 6 only the status file is built; the terminal controls the
+daemon through `ssh` to 127.0.0.1 instead of Apple events, which is still
+untested. Of step 8 the activity view from the file is built; the server
+stays in the terminal until the daemon has proven itself (MACTEST.md M5,
+then two weeks without an unclean `lastrun`).
 
 ## Goal
 
@@ -218,11 +221,27 @@ Interfaces) and a test on a Mac before the next one starts.
      minutes (`daemon_poll`), and yields the port once a daemon runs, so a
      restart without a daemon startup item does not leave the Mac without
      sshd; a handover to a daemon that quit is taken back.
-   - [ ] Older terminals still repoint an alias named `SevenTTY sshd` and
-     take the server back after a handover; the daemon's own alias has
-     another name.
+   - [x] The daemon's alias has a name of its own, `SevenTTY sshd daemon`,
+     and its creator. Older terminals only repoint an alias named
+     `SevenTTY sshd`. Once the daemon makes its alias (`DAEMON_STARTITEM`
+     1), it replaces that old alias after its probation (one login or 10
+     minutes), or at once with `sshd startitem on`; it is recognized by
+     its Finder info (alias, creator `SSH7`), never resolved, so no mount
+     dialog can come up (`legacy_alias`). Until then the old alias stays:
+     after a restart it is what brings sshd back (the terminal's fallback).
+     `sshd status` in the daemon names it.
+   - [x] The daemon writes its window-title text to `SevenTTY sshd
+     status`; the terminal reads it once a second while a daemon runs and
+     only when length or date changed (`ext_status_poll`).
 
-6. **Terminal to daemon control.** `sshd ...` typed in the terminal is sent
+6. **Terminal to daemon control.** Reduced for now: the terminal refuses
+   changing `sshd` commands while the daemon runs and points to `ssh
+   <user>@127.0.0.1`, a login to the daemon through Open Transport's
+   loopback with the usual rules (no `sshd hw`, one login slot). Whether
+   loopback works on 8.6 to 9.2 is MACTEST.md M4.4 step 10. The Apple event
+   protocol below is left until loopback proves unusable. The status file
+   is built (step 5).
+   The deferred design: `sshd ...` typed in the terminal is sent
    as an Apple event with a protocol version field. The daemon queues it
    and runs it from its top-level loop only, never while a remote command
    is running (nested loops act only on quit). Long commands reply with
@@ -231,7 +250,22 @@ Interfaces) and a test on a Mac before the next one starts.
    `keyAddressAttr` gives the sender's process on 8.6 to 9.2 must be
    checked on hardware.
 
-7. **Migration and handover.** The daemon's `other_copies` also requires
+7. **Migration and handover.** Done in code (MACTEST.md M5.3, M5.4):
+   - [x] `other_copies()` is `copies_of(creator, background, ask_quit)`;
+     the daemon counts and quits only background-only daemons.
+   - [x] While another daemon or a terminal runs, the daemon retries port
+     22 for 180 s (`BIND_TRIES_HANDOVER`), as an old copy given `sshd
+     handover` over ssh stops only at logout.
+   - [x] After a takeover the daemon sends `S7sd`/`yild` to every
+     terminal and waits up to 3 s for each reply (`terminals_yield`). A
+     terminal with this code ends its standby at once (`ae_has_server`,
+     `yield_to_daemon`) and quits if its last window is hidden (it only
+     ran for sshd). One without a handler (errAEEventNotHandled) is older
+     and gets a quit, but only at the daemon's first launch (the marker
+     was missing) when no other daemon ran (`legacy_quit_ok`). No answer:
+     left alone.
+
+   The original plan: the daemon's `other_copies` also requires
    `modeOnlyBackground`. A running old SevenTTY with sshd is ended through
    its standby path once the daemon is up; a guarded legacy quit (only
    after `S.took_over`) covers copies older than that. Never filter quit
@@ -242,6 +276,18 @@ Interfaces) and a test on a Mac before the next one starts.
 8. **Remove the server from the terminal**, once the daemon has run for a
    while. The activity can be shown in the terminal by reading the
    activity file (a new `act_file.c`, testable on the host).
+   - [x] `act_file.c`: the line format, the summaries (`act_summarize`)
+     and the day filter (`act_day_lines`) on a memory buffer, without
+     Toolbox calls; host test `tools/test_act_file.c` in CI, with the
+     expected summaries taken from the code before the move.
+   - [x] The terminal follows the activity file while a daemon is
+     installed (`act_tail`): new whole lines go into its activity tab,
+     a trimmed file reloads it, relay logins bring it to the front, and
+     the `[since ...]` line counts the daemon's lines. That line now
+     starts at the terminal's launch, not at midnight.
+   - [ ] The server out of the terminal: only after two weeks on every
+     Mac without an unclean `lastrun` in the daemon and at least one
+     handover between daemons, with `SevenTTY-good` kept as the fallback.
 
 ## Rejected
 
@@ -259,6 +305,10 @@ Interfaces) and a test on a Mac before the next one starts.
 - Whether `ssh` to 127.0.0.1 (OT loopback) works on 8.6 to 9.2, so the
   terminal can control the daemon without Apple events (step 6).
 - Whether `nmResp` -1 removes a note cleanly on 8.6 to 9.2.
+- Whether `AESend` with `kAEWaitReply` to an application without a
+  handler for the event reports `errAEEventNotHandled` (as the result or
+  in the reply) on 8.6 to 9.2: the legacy quit of step 7 depends on it.
+  If it does not, an older terminal is not quit and must be quit by hand.
 
 Answered: `-Wl,-gc-sections` does not hide undefined references. A test
 link of the daemon's objects gives the same undefined list with and without
