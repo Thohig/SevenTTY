@@ -49,6 +49,8 @@ void shell_power_finish(void);
 
 /* exit status of the last command; lists ("a && b") in progress */
 void shell_set_status(int session_idx, int status);
+/* session_teardown(): the session is going away (redirect, script, list) */
+void shell_session_closed(int session_idx);
 int  shell_get_status(int session_idx);
 int  shell_chain_pending(int session_idx);
 

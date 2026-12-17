@@ -14593,6 +14593,7 @@ static void glob_run_each(int idx, struct glob_job* g)
 		g->argv[g->slot] = g->names[k];
 		if (g->header) printf_s(idx, "%s==> %s <==\r\n", k ? "\r\n" : "", g->names[k]);
 		shell_dispatch(idx, g->argc, g->argv);
+		if (!sessions[idx].in_use) return;   /* "exit" ended the session */
 		st_now = shell_get_status(idx);
 		if (st_now > worst) worst = st_now;
 		if (sessions[idx].worker_mode != WORKER_NONE) break;   /* went async: stop here */
@@ -14956,6 +14957,17 @@ void shell_init(int session_idx)
 	vt_write(session_idx, "type 'help' for commands\r\n\r\n");
 
 	shell_prompt(session_idx);
+}
+
+/* session_teardown(), just before the slot is freed: close what the
+   shell holds for it. The exit status (st) stays readable. */
+void shell_session_closed(int session_idx)
+{
+	if (session_idx < 0 || session_idx >= MAX_SESSIONS) return;
+	redir_close(session_idx);
+	if (script[session_idx].active) script_abort(session_idx);
+	chain[session_idx].active = 0;
+	rl_end(session_idx);
 }
 
 /* nc ended (peer closed, connect failed, or disconnect in progress):

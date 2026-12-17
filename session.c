@@ -248,6 +248,10 @@ void session_teardown_by(int idx, unsigned long deadline)
 		s->shell_history = NULL;
 	}
 
+	/* while in_use is still 1: the shell closes its redirect file and
+	   its script */
+	shell_session_closed(idx);
+
 	s->in_use = 0;
 }
 
