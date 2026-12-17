@@ -574,3 +574,133 @@ status'` shows `exec: headless`. Recovery if exec breaks: `ssh -t mac`, then
 12. [ ] `ssh mac 'sshd exec headless off'`: the next `ssh mac 'echo hi'`
         opens and closes an exec tab as before. An older build started
         with the same settings file runs exec in a tab.
+
+## M4: the background sshd (SevenTTYd)
+
+Both programs come from one build: `build-ppc/SevenTTY.bin` and
+`build-ppc/SevenTTYd.bin`. Do these tests on a Mac someone can reach,
+with `SevenTTY-good` on it. Before the first daemon run, in the terminal:
+`sshd startitem off` (so a restart cannot start a broken setup) and note
+`ssh mac free`. "Recovery" below is SSHD.md, "Background sshd", "Back to
+the terminal".
+
+### M4.1 the terminal with a daemon installed (terminal build only)
+
+1. [ ] Install the new terminal with the install line. `ssh mac 'sshd
+       daemon'` says `no background sshd`; `sshd status` has no
+       `background sshd` line. Everything else as before.
+2. [ ] [at the Mac] Create the marker by hand: in a local tab `echo x >
+       "<Preferences path>:SevenTTY sshd daemon"`. `sshd status` shows
+       `background sshd: installed (not running)`. `sshd user x` still
+       works (no daemon runs); set it back.
+3. [ ] [at the Mac] Quit and open the terminal: it does not start its
+       server (`sshd status`: stopped), and the sshd log says the
+       background sshd owns sshd. The startup item is unchanged.
+4. [ ] [at the Mac] `sshd daemon forget`: within 2 s the server starts
+       (autostart on), and ssh logins work again.
+
+### M4.4 first run of the daemon [at the Mac]
+
+1. [ ] `ssh mac 'unbin - SevenTTYd' < build-ppc/SevenTTYd.bin`, then
+       `ssh mac 'sshd handover 300; open SevenTTYd'`. Within 2 minutes a
+       new `ssh mac 'sshd status'` answers with `background sshd: this
+       program`. No window, tab or menu appears at the Mac, and SevenTTYd
+       is not in the Application menu. `ssh mac ps` lists it with `S7sd`.
+2. [ ] The terminal keeps running; after its 300 s its `sshd status` (at
+       the Mac) shows `stopped` and `background sshd: running`, and the
+       sshd log has `the background sshd has the server`. The startup
+       item still points where it did. `sshd user x` in the terminal is
+       refused with the hint to log in.
+3. [ ] In `ssh -t mac`: prompt, line editing, arrow-up history, `ls`,
+       `cat`, `help` paged by the client's height, `rm -i` answered from
+       the client. `exit` ends the login with the last status; the daemon
+       keeps running (a new login works). Again with Ctrl-D.
+4. [ ] `ssh mac 'echo hi; ls nosuch'; echo $?`: `hi`, then not 0.
+       `ssh mac 'unbin - t.bin' < build-ppc/SevenTTY.bin` works; remove
+       `t.bin`.
+5. [ ] `ssh mac 'wget http://192.0.2.10/big.bin x.bin'; echo $?` is 0;
+       scp to and from the Mac from inside `ssh -t mac` asks for the
+       password in the client.
+6. [ ] Through the relay, if one is set up: a login works, and the menu
+       bar icon blinks at the Mac during it.
+7. [ ] `sshd activity` prints today's lines, with the logins above;
+       `lastrun` shows `SevenTTY sshd run log`. The terminal's `lastrun`
+       still shows its own log.
+8. [ ] `for i in $(seq 30); do ssh mac 'echo ok' >/dev/null; done; ssh mac
+       free`: the free memory matches the first login within a few KB.
+9. [ ] `ssh mac 'telnet 127.0.0.1 23'; echo $?` and `ssh mac 'ssh x@y'`:
+       refused, status 1; nothing appears at the Mac.
+10. [ ] From the terminal at the Mac: `ssh mac@127.0.0.1` (loopback to the
+        daemon). Write down whether it works: the plan for terminal
+        control depends on it.
+11. [ ] Rollback: `ssh mac 'sshd daemon forget; open SevenTTY-good; sshd
+        quit'`. After logout the daemon quits (`ps` at the Mac) and within
+        30 s an ssh login reaches the terminal. Repeat with the new
+        terminal build instead of `SevenTTY-good`: it starts its server
+        once the daemon is gone.
+12. [ ] With the daemon running: `quit S7sd` in the terminal. It quits
+        cleanly; its next launch reports no crash (no note).
+13. [ ] Special > Restart with the daemon running (and its startup item
+        off): the Finder does not report that it could not quit, and
+        `SevenTTY sshd run log` ends with a quit line.
+14. [ ] Get Info on SevenTTYd shows 3072 K preferred and 2560 K minimum,
+        and the Finder shows the application icon.
+
+### M4.6 notes [at the Mac]
+
+1. [ ] With the daemon running, cut the power (or press reset). After the
+       restart, open SevenTTYd by hand: an alert with a beep says it did
+       not quit normally. `lastrun` in a login shows the old run, and
+       `sshd activity` has the line. Clicking OK removes the alert; the
+       Mac keeps running normally afterwards (nmResp -1 removes the
+       request).
+2. [ ] A normal launch after a clean quit: no alert.
+3. [ ] Copy the settings away (backup!), remove `seeded 1` and the host
+       key file, open the daemon: an alert names `sshd seed`. Put the
+       backup back.
+4. [ ] `sshd autostart off` in the terminal while the daemon is not
+       running, then open the daemon: an alert says the server does not
+       start. Set autostart on again.
+5. [ ] Optional, only on a test system: Open Transport off in Extensions
+       Manager, restart, open the daemon: an alert names Open Transport,
+       and the daemon quits about a minute later without hanging.
+
+### M4.7 boot retries [at the Mac]
+
+For these the daemon needs a Startup Items alias, which it does not make
+yet: make one by hand (Make Alias in the Finder, into Startup Items) and
+remove the terminal's alias.
+
+1. [ ] Unplug Ethernet, restart, plug it in after one minute: an ssh login
+       works within about 10 s after the Mac has its address, and the
+       sshd log shows the retries (each error once).
+2. [ ] No network for more than 10 minutes after boot: one alert says sshd
+       could not start, with the error, and the Finder stays responsive
+       (no CPU load from the daemon).
+3. [ ] Handover between two daemon copies: `ssh mac 'unbin - SevenTTYd-2'
+       < build-ppc/SevenTTYd.bin`, then `ssh mac 'sshd handover; open
+       SevenTTYd-2'`. The new copy answers within 2 minutes, the old one
+       has quit, and `sshd status` names SevenTTYd-2.
+4. [ ] The terminal's own handover still takes at most 30 s (install line
+       with the terminal).
+
+### M4.8 idle sleep
+
+1. [ ] Time `ssh mac true` ten times with the daemon idle, and ten times
+       with the terminal serving: write down both.
+2. [ ] [at the Mac] Scroll a long document in SimpleText and copy a large
+       folder in the Finder, with the daemon idle and without it: no
+       visible difference.
+3. [ ] An interactive login to the daemon feels as quick as one to the
+       terminal (typing, `ls` of a large folder).
+
+### M4.9 partition
+
+With virtual memory off, then on, in a login to the daemon: `free` (1)
+idle, (2) while a second client logs in with a password (Argon2; it waits
+for the first login), (3) during `ssh mac 'unbin - big' < 2mb.bin`, (4)
+during a wget. Write down the lowest free and largest block of each.
+
+1. [ ] At least 300 KB free at the worst point, with VM off.
+2. [ ] If not: the partition in `constants.r` (`DAEMON_*_PARTITION`) needs
+       to grow; if far more is free, it can shrink.
