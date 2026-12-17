@@ -11,6 +11,10 @@ sshd_mac.c
 sshd_mac.h
 act_file.c
 act_file.h
+cfg_file.c
+cfg_file.h
+keydecode.c
+keydecode.h
 nc.c
 nc.h
 input.c

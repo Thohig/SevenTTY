@@ -43,6 +43,8 @@
 #include "sshd-core/sha256.h"
 #include "sshd-core/pwhash.h"
 #include "act_file.h"
+#include "cfg_file.h"
+#include "keydecode.h"
 #include "daemon.h"
 
 #define TX_SIZE      65536u   /* encrypted bytes waiting for OTSnd */
@@ -110,28 +112,9 @@ static void pool_random(uint8_t* out, size_t len)
 /* preference files (in System Folder:Preferences)                     */
 /* ------------------------------------------------------------------ */
 
-#define MAX_KEYS 8
+#define MAX_KEYS CFG_MAX_KEYS
 
-static struct
-{
-	unsigned short port;
-	char user[32];
-	int have_pw;             /* password login: Argon2id hash, never the password */
-	pwhash pw;
-	int autostart;
-	int hw;                 /* peek/poke/pcicfg allowed over ssh (LAN only) */
-	int nkeys;
-	uint8_t keys[MAX_KEYS][32];
-	char key_comment[MAX_KEYS][48];
-	uint8_t hostkey[32];
-	int have_hostkey;
-	int seeded;             /* "sshd seed" has run: a host key may be made */
-	char setupid[24];       /* first-install block already applied */
-	unsigned long relay_ip; /* sshd relay: 0 = none saved */
-	unsigned short relay_port;
-	char relay_secret[72];
-	int relay_on;           /* "sshd relay off" keeps address and secret */
-} cfg;
+static struct sshd_cfg cfg;
 
 #define RELAY_ACTIVE (cfg.relay_ip && cfg.relay_on)
 
@@ -172,8 +155,6 @@ static int pw_set(const char* pw)
 	cfg.have_pw = 1;
 	return 1;
 }
-
-static int parse_ipv4(const char* s, unsigned long* ip);
 
 static void c2pstr_n(Str255 out, const char* s)
 {
@@ -301,40 +282,6 @@ static void log_show(int idx)
 	}
 }
 
-static int b64val(int c)
-{
-	if (c >= 'A' && c <= 'Z') return c - 'A';
-	if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-	if (c >= '0' && c <= '9') return c - '0' + 52;
-	if (c == '+') return 62;
-	if (c == '/') return 63;
-	return -1;
-}
-
-/* "ssh-ed25519 AAAAC3Nza... comment" -> raw 32-byte key */
-static int parse_pubkey(const char* line, uint8_t key[32], char* comment, size_t clen)
-{
-	uint8_t blob[64]; int bl = 0, acc = 0, bits = 0;
-	const char* p = line;
-	if (strncmp(p, "ssh-ed25519 ", 12) != 0) return 0;
-	p += 12;
-	while (*p && *p != ' ' && *p != '=' && bl < (int)sizeof(blob))
-	{
-		int v = b64val((unsigned char)*p++);
-		if (v < 0) return 0;
-		acc = (acc << 6) | v; bits += 6;
-		if (bits >= 8) { bits -= 8; blob[bl++] = (uint8_t)(acc >> bits); }
-	}
-	/* blob = string "ssh-ed25519" (4+11) + string key (4+32) = 51 bytes */
-	if (bl != 51 || blob[3] != 11 || memcmp(blob + 4, "ssh-ed25519", 11) != 0 || blob[18] != 32)
-		return 0;
-	memcpy(key, blob + 19, 32);
-	while (*p == '=') p++;
-	while (*p == ' ') p++;
-	if (comment) { strncpy(comment, p, clen - 1); comment[clen - 1] = 0; }
-	return 1;
-}
-
 #define CFG_FILE   "SevenTTY sshd"
 #define HKEY_FILE  "SevenTTY sshd host key"
 #define SEED_FILE  "SevenTTY random seed"
@@ -343,16 +290,13 @@ static int save_config(void);
 
 static void load_config(void)
 {
-	static char text[4096];
+	static char text[CFG_TEXT_MAX];
 	long n;
 	char* line;
 	int migrated = 0;
 	unsigned long migrate_ms = 0;
 
-	memset(&cfg, 0, sizeof(cfg));
-	cfg.port = 22;
-	log_enabled = 1;
-	strcpy(cfg.user, "mac");
+	cfg_defaults(&cfg);
 
 	n = read_file(CFG_FILE, text, sizeof(text) - 1);
 	if (n > 0)
@@ -362,19 +306,25 @@ static void load_config(void)
 		while (line && *line)
 		{
 			char* next = line;
+			int r;
 			while (*next && *next != '\r' && *next != '\n') next++;
 			if (*next) *next++ = 0; else next = NULL;
 
-			if (strncmp(line, "port ", 5) == 0) cfg.port = (unsigned short)atoi(line + 5);
-			else if (strncmp(line, "user ", 5) == 0) { strncpy(cfg.user, line + 5, sizeof(cfg.user) - 1); }
-			else if (strncmp(line, "pwhash ", 7) == 0 || strncmp(line, "password ", 9) == 0)
+			r = cfg_parse_line(&cfg, line);
+			if (r == CFGL_BAD)
+			{
+				/* the secret and the key are left out of the log */
+				char what[12] = "";
+				sscanf(line, "%11s", what);
+				sshd_log("settings: unusable '%s' line ignored", what);
+			}
+			else if (r == CFGL_PASSWORD)
 			{
 				/* "password <pw>" is the clear-text line of older
 				   versions: hash it and write the file again */
 				uint8_t salt[PWHASH_SALT];
 				void* work = NULL;
 				Ptr mem = NULL;
-				int r;
 				UnsignedWide t0;
 				Microseconds(&t0);
 				if (line[1] == 'a')
@@ -393,38 +343,12 @@ static void load_config(void)
 					         "password login is off", (long)MaxBlock());
 				else sshd_log("unreadable password line in the settings: password login is off");
 			}
-			else if (strncmp(line, "autostart ", 10) == 0) cfg.autostart = atoi(line + 10);
-			else if (strncmp(line, "hw ", 3) == 0) cfg.hw = atoi(line + 3);
-			else if (strncmp(line, "log ", 4) == 0) log_enabled = atoi(line + 4);
-			else if (strcmp(line, "seeded 1") == 0) cfg.seeded = 1;
-			else if (strncmp(line, "setup ", 6) == 0) { strncpy(cfg.setupid, line + 6, sizeof(cfg.setupid) - 1); }
-			else if (strncmp(line, "relay ", 6) == 0 || strncmp(line, "relay-off ", 10) == 0)
-			{
-				/* "relay-off" keeps a relay that is turned off; older
-				   versions ignore that line, so they do not dial it */
-				char ipbuf[24], sec[72];
-				unsigned port;
-				int on = line[5] == ' ';
-				cfg.relay_on = on;
-				if (sscanf(line + (on ? 6 : 10), "%23s %u %71s", ipbuf, &port, sec) == 3 &&
-				    parse_ipv4(ipbuf, &cfg.relay_ip) && port > 0 && port < 65536)
-				{
-					cfg.relay_port = (unsigned short)port;
-					strcpy(cfg.relay_secret, sec);
-				}
-				else cfg.relay_ip = 0;
-			}
-			else if (strncmp(line, "key ", 4) == 0 && cfg.nkeys < MAX_KEYS)
-			{
-				if (parse_pubkey(line + 4, cfg.keys[cfg.nkeys], cfg.key_comment[cfg.nkeys],
-				                 sizeof(cfg.key_comment[0])))
-					cfg.nkeys++;
-			}
 			line = next;
 		}
 		/* no copy of an old clear-text password stays in memory */
 		memset(text, 0, sizeof(text));
 	}
+	log_enabled = cfg.log;
 
 	cfg.have_hostkey = read_file(HKEY_FILE, cfg.hostkey, 32) == 32;
 	if (migrated)
@@ -437,55 +361,14 @@ static void load_config(void)
 	}
 }
 
-static void b64enc(const uint8_t* in, int n, char* out)
-{
-	static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-	int i;
-	for (i = 0; i + 2 < n; i += 3)
-	{
-		*out++ = t[in[i] >> 2]; *out++ = t[((in[i] & 3) << 4) | (in[i+1] >> 4)];
-		*out++ = t[((in[i+1] & 15) << 2) | (in[i+2] >> 6)]; *out++ = t[in[i+2] & 63];
-	}
-	if (i < n)
-	{
-		*out++ = t[in[i] >> 2];
-		if (i + 1 < n) { *out++ = t[((in[i] & 3) << 4) | (in[i+1] >> 4)]; *out++ = t[(in[i+1] & 15) << 2]; }
-		else { *out++ = t[(in[i] & 3) << 4]; *out++ = '='; }
-		*out++ = '=';
-	}
-	*out = 0;
-}
-
 static int save_config(void)
 {
-	static char text[4096];
-	int i;
-	char* p = text;
-	p += sprintf(p, "port %u\r", (unsigned)cfg.port);
-	p += sprintf(p, "user %s\r", cfg.user);
-	if (cfg.have_pw)
-	{
-		char pl[PWHASH_LINE];
-		pwhash_format(&cfg.pw, pl);
-		p += sprintf(p, "%s\r", pl);
-	}
-	p += sprintf(p, "autostart %d\r", cfg.autostart);
-	p += sprintf(p, "hw %d\r", cfg.hw);
-	p += sprintf(p, "log %d\r", log_enabled);
-	if (cfg.seeded) p += sprintf(p, "seeded 1\r");
-	if (cfg.setupid[0]) p += sprintf(p, "setup %s\r", cfg.setupid);
-	if (cfg.relay_ip)
-		p += sprintf(p, "%s %lu.%lu.%lu.%lu %u %s\r", cfg.relay_on ? "relay" : "relay-off", cfg.relay_ip >> 24, (cfg.relay_ip >> 16) & 255,
-		             (cfg.relay_ip >> 8) & 255, cfg.relay_ip & 255, (unsigned)cfg.relay_port, cfg.relay_secret);
-	for (i = 0; i < cfg.nkeys; i++)
-	{
-		uint8_t blob[51]; char b64[80];
-		blob[0] = blob[1] = blob[2] = 0; blob[3] = 11; memcpy(blob + 4, "ssh-ed25519", 11);
-		blob[15] = blob[16] = blob[17] = 0; blob[18] = 32; memcpy(blob + 19, cfg.keys[i], 32);
-		b64enc(blob, 51, b64);
-		p += sprintf(p, "key ssh-ed25519 %s %s\r", b64, cfg.key_comment[i]);
-	}
-	return write_file(CFG_FILE, text, p - text, 'TEXT');
+	static char text[CFG_TEXT_MAX];
+	long n;
+	cfg.log = log_enabled;
+	n = cfg_format(&cfg, text, sizeof(text));
+	if (n < 0) { sshd_log("settings: too long to save"); return -1; }
+	return write_file(CFG_FILE, text, n, 'TEXT');
 }
 
 static void save_seed(void)
@@ -530,8 +413,7 @@ static struct
 	uint8_t* rx; size_t rx_head, rx_len;    /* ring buffer */
 	uint8_t* tout; size_t tout_len;         /* linear */
 
-	int esc_state; int esc_num;             /* terminal input decoder */
-	unsigned long utf8_cp; int utf8_need;
+	struct keydec kd;                       /* terminal input decoder */
 
 	char last_error[96];
 	long connections;
@@ -1362,7 +1244,7 @@ static void serve_connection(void)
 	int alive_sent = 0;
 
 	S.tx_head = S.tx_len = S.rx_head = S.rx_len = S.tout_len = 0;
-	S.esc_state = 0; S.utf8_need = 0;
+	keydec_reset(&S.kd);
 	S.stdin_eof = 0;
 	S.has_pty = S.cols = S.rows = 0;
 	S.ended = 0;
@@ -1753,76 +1635,6 @@ static void deliver_key(int k)
 	shell_input(S.session_idx, (unsigned char)(k & 0xFF), 0, (unsigned char)((k >> 8) & 0xFF));
 }
 
-/* Mac virtual key codes, so the shell can tell End (charcode 4) from
-   Ctrl-D and arrows from Ctrl-\ ] ^ _ */
-#define VK(vk, ch)   (((vk) << 8) | (ch))
-#define KEY_UP       VK(0x7E, 0x1E)
-#define KEY_DOWN     VK(0x7D, 0x1F)
-#define KEY_RIGHT    VK(0x7C, 0x1D)
-#define KEY_LEFT     VK(0x7B, 0x1C)
-#define KEY_HOME     VK(0x73, 0x01)
-#define KEY_END      VK(0x77, 0x04)
-#define KEY_FWDDEL   VK(0x75, 0x7F)
-
-/* terminal input bytes (UTF-8 + VT100 escapes) -> Mac keys */
-static int decode_byte(unsigned char b)
-{
-	/* returns (vkeycode << 8) | charcode, -1 for "need more", -2 for "ignore" */
-	if (S.utf8_need > 0)
-	{
-		if ((b & 0xC0) != 0x80) { S.utf8_need = 0; return '?'; }
-		S.utf8_cp = (S.utf8_cp << 6) | (b & 0x3F);
-		if (--S.utf8_need > 0) return -1;
-		return shell_unicode_to_macroman(S.utf8_cp);
-	}
-	switch (S.esc_state)
-	{
-	case 1:
-		if (b == '[') { S.esc_state = 2; S.esc_num = 0; return -1; }
-		if (b == 'O') { S.esc_state = 3; return -1; }
-		S.esc_state = 0;
-		return b;                 /* lost ESC; deliver the char */
-	case 2:
-		if (b >= '0' && b <= '9') { S.esc_num = S.esc_num * 10 + (b - '0'); return -1; }
-		if (b == ';') return -1;
-		S.esc_state = 0;
-		switch (b)
-		{
-		case 'A': return KEY_UP;
-		case 'B': return KEY_DOWN;
-		case 'C': return KEY_RIGHT;
-		case 'D': return KEY_LEFT;
-		case 'H': return KEY_HOME;
-		case 'F': return KEY_END;
-		case '~':
-			if (S.esc_num == 1 || S.esc_num == 7) return KEY_HOME;
-			if (S.esc_num == 4 || S.esc_num == 8) return KEY_END;
-			if (S.esc_num == 3) return KEY_FWDDEL;
-			return -2;
-		}
-		return -2;
-	case 3:
-		S.esc_state = 0;
-		switch (b)
-		{
-		case 'A': return KEY_UP;    case 'B': return KEY_DOWN;
-		case 'C': return KEY_RIGHT; case 'D': return KEY_LEFT;
-		case 'H': return KEY_HOME;  case 'F': return KEY_END;
-		}
-		return -2;
-	}
-	if (b == 0x1B) { S.esc_state = 1; return -1; }
-	if (b == 0x7F) return 0x08;           /* terminals send DEL for backspace */
-	if (b == 0x05) return KEY_END;        /* ctrl-E = end of line (not ctrl-D!) */
-	if (b == 0x01) return KEY_HOME;       /* ctrl-A = start of line */
-	if (b == '\n') return -2;             /* CR is the line ending */
-	if (b >= 0xC0 && b < 0xE0) { S.utf8_cp = b & 0x1F; S.utf8_need = 1; return -1; }
-	if (b >= 0xE0 && b < 0xF0) { S.utf8_cp = b & 0x0F; S.utf8_need = 2; return -1; }
-	if (b >= 0xF0) { S.utf8_cp = b & 0x07; S.utf8_need = 3; return -1; }
-	if (b >= 0x80) return -2;
-	return b;
-}
-
 int sshd_mac_getkey(int session_idx)
 {
 	/* not the login's session: touch nothing. During auth (the engine
@@ -1837,7 +1649,7 @@ int sshd_mac_getkey(int session_idx)
 		S.rx_head = (S.rx_head + 1) % RX_SIZE;
 		S.rx_len--;
 		if (S.conn) sshd_consumed(S.conn, 1);  /* re-open the window */
-		k = decode_byte(b);
+		k = keydec_byte(&S.kd, b, shell_unicode_to_macroman);
 		if (k >= 0) return k;
 	}
 	return -1;
@@ -2607,14 +2419,6 @@ static long read_setup(char* text, long max)
 	return 0;
 }
 
-static int parse_ipv4(const char* s, unsigned long* ip)
-{
-	unsigned long a, b, c, d;
-	if (sscanf(s, "%lu.%lu.%lu.%lu", &a, &b, &c, &d) != 4 || a > 255 || b > 255 || c > 255 || d > 255) return 0;
-	*ip = (a << 24) | (b << 16) | (c << 8) | d;
-	return 1;
-}
-
 /* apply the block once (per id); 1 when something was applied */
 static int apply_setup(void)
 {
@@ -2638,7 +2442,7 @@ static int apply_setup(void)
 		if (strncmp(line, "key ", 4) == 0 && cfg.nkeys < MAX_KEYS)
 		{
 			uint8_t k[32]; char comment[48]; int i, have = 0;
-			if (!parse_pubkey(line + 4, k, comment, sizeof(comment))) continue;
+			if (!cfg_parse_pubkey(line + 4, k, comment, sizeof(comment))) continue;
 			for (i = 0; i < cfg.nkeys; i++) if (memcmp(cfg.keys[i], k, 32) == 0) have = 1;
 			if (!have)
 			{
@@ -2661,7 +2465,7 @@ static int apply_setup(void)
 		{
 			char ip[32]; unsigned port = 0;
 			if (sscanf(line + 6, "%31s %u", ip, &port) == 2 && port > 0 && port < 65536 &&
-			    parse_ipv4(ip, &hello_ip))
+			    cfg_parse_ipv4(ip, &hello_ip))
 			{
 				hello_port = (unsigned short)port;
 				hello_pending = 1;
@@ -3052,9 +2856,8 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		/* no terminal at the Mac can set it back: a typo locks everyone
 		   out, so the name is checked and the change needs -f */
 		const char* u = argv[2];
-		size_t n = strlen(u);
 		char line[96];
-		if (n == 0 || n >= sizeof(cfg.user) || strspn(u, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != n)
+		if (!cfg_user_ok(u))
 		{
 			fail(idx, "sshd: a user name is 1 to 31 letters, digits, '.', '_' or '-'\r\n");
 			return;
@@ -3150,7 +2953,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		snprintf(line, sizeof(line), "%s %s", argv[2], argv[3]);
 		for (i = 4; i < argc; i++) { strncat(line, " ", sizeof(line) - strlen(line) - 1); strncat(line, argv[i], sizeof(line) - strlen(line) - 1); }
 		if (cfg.nkeys >= MAX_KEYS) { fail(idx, "sshd: too many keys\r\n"); return; }
-		if (!parse_pubkey(line, cfg.keys[cfg.nkeys], cfg.key_comment[cfg.nkeys], sizeof(cfg.key_comment[0])))
+		if (!cfg_parse_pubkey(line, cfg.keys[cfg.nkeys], cfg.key_comment[cfg.nkeys], sizeof(cfg.key_comment[0])))
 		{
 			fail(idx, "sshd: not an ssh-ed25519 public key\r\n");
 			return;
@@ -3248,7 +3051,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			unsigned long ip;
 			long port = atol(argv[3]);
 			size_t i, n = strlen(argv[4]);
-			if (!parse_ipv4(argv[2], &ip) || ip == 0) { fail(idx, "sshd: relay address must be an IPv4 address\r\n"); return; }
+			if (!cfg_parse_ipv4(argv[2], &ip) || ip == 0) { fail(idx, "sshd: relay address must be an IPv4 address\r\n"); return; }
 			if (port <= 0 || port > 65535) { fail(idx, "sshd: bad port\r\n"); return; }
 			for (i = 0; i < n; i++)
 				if (!((argv[4][i] >= '0' && argv[4][i] <= '9') || (argv[4][i] >= 'a' && argv[4][i] <= 'f'))) break;

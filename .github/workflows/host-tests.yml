@@ -3,7 +3,8 @@ name: host tests
 # Runs the tests that build on Linux: the sshd engine (hardening checks
 # and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer,
 # and a -Werror compile), the password hashes, the run log, the MacBinary
-# round trip, the prompt line editor and the activity file summaries;
+# round trip, the prompt line editor, the activity file summaries, the key
+# decoder and the settings file;
 # tests the release check scripts (setup block, host paths, no dialogs in
 # the sources, the link check with a stand-in nm and toolchain), the
 # setup block tool, and compiles relay.py. The Mac application SevenTTYd
@@ -76,6 +77,20 @@ jobs:
             -fsanitize=address,undefined -fno-sanitize-recover=all \
             -o test_act_file tools/test_act_file.c act_file.c
           ./test_act_file
+      - name: Key decoder
+        run: |
+          cc -std=c89 -pedantic -Wall -Wextra -Werror -c keydecode.c -o /dev/null
+          cc -g -std=c99 -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o test_keydecode tools/test_keydecode.c keydecode.c
+          ./test_keydecode
+      - name: Settings file
+        run: |
+          cc -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror -c cfg_file.c -o /dev/null
+          cc -g -std=c99 -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o test_cfg_file tools/test_cfg_file.c cfg_file.c sshd-core/pwhash.c sshd-core/monocypher.c
+          ./test_cfg_file
       - name: Setup block check
         run: |
           printf 'code' > clean.bin

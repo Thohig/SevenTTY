@@ -17,7 +17,7 @@ endif()
 add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.)
 
 add_application(SevenTTYd CREATOR "S7sd"
-  daemon_main.c daemon.r session.c nc.c shell.c act_file.c
+  daemon_main.c daemon.r session.c nc.c shell.c act_file.c cfg_file.c keydecode.c
   macbinary.c binhex.c rsrcfork.c runlog.c input.c lineprompt.c sshd_mac.c
   sshd-core/sshd.c sshd-core/pwhash.c sshd-core/sha256.c
   sshd-core/monocypher.c sshd-core/monocypher-ed25519.c)

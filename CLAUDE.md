@@ -121,11 +121,13 @@ on such a file; `build-ppc.bash` runs it on its output. Run it, and
 | `session.c` | ~280 | Session slots: `sessions[]`, `exit_requested`, `init_session`, `find_free_session_slot`, thread reaping, `session_teardown()` (worker wait, free), `new_headless_session(history)`, `end_session()` |
 | `shell.c` | ~13900 | The shell of every login: many commands (ls, cd, cat, cp, mv, rm, mkdir, ps, free, df, etc.), wildcards, `;`/`&&`/`\|\|` lists, tab completion, history, ftp client, wget (http and ftp), nc, hashes (sha256sum, sha512sum, crc32), test-bench commands (peek/poke, pcicfg, membuf, rlist, osa, ...), `printf_s`, `shell_read_line` |
 | `shell.h` | ~65 | Shell interface for `sshd_mac.c`, `nc.c`, `session.c` and `daemon_main.c` |
-| `sshd_mac.c` | ~3250 | sshd on Mac OS: Open Transport listener, server thread, headless login sessions, `sshd` command, settings and keys, setup block, relay link, handover, migration from an old SevenTTY, startup item, activity file, relay icon, boot retries |
+| `sshd_mac.c` | ~3100 | sshd on Mac OS: Open Transport listener, server thread, headless login sessions, `sshd` command, settings and keys, setup block, relay link, handover, migration from an old SevenTTY, startup item, activity file, relay icon, boot retries |
 | `sshd_mac.h` | ~50 | sshd interface for the shell, `session.c` and `daemon_main.c` |
 | `sshd-core/sshd.c` | ~920 | Portable SSH-2 server engine, no OS calls (see below) |
 | `sshd-core/pwhash.c` | ~170 | Argon2id password hash for the settings file (`pwhash` line), conversion of old clear-text `password` lines |
 | `sshd-core/sha256.c` | ~90 | Own SHA-256 for the engine (also `sha256sum`) |
+| `cfg_file.c`, `cfg_file.h` | ~220, ~70 | The settings file `Preferences:SevenTTY sshd`: `struct sshd_cfg`, one line (`cfg_parse_line`), the whole text (`cfg_format`), public key lines, IPv4 addresses, user names; no Toolbox calls, host test `tools/test_cfg_file.c`. Reading, writing and the password hash of an old clear-text line stay in `sshd_mac.c` (`load_config`, `save_config`) |
+| `keydecode.c`, `keydecode.h` | ~90, ~45 | The client's UTF-8 and VT100 escapes to Mac keys (`keydec_byte`, `KEY_*`); no Toolbox calls, host test `tools/test_keydecode.c` |
 | `act_file.c`, `act_file.h` | ~160, ~50 | The activity file's line format, summaries (`act_summarize`) and day filter (`act_day_lines`) on a memory buffer; no Toolbox calls, host test `tools/test_act_file.c`. The file access stays in `sshd_mac.c` |
 | `nc.c`, `nc.h` | ~540, ~10 | nc (raw TCP) for the shell: OT connection with a connect deadline, read thread, `lf_to_crlf`, `nc_raw_read` |
 | `input.c` | ~280 | Synthetic mouse/keyboard (`mouse`, `click`, `drag`, `key`): a step script run by a Time Manager task, so a press is released even while the front app tracks the mouse. Moves via `CursorDeviceMoveTo` (Menu Manager tracking ignores the low-memory globals alone; needs `CursorDevicesGlue`), buttons via `MBState` + `PPostEvent` with our own where/modifiers |
@@ -301,11 +303,19 @@ name), `sshd-core/README.md` (how to run the host tests), Monocypher in
   pages by the client's rows). A session's `key_reader` flag keeps
   `sshd_mac_idle()` from delivering the client's keys, so a worker thread
   can read them (`shell_read_line(..., SRL_WORKER, ...)`).
-- Keys: `decode_byte()` turns the client's UTF-8 and VT100 escapes into
-  Mac key codes with virtual key codes (`(vkeycode << 8) | charcode`, as
-  in `EventRecord.message`), and `deliver_key()` passes them to
-  `shell_input()`. End is `VK(0x77, 0x04)`, so the shell can tell it from
-  Ctrl-D (see Gotchas).
+- Keys: `keydec_byte()` (`keydecode.c`) turns the client's UTF-8 and
+  VT100 escapes into Mac key codes with virtual key codes (`(vkeycode <<
+  8) | charcode`, as in `EventRecord.message`), and `deliver_key()`
+  passes them to `shell_input()`. End is `VK(0x77, 0x04)`, so the shell
+  can tell it from Ctrl-D (see Gotchas). Overlong UTF-8 forms,
+  surrogates and code points past U+10FFFF give `?`, so no control key
+  arrives in a multi-byte form.
+- Settings file: `cfg_parse_line()` (`cfg_file.c`) keeps the old value
+  of a line it cannot use (`CFGL_BAD`; `load_config` logs the line's
+  first word, never a secret or key): a damaged `port` line leaves port
+  22, not a port OT picks. Unknown lines are ignored. `user` lines are
+  not checked with `cfg_user_ok()`, so a name an older version saved
+  keeps working; `sshd user` checks new names with it.
 - Rekeying: between our KEXINIT and our NEWKEYS the engine holds channel
   output (`kex_hold`) and sends it in `kex_resume`.
 - Output to the client: everything a session prints goes through
@@ -329,7 +339,8 @@ Host tests (run from `sshd-core/`, see `sshd-core/README.md`; CI runs the
 first three on every push (the fuzz run with 20000 iterations), with
 `-fno-sanitize-recover=all`, and compiles `sshd.c` and `pwhash.c` with
 `-Wall -Wextra -Werror`; the tests in `tools/`, such as
-`tools/test_act_file.c`, are run from the top folder as
+`tools/test_act_file.c`, `tools/test_keydecode.c` and
+`tools/test_cfg_file.c`, are run from the top folder as
 `.github/workflows/host-tests.yml` shows):
 
 ```bash
@@ -525,7 +536,7 @@ sshd down, often the whole Mac.
   (thread already gone). Force-stop only as last resort
 - **Charcode 3 = numpad Enter AND Ctrl+C; charcode 4 = End AND Ctrl+D**:
   `shell_input()` tells them apart by the virtual key code: 0x4C is numpad
-  Enter, 0x77 is End. `decode_byte()` in sshd_mac.c sends End with
+  Enter, 0x77 is End. `keydec_byte()` in keydecode.c sends End with
   vkeycode 0x77, so keep the two in step. Bare charcodes 3 and 4 with any
   other vkeycode count as Ctrl-C and Ctrl-D: `deliver_key()` passes no
   modifiers, so this is how they work over ssh at all. Ctrl-L (0x0C)
