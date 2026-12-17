@@ -2456,8 +2456,9 @@ void sshd_mac_idle(void)
 		idx = -1;
 	}
 
-	/* keystrokes from the client */
-	if (idx >= 0 && !in_dispatch && !S.exec_mode)
+	/* keystrokes from the client; a worker thread that reads them itself
+	   (key_reader) gets them from sshd_mac_getkey */
+	if (idx >= 0 && !in_dispatch && !S.exec_mode && !sessions[idx].key_reader)
 	{
 		int k, budget = 64;
 		in_dispatch = 1;

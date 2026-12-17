@@ -981,6 +981,7 @@ void init_session(struct session* s)
 	s->in_use = 0;
 	s->type = SESSION_NONE;
 	s->remote = 0;
+	s->key_reader = 0;
 	s->log_only = 0;
 	s->tab_label[0] = '\0';
 	s->vterm = NULL;
