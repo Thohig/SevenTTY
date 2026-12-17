@@ -294,3 +294,148 @@ python3 -c 'import socket;s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socke
        ended. If the nc thread cannot be reclaimed (rare), `Warning: worker
        thread could not be reclaimed.` appears about every 2 s instead of
        the client hanging silently; note it if you ever see it.
+
+## M2: no dialogs in remote sessions
+
+Install the build with the install line. From here on, scp and ftp over ssh
+no longer show a dialog at the Mac: the scp steps of M0.13 that say so
+apply to the 1.2.1 build only. The host you test from is 192.0.2.10 in the
+examples and runs an sshd you can log in to; `<user>` is your account there.
+Keep a copy of the Mac's `known_hosts` (Preferences folder) before M2.7.
+
+### M2.1 pty size, key gate (no visible change)
+
+1. [ ] Interactive login over the LAN, and through the relay if one is set
+       up: prompt, typing, `rm -i` on a scratch file, `help` and `echo hi`
+       work as before.
+2. [ ] Resize the client window during the login: nothing odd happens, the
+       session keeps working.
+3. [ ] `ssh mac 'echo hi'` prints `hi`, exit status 0.
+4. [ ] `ssh mac 'sshd log'` shows no new error lines.
+
+### M2.2 nested key loops: quit, client height, local keys
+
+1. [ ] [at the Mac] In an ssh login: `echo x > q.txt`, then `rm -i q.txt`
+       and leave it at the question. At the Mac, send a quit from Script
+       Editor: `tell application "SevenTTY" to quit` (use the name of the
+       running copy, e.g. `SevenTTY-test`). Expected: the client shows `n`,
+       the connection closes, SevenTTY quits, and after a relaunch
+       `q.txt` is still there. Do not use Shut Down from afar for this.
+       If SevenTTY does not quit, note it: then `EventAvail` does not
+       report the quit on this system version.
+2. [ ] [at the Mac] The same with `help` waiting at `--more--`: the pager
+       stops and SevenTTY quits.
+3. [ ] [at the Mac] Shut Down from the Finder's Special menu while an ssh
+       login waits at `rm -i`: the Finder does not report that SevenTTY
+       could not quit, and the Mac shuts down.
+4. [ ] `help` in a client terminal of 30 rows pages every 28 lines; resize
+       it to 50 rows, then `help` pages every 48 lines.
+5. [ ] `ssh mac help | head` (no pager over a plain command) is unchanged.
+6. [ ] [at the Mac] While an ssh login waits at `rm -i`, type `y` and
+       Return at the Mac's keyboard: the remote prompt does not react.
+       Then answer in the client: it works.
+7. [ ] [at the Mac] In a local tab, `rm -i` and `help` behave as before
+       (page size from the window height, y/n from the keyboard).
+
+### M2.4 shell_read_line (regression only)
+
+1. [ ] Normal login: typing, `rm -i`, `help`, and Ctrl-D on an empty line
+       behave as before.
+
+### M2.5 ssh and telnet refused over ssh
+
+1. [ ] In an ssh login: `ssh <user>@192.0.2.10` prints `ssh: opens a window
+       at the Mac; not available over ssh (scp works)`, and `echo $?`
+       prints 1. Nothing opens at the Mac.
+2. [ ] `telnet 192.0.2.10` prints the same kind of line for telnet,
+       status 1, no new tab at the Mac.
+3. [ ] [at the Mac] In a local tab, `ssh <user>@192.0.2.10` and
+       `telnet 192.0.2.10` still open their tabs (and the connect dialog
+       for ssh).
+
+### M2.6 scp and ftp prompts in the terminal
+
+Steps 1 to 8 in an interactive login (`ssh mac`) unless they say otherwise.
+Nothing may appear at the Mac apart from the text in the login's tab.
+
+1. [ ] `scp <user>@192.0.2.10:/etc/hosts h.txt`: `scp: password or key?
+       [P/k]`, Return, then `password:`. Typing shows nothing in the
+       client or in the Mac's tab; the transfer completes, `echo $?`
+       prints 0.
+2. [ ] The same with a wrong password: `Wrong password.` (or a similar
+       line) appears in the client, `echo $?` prints 1.
+3. [ ] Ctrl-C at `[P/k]` and at `password:`: `scp: cancelled`, `echo $?`
+       prints 130. Then press Esc at `password:` and note what happens
+       (expected: nothing until the next key, because the terminal
+       decoder waits for an escape sequence; Ctrl-C is the way to cancel).
+4. [ ] At `password:`, kill the client on your side. The next login
+       (`ssh mac true`) gets in within a few seconds, and the Mac shows no
+       dialog.
+5. [ ] `ssh mac 'scp <user>@192.0.2.10:/etc/hosts h.txt'; echo $?` (no
+       `-t`): `scp: needs a terminal: use ssh -t` and 1, no prompt.
+       `ssh -t mac 'scp <user>@192.0.2.10:/etc/hosts h.txt'` prompts and
+       works.
+6. [ ] Answer `k` while no key files are set in the terminal's
+       preferences: `scp: no key files set; choose them once at the Mac
+       (File > Connect) or use a password`, status 1. [at the Mac] With
+       key files set once in File > Connect: `k` asks for the passphrase
+       and the transfer works; `[p/K]` is then the default if the
+       preferences say key.
+7. [ ] `ftp get ftp://<user>@192.0.2.10/<file>` against an FTP server on
+       the host (no password in the URL): `password:` without echo, the
+       transfer works. Ctrl-C there: `ftp: cancelled`, status 130.
+       Without `-t` as a command line: `ftp: needs a terminal ...`,
+       status 1.
+8. [ ] `scp <user>@192.0.2.10:/etc/hosts h.txt > log.txt`: the prompts
+       still show in the client, and `tx log.txt` holds no prompt and no
+       password.
+9. [ ] [at the Mac] In a local tab, scp and ftp show the dialogs as
+       before (auth chooser, password, key files).
+
+### M2.7 new host keys in the terminal
+
+Remove the host's line from the Mac's `known_hosts` (keep the copy), or use
+a host the Mac has never contacted. All steps in `ssh mac`.
+
+1. [ ] `scp <user>@192.0.2.10:/etc/hosts h.txt`: the client shows `Host key
+       fingerprint: SHA256:...` and `Accept and save this host key?
+       (yes/no)`; nothing appears at the Mac. Compare with `ssh-keygen -lf`
+       of the host key of the type the Mac negotiated (often
+       `/etc/ssh/ssh_host_ed25519_key.pub`): the same text after
+       `SHA256:`.
+2. [ ] Answer `no`: `Rejected server public key!`, scp fails with status
+       1, `known_hosts` is unchanged.
+3. [ ] Run again and answer `yes`: `Saving host and key... done.`, then the
+       `[P/k]` prompt; the transfer works. A third run asks no question.
+4. [ ] Remove the line again; run and give no answer for more than 2
+       minutes: rejected. Then type a command: the keys reach the shell
+       (the gate is released), and the session works.
+5. [ ] Ctrl-C at the question: rejected, no hang, the prompt comes back.
+6. [ ] `ssh mac 'scp <user>@192.0.2.10:/etc/hosts h.txt'` (no `-t`) to an
+       unknown host: `unknown host key; run once with ssh -t`, status 1.
+7. [ ] Kill the client at the question: the next login gets in within a
+       few seconds, and `sshd log` shows nothing unusual.
+8. [ ] [at the Mac] In a local tab, scp to a new host still shows the
+       dialog.
+9. [ ] Put the saved `known_hosts` back.
+
+### M2.8 appe counts as an application
+
+Make a test copy: `cp SimpleText st-appe`, then `settype st-appe appe`
+(use the Mac's path to SimpleText).
+
+1. [ ] `ls` in that folder shows `st-appe` in bold green.
+2. [ ] `which st-appe` (with its path) prints the path; before this build
+       it said not found.
+3. [ ] `run -t 10 st-appe` launches it and waits; `quit st-appe` (or its
+       name or creator) ends it, and run reports that it quit. Over ssh
+       too.
+4. [ ] `open st-appe` launches it; typing only the path at the prompt does
+       the same.
+5. [ ] With a real background-only application (`ls -l "System
+       Folder:Extensions"` shows type `appe`) that is not running,
+       `open <it>` launches it and `ps` lists it. If launching fails,
+       note the error number. Quit it again only if it is not normally
+       running, and prefer the test copy when unsure.
+6. [ ] `open SimpleText`, `open notes.txt` (a document, by creator) and the
+       colours of APPL files in `ls` are unchanged.
