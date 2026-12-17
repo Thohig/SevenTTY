@@ -1547,7 +1547,9 @@ static void shell_handle_update(EventRecord* evt)
    queue (EventAvail peeks at the head without removing it): ae_quit sets
    exit_requested and the reply goes back, so the Finder's Shut Down does
    not wait on us. Any other high-level event stays queued for the main
-   loop. Waits with WaitNextEvent, so other processes get time as well. */
+   loop. A remote session takes keys only from its client: keys typed at
+   the Mac are dropped. Waits with WaitNextEvent, so other processes get
+   time as well. */
 static int shell_wait_event(int idx, EventRecord* evt)
 {
 	EventRecord hl;
@@ -1567,7 +1569,7 @@ static int shell_wait_event(int idx, EventRecord* evt)
 	if (WaitNextEvent(everyEvent & ~highLevelEventMask, evt, 10, NULL))
 	{
 		if (evt->what == updateEvt) shell_handle_update(evt);
-		else if (evt->what == keyDown) return 1;
+		else if (evt->what == keyDown && !sessions[idx].remote) return 1;
 	}
 	YieldToAnyThread();
 	return 0;
