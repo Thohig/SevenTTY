@@ -3,8 +3,8 @@ name: host tests
 # Runs the tests that build on Linux: the sshd engine (hardening checks
 # and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer),
 # the password hashes, the run log and MacBinary parsers, and the prompt
-# line editor. The Mac application itself needs Retro68 and is not built
-# here.
+# line editor; and checks that the daemon's sources call no dialogs. The
+# Mac application itself needs Retro68 and is not built here.
 
 on:
   push:
@@ -89,6 +89,17 @@ jobs:
           # no file given: a usage error, not a pass
           if sh tools/check_host_paths.sh; then exit 1; fi
           if sh tools/check_host_paths.sh --allow tools/host_paths_allow.txt; then exit 1; fi
+      - name: No dialogs in daemon sources
+        run: |
+          sh tools/check_no_dialogs.sh tools/daemon_sources.txt
+          # the check must catch a call
+          printf 'x = StopAlert(1, 0);\n' > dialog.c
+          printf 'dialog.c\n' > dialog_list.txt
+          if sh tools/check_no_dialogs.sh dialog_list.txt; then exit 1; fi
+          # a name without a call, or inside a longer name, is no call
+          printf '/* StopAlert is not called */\ny = MyAlertBox(1);\n' > nodialog.c
+          printf 'nodialog.c\n' > nodialog_list.txt
+          sh tools/check_no_dialogs.sh nodialog_list.txt
       - name: Setup block tool
         # uses the MacBinary test programs built in the round trip step
         run: python3 -I tools/test_setup_block.py ./test_macbin_encode ./test_macbinary
