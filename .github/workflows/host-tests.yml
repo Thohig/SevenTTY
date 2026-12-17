@@ -4,11 +4,16 @@ name: host tests
 # and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer,
 # and a -Werror compile), the password hashes, the run log, the MacBinary
 # round trip, the prompt line editor, the activity file summaries, the key
-# decoder and the settings file;
+# decoder, the settings file, the shell, wget and ftp parsers, the relay
+# protocol (against tools/relay.py) and the setup block reader (against
+# tools/setup_block.py);
+# the engine against the OpenSSH client; all unit tests again as 32-bit
+# big-endian PowerPC binaries under qemu-user (the Mac's byte order);
+# clang's static analyzer on the portable files;
 # tests the release check scripts (setup block, host paths, no dialogs in
-# the sources, the link check with a stand-in nm and toolchain), the
-# setup block tool, and compiles relay.py. The Mac application SevenTTYd
-# needs Retro68 and is not built here.
+# the sources, the link check with a stand-in nm and toolchain) and the
+# setup block tool. The Mac application SevenTTYd needs Retro68 and is
+# not built here. fuzz-nightly.yml runs the fuzzers longer.
 
 on:
   push:
@@ -91,6 +96,37 @@ jobs:
             -fsanitize=address,undefined -fno-sanitize-recover=all \
             -o test_cfg_file tools/test_cfg_file.c cfg_file.c sshd-core/pwhash.c sshd-core/monocypher.c
           ./test_cfg_file
+      - name: Shell parsers
+        run: |
+          cc -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror -c shell_parse.c -o /dev/null
+          cc -g -std=c99 -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o test_shell_parse tools/test_shell_parse.c shell_parse.c
+          ./test_shell_parse
+      - name: wget and ftp parsers
+        run: |
+          cc -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror -c net_parse.c -o /dev/null
+          cc -g -std=c99 -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o test_net_parse tools/test_net_parse.c net_parse.c
+          ./test_net_parse 20000
+      - name: Relay protocol against relay.py
+        run: |
+          python3 -I -m py_compile tools/relay.py
+          cc -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror -c relay_proto.c -o /dev/null
+          cc -g -std=c99 -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o test_relay tools/test_relay.c relay_proto.c sshd-core/sha256.c
+          ./test_relay unit
+          sh tools/test_relay.sh ./test_relay
+      - name: Setup block reader
+        run: |
+          cc -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror -c setup_parse.c -o /dev/null
+          cc -g -std=c99 -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o test_setup_parse tools/test_setup_parse.c setup_parse.c cfg_file.c \
+            sshd-core/pwhash.c sshd-core/monocypher.c
+          ./test_setup_parse
       - name: Setup block check
         run: |
           printf 'code' > clean.bin
@@ -151,7 +187,51 @@ jobs:
           printf '         U .InitGraf\n         U .no_such_function\n' > syms.txt
           if sh tools/check_daemon_link.sh fake.xcoff tc/bin/nm; then exit 1; fi
       - name: Setup block tool
-        # uses the MacBinary test programs built in the round trip step
-        run: python3 -I tools/test_setup_block.py ./test_macbin_encode ./test_macbinary
-      - name: Relay compiles
-        run: python3 -I -m py_compile tools/relay.py
+        # uses the MacBinary test programs built in the round trip step and
+        # the setup block reader: what setup_block.py writes, the Mac reads
+        run: python3 -I tools/test_setup_block.py ./test_macbin_encode ./test_macbinary ./test_setup_parse
+
+  openssh:
+    # the engine in its Linux test server against the real ssh client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the test server
+        working-directory: sshd-core
+        run: |
+          cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o test_sshd test_linux.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
+      - name: OpenSSH client
+        run: |
+          ssh -V
+          sh tools/test_openssh.sh sshd-core/test_sshd
+
+  big-endian:
+    # every unit test as a 32-bit big-endian PowerPC Linux binary, as the
+    # Mac's byte order is; no sanitizers there
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cross compiler and qemu
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-powerpc-linux-gnu libc6-dev-powerpc-cross qemu-user-static
+      - name: Unit tests on big-endian PowerPC
+        run: |
+          CC="powerpc-linux-gnu-gcc -static" RUN=qemu-ppc-static sh tools/run_unit_tests.sh | tee be.log
+          grep -qx big-endian be.log
+
+  analyzer:
+    # clang's static analyzer on the portable files; any finding fails
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: clang --analyze
+        run: |
+          clang --version | head -1
+          for f in sshd-core/sshd.c sshd-core/pwhash.c sshd-core/sha256.c cfg_file.c keydecode.c \
+                   shell_parse.c net_parse.c relay_proto.c setup_parse.c act_file.c lineprompt.c \
+                   macbinary.c binhex.c rsrcfork.c; do
+            clang --analyze -Xclang -analyzer-werror -o /dev/null "$f"
+          done
+          clang --analyze -Xclang -analyzer-werror -DRUNLOG_HOST_TEST -o /dev/null runlog.c

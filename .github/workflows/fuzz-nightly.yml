@@ -1,0 +1,55 @@
+name: nightly fuzz
+
+# The fuzzers of host-tests.yml, much longer and with new seeds each night:
+# the sshd engine (fuzz_sshd, four shards of a million connections) and
+# the shell, wget and ftp parsers. Every run prints its seeds; a failure
+# repeats with them: fuzz_sshd logs a seed every 5000 connections, so
+#   ./fuzz_sshd 5000 <seed of the last "iteration" line before the report>
+#   ./test_net_parse <n> <seed>      ./test_shell_parse <n> <seed>
+# GitHub turns scheduled workflows off after 60 days without a push to
+# the repository; "Run workflow" on the Actions page starts one by hand.
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        working-directory: sshd-core
+        run: |
+          cc -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o fuzz_sshd fuzz_sshd.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
+      - name: Fuzz
+        working-directory: sshd-core
+        run: |
+          SEED=$(( (${{ github.run_number }} * 4 + ${{ matrix.shard }}) * 10000000 ))
+          echo "first seed $SEED"
+          if ! ./fuzz_sshd 1000000 $SEED 2> fuzz.log; then tail -60 fuzz.log; exit 1; fi
+          tail -1 fuzz.log
+
+  parsers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          F="-g -O1 -std=c99 -fsanitize=address,undefined -fno-sanitize-recover=all"
+          cc $F -o test_net_parse tools/test_net_parse.c net_parse.c
+          cc $F -o test_shell_parse tools/test_shell_parse.c shell_parse.c
+      - name: Fuzz
+        run: |
+          SEED=$(( ${{ github.run_number }} * 7919 + 1 ))
+          echo "seed $SEED"
+          ./test_net_parse 20000000 $SEED
+          ./test_shell_parse 20000000 $SEED

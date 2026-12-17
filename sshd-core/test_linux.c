@@ -1,4 +1,5 @@
-/* Linux test harness for the sshd core: listens on 127.0.0.1:2222.
+/* Linux test harness for the sshd core: listens on 127.0.0.1:2222
+   ($SSHD_TEST_PORT).
    Mock shell: echoes lines, "exec" prints the command back.            */
 #include "sshd.h"
 #include "sha256.h"
@@ -7,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -96,7 +98,9 @@ static void lg(void *ctx, const char *m) { (void)ctx; fprintf(stderr, "[sshd] %s
 int main(int argc, char **argv)
 {
 	uint8_t seed[32]; char fp[64], line_pk[128];
-	FILE *f = fopen("hostkey.seed", "rb");
+	FILE *f;
+	signal(SIGPIPE, SIG_IGN);   /* a client that hangs up must not end the server */
+	f = fopen("hostkey.seed", "rb");
 	if (!f || fread(seed, 1, 32, f) != 32) {
 		io_random(0, seed, 32); f = fopen("hostkey.seed", "wb"); fwrite(seed, 1, 32, f);
 	}
@@ -110,7 +114,10 @@ int main(int argc, char **argv)
 
 	int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
 	setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-	struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_port = htons(2222);
+	/* SSHD_TEST_PORT: another port (tools/test_openssh.sh picks a free one) */
+	const char *port_env = getenv("SSHD_TEST_PORT");
+	struct sockaddr_in a = {0}; a.sin_family = AF_INET;
+	a.sin_port = htons(port_env ? (unsigned short)atoi(port_env) : 2222);
 	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	if (bind(ls, (void *)&a, sizeof a) || listen(ls, 1)) { perror("bind"); return 1; }
 	for (;;) {

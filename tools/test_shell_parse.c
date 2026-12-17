@@ -6,6 +6,7 @@
  *       tools/test_shell_parse.c shell_parse.c && ./test_shell_parse
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "../shell_parse.h"
@@ -225,12 +226,11 @@ static void test_addr(void)
 }
 
 /* random input: no crash, no overrun (run under sanitizers) */
-static void test_random(void)
+static void test_random(long rounds, unsigned long x)
 {
 	static const char alphabet[] = "ab*?;&|'\"\\ $.?Mk0x9+";
-	unsigned long x = 1;
-	int round;
-	for (round = 0; round < 200000; round++)
+	long round;
+	for (round = 0; round < rounds; round++)
 	{
 		char in[40], out[24], bad[8], buf[40];
 		char* argv[6];
@@ -256,16 +256,19 @@ static void test_random(void)
 	}
 }
 
-int main(void)
+/* ./test_shell_parse [random rounds [seed]] */
+int main(int argc, char** argv)
 {
+	long rounds = argc > 1 ? atol(argv[1]) : 200000;
+	unsigned long seed = argc > 2 ? strtoul(argv[2], NULL, 10) : 1;
 	test_args();
 	test_glob();
 	test_chain();
 	test_vars();
 	test_numbers();
 	test_addr();
-	test_random();
+	test_random(rounds, seed);
 	if (failures) { printf("%d failure(s)\n", failures); return 1; }
-	printf("shell_parse: all tests passed\n");
+	printf("shell_parse: all tests passed (%ld random inputs, seed %lu)\n", rounds, seed);
 	return 0;
 }

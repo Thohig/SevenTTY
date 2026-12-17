@@ -40,7 +40,8 @@ static const char* after_stamp(const char* line)
 static void name_after(const char* t, int skip, char* out, int max)
 {
 	int o = 0;
-	t += skip;
+	/* never past the end: the line may be shorter (no "=== launch" line) */
+	while (skip-- > 0 && *t) t++;
 	while (*t == ' ') t++;
 	while (*t && *t != ' ' && o < max - 1) out[o++] = *t++;
 	out[o] = 0;
