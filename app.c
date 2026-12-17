@@ -36,11 +36,9 @@ int font_size_to_menu_item(int font_size);
 
 // sinful globals
 struct console_metrics con = { 0, 0 };
-struct session sessions[MAX_SESSIONS] = {0};
 struct window_context windows[MAX_WINDOWS] = {0};
 int num_windows = 0;
 int active_window = 0;
-int exit_requested = 0;
 struct preferences prefs;
 
 const uint8_t ascii_to_control_code[256] = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 27, 28, 29, 30, 31, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
@@ -976,139 +974,6 @@ void preferences_window(void)
 
 // session management functions
 
-void init_session(struct session* s)
-{
-	s->in_use = 0;
-	s->type = SESSION_NONE;
-	s->remote = 0;
-	s->key_reader = 0;
-	s->log_only = 0;
-	s->tab_label[0] = '\0';
-	s->vterm = NULL;
-	s->vts = NULL;
-	s->cursor_x = 0;
-	s->cursor_y = 0;
-	s->cursor_state = 0;
-	s->last_cursor_blink = 0;
-	s->cursor_visible = 1;
-	s->select_start_x = 0;
-	s->select_start_y = 0;
-	s->select_end_x = 0;
-	s->select_end_y = 0;
-	s->mouse_state = 0;
-	s->mouse_mode = CLICK_SELECT;
-	s->channel = NULL;
-	s->ssh_session = NULL;
-	s->endpoint = kOTInvalidEndpointRef;
-	s->recv_buffer = NULL;
-	s->send_buffer = NULL;
-	s->telnet_host[0] = '\0';
-	s->telnet_port = 0;
-	s->telnet_state = 0;
-	s->telnet_sb_len = 0;
-	s->thread_command = WAIT;
-	s->thread_state = UNINITIALIZED;
-	s->thread_id = kNoThreadID;
-	s->worker_mode = WORKER_NONE;
-	s->shell_vRefNum = 0;
-	s->shell_dirID = 0;
-	s->shell_line[0] = '\0';
-	s->shell_line_len = 0;
-	s->shell_cursor_pos = 0;
-	s->shell_history = NULL;
-	s->wget_url[0] = '\0';
-	s->wget_no_progress = 0;
-	s->scp_user[0] = '\0';
-	s->scp_host[0] = '\0';
-	s->scp_port[0] = '\0';
-	s->scp_remote_path[0] = '\0';
-	s->scp_local_path[0] = '\0';
-	s->scp_direction = 0;
-	s->scp_no_progress = 0;
-	s->scp_local_file_size = 0;
-	s->scp_password[0] = '\0';
-	s->scp_pubkey_path[0] = '\0';
-	s->scp_privkey_path[0] = '\0';
-	s->scp_use_key = 0;
-	s->scp_glob_pattern[0] = '\0';
-	s->scp_glob_vRefNum = 0;
-	s->scp_glob_dirID = 0;
-	s->ftp_host[0] = '\0';
-	s->ftp_user[0] = '\0';
-	s->ftp_password[0] = '\0';
-	s->ftp_port = 21;
-	s->ftp_remote_path[0] = '\0';
-	s->ftp_local_path[0] = '\0';
-	s->ftp_local_file_size = 0;
-	s->ftp_direction = 0;
-	s->ftp_no_progress = 0;
-	s->ftp_glob_pattern[0] = '\0';
-	s->ftp_glob_vRefNum = 0;
-	s->ftp_glob_dirID = 0;
-	s->scrollback = NULL;
-	s->sb_head = 0;
-	s->sb_count = 0;
-	s->scroll_offset = 0;
-	s->dirty_start_row = -1;
-	s->dirty_end_row = -1;
-	s->force_full_redraw = 1;
-	s->scrollbar_dirty = 1;
-	s->redir_refnum = 0;
-	s->redir_quiet = 0;
-	s->window_id = -1;
-}
-
-int session_reap_thread(int session_idx, int force_stop)
-{
-	struct session* s;
-	OSErr err = noErr;
-	ThreadID current = kNoThreadID;
-	ThreadState state = kReadyThreadState;
-	void* thread_result = NULL;
-
-	if (session_idx < 0 || session_idx >= MAX_SESSIONS) return 0;
-	s = &sessions[session_idx];
-	if (s->thread_id == kNoThreadID) return 1;
-
-	/* Never try to dispose the currently-running thread. */
-	err = MacGetCurrentThread(&current);
-	if (err == noErr && current == s->thread_id) return 0;
-
-	err = GetThreadState(s->thread_id, &state);
-	if (err == threadNotFoundErr)
-	{
-		s->thread_id = kNoThreadID;
-		s->worker_mode = WORKER_NONE;
-		if (s->thread_state != UNINITIALIZED)
-			s->thread_state = DONE;
-		return 1;
-	}
-	if (err != noErr) return 0;
-
-	if (!force_stop && state != kStoppedThreadState) return 0;
-
-	if (force_stop && state != kStoppedThreadState)
-	{
-		SetThreadState(s->thread_id, kStoppedThreadState, kNoThreadID);
-		YieldToAnyThread();
-
-		err = GetThreadState(s->thread_id, &state);
-		if (err != noErr || state != kStoppedThreadState) return 0;
-	}
-
-	err = DisposeThread(s->thread_id, &thread_result, true);
-	if (err == noErr || err == threadNotFoundErr)
-	{
-		s->thread_id = kNoThreadID;
-		s->worker_mode = WORKER_NONE;
-		if (s->thread_state != UNINITIALIZED)
-			s->thread_state = DONE;
-		return 1;
-	}
-
-	return 0;
-}
-
 /* adjust window size when tab bar appears/disappears, keeping terminal rows the same */
 static void adjust_window_for_tabs(struct window_context* wc, int tabs_appeared)
 {
@@ -1179,18 +1044,7 @@ int new_session(struct window_context* wc, enum SESSION_TYPE type)
 	if (wc->num_sessions >= MAX_SESSIONS) return -1;
 
 	// find a free slot in global sessions array
-	int idx = -1;
-	int i;
-	for (i = 0; i < MAX_SESSIONS; i++)
-	{
-		if (!sessions[i].in_use &&
-			sessions[i].thread_state == DONE &&
-			sessions[i].thread_id == kNoThreadID)
-		{
-			idx = i;
-			break;
-		}
-	}
+	int idx = find_free_session_slot(-1);
 	if (idx < 0) return -1;
 
 	init_session(&sessions[idx]);
@@ -1277,84 +1131,8 @@ void close_session(int idx)
 	if (wc == NULL) return;
 	if (wc->num_sessions <= 1) return; // don't close the last session in a window
 
-	// disconnect networked sessions (waits for thread to reach DONE)
-	if (sessions[idx].type == SESSION_SSH &&
-		(sessions[idx].thread_state != DONE || sessions[idx].thread_id != kNoThreadID))
-		ssh_disconnect(idx);
-	else if (sessions[idx].type == SESSION_TELNET &&
-		(sessions[idx].thread_state != DONE || sessions[idx].thread_id != kNoThreadID))
-		telnet_disconnect(idx);
-	else if (sessions[idx].type == SESSION_LOCAL)
-	{
-		struct session* s = &sessions[idx];
-
-		/* nc inline mode has its own disconnect lifecycle. */
-		if (s->worker_mode == WORKER_NC)
-		{
-			nc_inline_disconnect(idx);
-		}
-		else
-		{
-			/* local worker commands (e.g. wget, scp) share thread state fields. */
-			if (s->thread_state == DONE && s->thread_id != kNoThreadID)
-				session_reap_thread(idx, 0);
-			else if (s->thread_id != kNoThreadID)
-			{
-				s->thread_command = EXIT;
-				if (s->endpoint != kOTInvalidEndpointRef)
-					OTCancelSynchronousCalls(s->endpoint, kOTCanceledErr);
-
-				/* let the worker clean up (close and delete a half-written
-				   file) before it is stopped by force; max 2 s */
-				{
-					unsigned long until = TickCount() + 120;
-					while (s->thread_state != DONE && TickCount() < until)
-						YieldToAnyThread();
-				}
-
-				if (!session_reap_thread(idx, 0))
-					session_reap_thread(idx, 1);
-
-				if (s->thread_id != kNoThreadID)
-					printf_s(idx, "Warning: local worker thread could not be reclaimed.\r\n");
-			}
-			/* plain local shell (no worker thread) — mark DONE so slot is reusable */
-			if (s->thread_id == kNoThreadID)
-				s->thread_state = DONE;
-		}
-	}
-
-	// null out vterm callbacks to prevent use during teardown
-	if (sessions[idx].vterm != NULL)
-	{
-		VTermScreen* vts = vterm_obtain_screen(sessions[idx].vterm);
-		vterm_screen_set_callbacks(vts, NULL, NULL);
-		vterm_output_set_callback(sessions[idx].vterm, NULL, NULL);
-	}
-
-	/* free vterm only if thread is confirmed done;
-	   if thread timed out, leak rather than use-after-free */
-	if (sessions[idx].vterm != NULL &&
-		sessions[idx].thread_state == DONE &&
-		sessions[idx].thread_id == kNoThreadID)
-	{
-		vterm_free(sessions[idx].vterm);
-		sessions[idx].vterm = NULL;
-	}
-
-	/* free dynamic buffers */
-	if (sessions[idx].scrollback != NULL)
-	{
-		DisposePtr((Ptr)sessions[idx].scrollback);
-		sessions[idx].scrollback = NULL;
-	}
-	if (sessions[idx].shell_history != NULL)
-	{
-		DisposePtr((Ptr)sessions[idx].shell_history);
-		sessions[idx].shell_history = NULL;
-	}
-
-	sessions[idx].in_use = 0;
+	/* disconnect, stop the worker, free the session (session.c) */
+	session_teardown(idx);
 	remove_session_from_window(wc, idx);
 
 	// update window title to reflect the now-active session
@@ -1553,74 +1331,19 @@ static void show_hidden_window(void)
 	}
 }
 
-void close_window(int wid)
+static void close_window_by(int wid, unsigned long deadline)
 {
+	struct window_context* wc;
+
 	if (wid < 0 || wid >= MAX_WINDOWS) return;
-	struct window_context* wc = &windows[wid];
+	wc = &windows[wid];
 	if (!wc->in_use) return;
 
-	// close all sessions in this window (disconnect SSH first)
+	/* end all sessions in this window; their workers share one deadline */
 	while (wc->num_sessions > 0)
 	{
 		int sid = wc->session_ids[0];
-
-		// disconnect networked sessions (waits for thread to reach DONE)
-		if (sessions[sid].type == SESSION_SSH &&
-			(sessions[sid].thread_state != DONE || sessions[sid].thread_id != kNoThreadID))
-			ssh_disconnect(sid);
-		else if (sessions[sid].type == SESSION_TELNET &&
-			(sessions[sid].thread_state != DONE || sessions[sid].thread_id != kNoThreadID))
-			telnet_disconnect(sid);
-		else if (sessions[sid].type == SESSION_LOCAL)
-		{
-			struct session* s = &sessions[sid];
-
-			/* nc inline mode has its own disconnect lifecycle. */
-			if (s->worker_mode == WORKER_NC)
-			{
-				nc_inline_disconnect(sid);
-			}
-			else
-			{
-				/* local worker commands (e.g. wget, scp) share thread state fields. */
-				if (s->thread_state == DONE && s->thread_id != kNoThreadID)
-					session_reap_thread(sid, 0);
-				else if (s->thread_id != kNoThreadID)
-				{
-					s->thread_command = EXIT;
-					if (s->endpoint != kOTInvalidEndpointRef)
-						OTCancelSynchronousCalls(s->endpoint, kOTCanceledErr);
-
-					if (!session_reap_thread(sid, 0))
-						session_reap_thread(sid, 1);
-
-					if (s->thread_id != kNoThreadID)
-						printf_s(sid, "Warning: local worker thread could not be reclaimed.\r\n");
-				}
-			}
-			/* plain local shell (no worker thread) — mark DONE so slot is reusable */
-			if (s->thread_id == kNoThreadID)
-				s->thread_state = DONE;
-		}
-
-		// null out vterm callbacks to prevent use during teardown
-		if (sessions[sid].vterm != NULL)
-		{
-			VTermScreen* vts = vterm_obtain_screen(sessions[sid].vterm);
-			vterm_screen_set_callbacks(vts, NULL, NULL);
-			vterm_output_set_callback(sessions[sid].vterm, NULL, NULL);
-		}
-
-		/* free vterm only if thread is confirmed done */
-		if (sessions[sid].vterm != NULL &&
-			sessions[sid].thread_state == DONE &&
-			sessions[sid].thread_id == kNoThreadID)
-		{
-			vterm_free(sessions[sid].vterm);
-			sessions[sid].vterm = NULL;
-		}
-
-		sessions[sid].in_use = 0;
+		session_teardown_by(sid, deadline);
 		remove_session_from_window(wc, sid);
 	}
 
@@ -1648,6 +1371,11 @@ void close_window(int wid)
 			}
 		}
 	}
+}
+
+void close_window(int wid)
+{
+	close_window_by(wid, TickCount() + SESSION_WORKER_WAIT);
 }
 
 // returns 1 if quit selected, else 0
@@ -1994,74 +1722,6 @@ int handle_keypress(EventRecord* event)
 	return 0;
 }
 
-static void reap_detached_sessions(void)
-{
-	int i;
-	for (i = 0; i < MAX_SESSIONS; i++)
-	{
-		struct session* s = &sessions[i];
-
-		if (s->in_use) continue;
-
-		if (s->thread_id != kNoThreadID)
-		{
-			if (s->thread_state == DONE)
-				session_reap_thread(i, 0);
-			else if (s->thread_command == EXIT)
-				session_reap_thread(i, 1);
-		}
-
-		if (s->thread_state == DONE && s->thread_id == kNoThreadID)
-		{
-			s->worker_mode = WORKER_NONE;
-			if (s->recv_buffer != NULL)
-			{
-				OTFreeMem(s->recv_buffer);
-				s->recv_buffer = NULL;
-			}
-			if (s->send_buffer != NULL)
-			{
-				OTFreeMem(s->send_buffer);
-				s->send_buffer = NULL;
-			}
-			if (s->vterm != NULL)
-			{
-				vterm_free(s->vterm);
-				s->vterm = NULL;
-			}
-			if (s->scrollback != NULL)
-			{
-				DisposePtr((Ptr)s->scrollback);
-				s->scrollback = NULL;
-			}
-			if (s->shell_history != NULL)
-			{
-				DisposePtr((Ptr)s->shell_history);
-				s->shell_history = NULL;
-			}
-		}
-	}
-}
-
-/* Local shell workers (e.g. wget) need low-latency scheduling while active;
-   otherwise WaitNextEvent sleep can make cooperative yields feel like stalls. */
-static int has_active_local_worker(void)
-{
-	int i;
-	for (i = 0; i < MAX_SESSIONS; i++)
-	{
-		struct session* s = &sessions[i];
-		if (!s->in_use) continue;
-		if (s->type != SESSION_LOCAL) continue;
-		if (s->worker_mode == WORKER_NC) continue; /* nc inline has separate behavior */
-		if (s->worker_mode == WORKER_RUN) continue; /* polls twice a second: no need to keep WaitNextEvent short */
-		if (s->thread_id == kNoThreadID) continue;
-		if (s->thread_state == DONE || s->thread_state == UNINITIALIZED) continue;
-		return 1;
-	}
-	return 0;
-}
-
 /* ---- scrollbar support ---- */
 
 /* module-level UPP for scrollbar action proc (created once) */
@@ -2130,7 +1790,7 @@ void event_loop(void)
 		// window hidden, or in the background) must not wait for one.
 		while (!exit_requested &&
 		       !WaitNextEvent(everyEvent, &event,
-		                      (has_active_local_worker() || sshd_mac_active()) ? 1 : sleep_time, NULL))
+		                      (session_any_local_worker() || sshd_mac_active()) ? 1 : sleep_time, NULL))
 		{
 			YieldToAnyThread();
 			reap_detached_sessions();
@@ -2477,110 +2137,6 @@ int password_dialog(int dialog_resource)
 	DisposeDialog(dlog);
 
 	return ret;
-}
-
-// derived from More Files sample code
-OSErr
-FSpPathFromLocation(
-FSSpec *spec,		/* The location we want a path for. */
-int *length,		/* Length of the resulting path. */
-Handle *fullPath)		/* Handle to path. */
-{
-	OSErr err;
-	FSSpec tempSpec;
-	CInfoPBRec pb;
-
-	*fullPath = NULL;
-
-	/*
-	* Make a copy of the input FSSpec that can be modified.
-	*/
-	BlockMoveData(spec, &tempSpec, sizeof(FSSpec));
-
-	if (tempSpec.parID == fsRtParID) {
-		/*
-		* The object is a volume.  Add a colon to make it a full
-		* pathname.  Allocate a handle for it and we are done.
-		*/
-		tempSpec.name[0] += 2;
-		tempSpec.name[tempSpec.name[0] - 1] = ':';
-		tempSpec.name[tempSpec.name[0]] = '\0';
-
-		err = PtrToHand(&tempSpec.name[1], fullPath, tempSpec.name[0]);
-	} else {
-		/*
-		* The object isn't a volume.  Is the object a file or a directory?
-		*/
-		pb.dirInfo.ioNamePtr = tempSpec.name;
-		pb.dirInfo.ioVRefNum = tempSpec.vRefNum;
-		pb.dirInfo.ioDrDirID = tempSpec.parID;
-		pb.dirInfo.ioFDirIndex = 0;
-		err = PBGetCatInfoSync(&pb);
-
-		if ((err == noErr) || (err == fnfErr)) {
-			/*
-			* If the file doesn't currently exist we start over.  If the
-			* directory exists everything will work just fine.  Otherwise we
-			* will just fail later.  If the object is a directory, append a
-			* colon so full pathname ends with colon.
-			*/
-			if (err == fnfErr) {
-			BlockMoveData(spec, &tempSpec, sizeof(FSSpec));
-			} else if ( (pb.hFileInfo.ioFlAttrib & ioDirMask) != 0 ) {
-			tempSpec.name[0] += 1;
-			tempSpec.name[tempSpec.name[0]] = ':';
-			}
-
-			/*
-			* Create a new Handle for the object - make it a C string
-			*/
-			tempSpec.name[0] += 1;
-			tempSpec.name[tempSpec.name[0]] = '\0';
-			err = PtrToHand(&tempSpec.name[1], fullPath, tempSpec.name[0]);
-			if (err == noErr) {
-				/*
-				* Get the ancestor directory names - loop until we have an
-				* error or find the root directory.
-				*/
-				pb.dirInfo.ioNamePtr = tempSpec.name;
-				pb.dirInfo.ioVRefNum = tempSpec.vRefNum;
-				pb.dirInfo.ioDrParID = tempSpec.parID;
-				do {
-					pb.dirInfo.ioFDirIndex = -1;
-					pb.dirInfo.ioDrDirID = pb.dirInfo.ioDrParID;
-					err = PBGetCatInfoSync(&pb);
-					if (err == noErr) {
-						/*
-						* Append colon to directory name and add
-						* directory name to beginning of fullPath
-						*/
-						++tempSpec.name[0];
-						tempSpec.name[tempSpec.name[0]] = ':';
-
-						(void) Munger(*fullPath, 0, NULL, 0, &tempSpec.name[1],
-						tempSpec.name[0]);
-						err = MemError();
-					}
-				} while ( (err == noErr) && (pb.dirInfo.ioDrDirID != fsRtDirID) );
-			}
-		}
-	}
-
-	/*
-	* On error Dispose the handle, set it to NULL & return the err.
-	* Otherwise, set the length & return.
-	*/
-	if (err == noErr) {
-	*length = GetHandleSize(*fullPath) - 1;
-	} else {
-	if ( *fullPath != NULL ) {
-	DisposeHandle(*fullPath);
-	}
-	*fullPath = NULL;
-	*length = 0;
-	}
-
-	return err;
 }
 
 int key_dialog(void)
@@ -3307,13 +2863,14 @@ int main(int argc, char** argv)
 	shell_hw_shutdown();
 	runlog_quit();
 
-	/* cleanup all windows and sessions */
+	/* cleanup all windows and sessions; workers share one 2 s deadline */
 	{
 		int i;
+		unsigned long deadline = TickCount() + SESSION_WORKER_WAIT;
 		for (i = 0; i < MAX_WINDOWS; i++)
 		{
 			if (windows[i].in_use)
-				close_window(i);
+				close_window_by(i, deadline);
 		}
 	}
 

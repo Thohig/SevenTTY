@@ -123,7 +123,8 @@ Do NOT modify files inside these submodule directories.
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `app.c` | ~3200 | Main event loop, window/session management, menus, preferences, connection, key batching |
+| `app.c` | ~2900 | Main event loop, windows and tabs (`new_session`, `close_session`, `close_window`), menus, preferences, dialogs, ssh client connection, key batching |
+| `session.c` | ~430 | Session slots without windows: `sessions[]`, `exit_requested`, `init_session`, thread reaping, `session_teardown()` (disconnect, worker wait, free; no window work), `FSpPathFromLocation`. Linked by the future daemon too |
 | `app.h` | ~300 | All shared types: `struct session` (incl. `thread_id`), `struct window_context`, `struct console_metrics`, `struct preferences` |
 | `console.c` | ~2300 | Terminal drawing (color + fast mode), symbol font, 256-color/RGB, font metrics, scrollback, cursor, mouse selection, tab bar |
 | `console.h` | ~42 | Console function prototypes (incl. `output_callback`) |
@@ -286,6 +287,7 @@ windows[MAX_WINDOWS=8]        sessions[MAX_SESSIONS=8]
 - Telnet opens in a new tab; nc runs inline in the local shell session (same vterm, thread reads into it). `nc_raw_read()` writes the redirect file itself, then passes the data to `shell_term_out()` (judge 0), so an ssh client sees it too. When the read thread is DONE (peer closed, connect failed), `shell_idle()` calls `nc_finish()` on the main thread, so `ssh mac 'nc ...'` and lists go on without a key
 - Convenience macros: `ACTIVE_WIN`, `ACTIVE_S` — use these to access current window/session
 - Helper functions: `find_window_context(WindowPtr)`, `window_for_session(idx)`, `active_session_global()`
+- Slots live in `session.c` (`sessions[]`, `find_free_session_slot()`). `session_teardown(idx)` ends a session without touching windows: disconnect by type, worker wait (`SESSION_WORKER_WAIT`, 2 s), vterm and buffers, then `in_use = 0`. `in_use` stays 1 until then, because `ssh_disconnect`/`telnet_disconnect` look up the window. `close_session` and `close_window` call it, then `remove_session_from_window`; `close_window` and quit give all workers one shared deadline (`session_teardown_by`)
 
 ### Scrollback
 

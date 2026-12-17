@@ -450,3 +450,34 @@ Make a test copy: `cp SimpleText st-appe`, then `settype st-appe appe`
        running, and prefer the test copy when unsure.
 6. [ ] `open SimpleText`, `open notes.txt` (a document, by creator) and the
        colours of APPL files in `ls` are unchanged.
+
+## M3: session teardown and headless exec
+
+Install the build with the install line. Keep `SevenTTY-good` (the last
+release) on the Mac: M3.4 changes exec, which is the install path. If exec
+breaks, recover with an interactive login (`ssh -t mac`, no exec), then
+`sshd exec headless off`, or open `SevenTTY-good` there.
+`http://192.0.2.10/big.bin` stands for a large file on an http server on
+the host you test from.
+
+### M3.1 session_teardown() for close_session and close_window
+
+1. [ ] [at the Mac] Open three tabs. Close the middle one with its close
+       box, then one with Cmd-W. The tab bar disappears at one tab; no
+       crash.
+2. [ ] [at the Mac] In a tab: `wget http://192.0.2.10/big.bin x.bin`.
+       Close that tab with Cmd-W while it runs. Within 2 s the tab is
+       gone; `ls` in another tab shows no `x.bin`.
+3. [ ] [at the Mac] File > New Window, the same wget there, then close the
+       window with its close box: it closes within 2 s, `x.bin` is gone,
+       and `free` shows the memory back.
+4. [ ] [at the Mac] Three tabs, each with a running wget (different file
+       names), then Special > Restart: the Finder does not report that
+       SevenTTY could not quit. After the restart no half-written file is
+       left and `lastrun` reports a clean end.
+5. [ ] [at the Mac] Cmd-Q with one wget running: SevenTTY quits; on the
+       next launch `lastrun` reports a clean end.
+6. [ ] [at the Mac] In a tab: `nc 192.0.2.10 80`, then close the tab with
+       Cmd-W. Open and close a new tab eight times: every time a tab
+       opens (no slot is lost after an nc tab).
+7. [ ] `ssh mac 'echo hi'` still works and its exec tab closes.

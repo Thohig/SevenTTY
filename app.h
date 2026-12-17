@@ -281,8 +281,16 @@ int new_host_dialog(const unsigned char* hash_pstr);   /* 1 = accept */
 int new_session(struct window_context* wc, enum SESSION_TYPE type);
 void close_session(int idx);
 void switch_session(struct window_context* wc, int idx);
+
+/* session.c: session slots without windows */
+#define SESSION_WORKER_WAIT 120   /* ticks a worker gets to clean up at close */
 void init_session(struct session* s);
 int session_reap_thread(int session_idx, int force_stop);
+int find_free_session_slot(int avoid);   /* -1 = none; avoid = slot to skip, or -1 */
+void session_teardown(int idx);          /* disconnect and free; no window work */
+void session_teardown_by(int idx, unsigned long deadline);
+void reap_detached_sessions(void);
+int session_any_local_worker(void);
 
 // window management
 int new_window(void);

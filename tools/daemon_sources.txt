@@ -3,6 +3,7 @@
 # stay out: the daemon stubs their functions (password_dialog, key_dialog,
 # scp_auth_dialog, new_host_dialog, ...). tools/check_no_dialogs.sh reads
 # this list in CI. Add every file the daemon links, and its headers.
+session.c
 shell.c
 shell.h
 sshd_mac.c
