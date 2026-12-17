@@ -2530,7 +2530,7 @@ void sshd_mac_idle(void)
 		{
 			exec_done(shell_get_status(sid));
 			S.session_idx = -1;
-			close_session(sid);
+			end_session(sid);
 			restore_prev_tab();
 		}
 		else S.exec_running = 1;  /* try again next idle */
@@ -2548,8 +2548,7 @@ void sshd_mac_idle(void)
 			S.session_idx = -1;
 			if (sessions[sid].in_use)
 			{
-				shell_write(sid, "\r\n[ssh connection closed]\r\n");
-				close_session(sid);
+				end_session(sid);   /* also a window's last tab */
 				restore_prev_tab();
 			}
 		}

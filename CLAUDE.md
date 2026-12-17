@@ -177,7 +177,12 @@ Do NOT modify files inside these submodule directories.
   only moves bytes between Open Transport and the engine and queues requests.
 - **Main thread**: all shell work happens in `sshd_mac_idle()`, called from
   the event loop in `app.c`. A login opens a local shell tab; its output is
-  mirrored to the client.
+  mirrored to the client. `exit`, Ctrl-D and a lost connection end it with
+  `end_session()` (session.c): close the tab, or give a window's last tab a
+  fresh local tab (`window_end_session`, in another slot, so callers up the
+  stack of `exit` see the old slot free). `session_teardown()` calls
+  `shell_session_closed()` and `sshd_mac_session_closed()`; the latter sets
+  `S.ended`, which `sshd_mac_idle` acts on (it no longer polls `in_use`).
 - One login at a time. `serve_connection()` runs on the listener's thread, so
   its loop calls `busy_poll()`: a second caller waits up to 5 s (`BUSY_WAIT`)
   for the live login to end and is then served by `server_thread`; otherwise

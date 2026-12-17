@@ -502,3 +502,28 @@ the host you test from.
        tab), close the ssh tab with Cmd-W and at once open a new local tab
        with File > New Local. The client is disconnected; the new tab
        shows its banner, and nothing typed in it reaches the client.
+
+### M3.3 end_session(): also a window's last tab
+
+Setup for 1 to 4: one window with one local tab at the Mac, then `ssh -t
+mac`, so the ssh tab opens as the second tab; close the local tab at the
+Mac with Cmd-W, so the ssh tab is the only one.
+
+1. [ ] Type `exit` in the client: status 0, the window now shows a fresh
+       `local shell` tab (banner and prompt), and `ssh mac 'sshd status'`
+       says the server runs.
+2. [ ] Same setup, Ctrl-D at an empty prompt: same result.
+3. [ ] Same setup, then kill the client (close your terminal window):
+       within a few seconds the Mac window shows a fresh local tab, not a
+       tab that stays behind.
+4. [ ] Same setup, then `exit; echo after` in the client: no `after`
+       appears anywhere, and the fresh local tab shows one banner and one
+       prompt only.
+5. [ ] Same setup with the window hidden first (Cmd-W on the last window
+       while sshd runs, then log in): after the remote `exit` the window
+       is still hidden; choosing SevenTTY shows it with a local tab.
+6. [ ] [at the Mac] A local `exit` in the last tab of the last window still
+       hides the window while sshd runs, and quits SevenTTY after `sshd
+       stop`.
+7. [ ] Interactive login, then `exit` while the window has other tabs: the
+       ssh tab closes, the window shows the tab that was active before.

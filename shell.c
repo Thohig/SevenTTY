@@ -14604,12 +14604,15 @@ static void glob_run_each(int idx, struct glob_job* g)
 }
 
 /* exit, quit and Ctrl-D: close the tab, or the window when it is the
-   last tab. The last window is hidden while sshd runs, so that an exit
-   (also one typed in an ssh login) does not quit the server; Cmd-Q
-   still quits. */
+   last tab. The last window is hidden while sshd runs, so that a local
+   exit does not quit the server; Cmd-Q still quits. An ssh login or
+   exec ends its own session with end_session(): its tab closes, and a
+   window's last tab is replaced by a fresh local tab. */
 static void shell_close_tab(int idx)
 {
-	struct window_context* wc = window_for_session(idx);
+	struct window_context* wc;
+	if (sessions[idx].remote) { end_session(idx); return; }
+	wc = window_for_session(idx);
 	if (wc && wc->num_sessions > 1)
 		close_session(idx);
 	else if (wc && num_windows > 1)
