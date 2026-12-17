@@ -8,21 +8,29 @@ A fork of [ssheven](https://github.com/cy384/ssheven) by cy384, expanded into a 
 > adds an SSH *server* (`sshd`), so you can ssh into a Mac running Mac OS 9, plus an outgoing
 > relay link for reaching a Mac behind NAT (`tools/relay.py`) and a test-bench shell (file
 > transfer, `run`/`quit`, screenshots, hardware access). See **[SSHD.md](SSHD.md)** for setup and
-> usage, and `CLAUDE.md` for the architecture. For home networks only: never expose it to the
-> internet. Maintained, but experimental: test it on a Mac you can afford to restart. The
+> usage, `CLAUDE.md` for the architecture, [DAEMON.md](DAEMON.md) for the background-only
+> sshd (plan and status) and [MACTEST.md](MACTEST.md) for the checklist of tests on a real
+> Mac. For home networks only: never expose it to the internet. Maintained, but
+> experimental: test it on a Mac you can afford to restart. None of the work since
+> v1.2.0-sshd (version 1.2.1 and the background sshd) has run on a real Mac yet. The
 > rest of this README is upstream's and covers the client.
 
 differences from upstream
 -------------------------
 This branch is upstream's v1.2.0 (`dfda5ee`, the latest upstream commit) plus the
-changes below. The client is the same.
+changes below. The client works as upstream's, with fixes: exit statuses for scp
+and nc, and prompts that go to the ssh client when a command runs over ssh.
 
 | | upstream v1.2.0 | this fork (`sshd-server`) |
 |---|---|---|
+| Version | 1.2.0 | 1.2.1 |
 | Builds | 68K, PPC and fat | PPC only (the 68K code is still there, but untested) |
-| SSH client, telnet, nc, FTP, wget, scp | yes | same |
+| SSH client, telnet, nc, FTP, wget, scp | yes | same, plus exit statuses and prompts over ssh |
 | Local shell | about 75 commands | about 115 commands |
 | SSH server (`sshd`) | no | yes: ed25519 keys, curve25519, chacha20-poly1305, Argon2id password hash |
+| Background-only sshd (`SevenTTYd`, creator `S7sd`, PPC only) | no | experimental, built alongside SevenTTY, untested on a Mac; see SSHD.md, "Background sshd", and DAEMON.md |
+| Prompts over ssh (scp and ftp passwords, new host keys) | dialogs at the Mac | asked in the ssh client's terminal; `ssh` and `telnet` are refused over ssh |
+| Commands over ssh without a tab | no | `sshd exec headless on` (off by default) |
 | Relay for a Mac behind NAT | no | `tools/relay.py` |
 | Test bench (run/quit, screenshots, AppleScript, mouse and keys, `peek`/`poke`, `pcicfg`) | no | yes |
 | File transfer over ssh (MacBinary, BinHex, `rx`/`tx`) | no | yes |
@@ -64,6 +72,7 @@ system requirements
 * **Disk**: fits on a floppy
 * **System**: 7.1 or later (versions below 7.5 require the Thread Manager extension)
 * **Network**: Open Transport required for SSH (local shell works without it)
+* **Background sshd (this fork)**: PPC only, 2.5 MB partition (3 MB preferred), Open Transport and Thread Manager
 
 keyboard shortcuts
 ------------------
@@ -105,15 +114,23 @@ This fork builds PPC only:
 RETRO68_PATH=/path/to/Retro68-build ./build-ppc.bash
 ```
 
-`build-ppc.bash` deletes and rebuilds `build-ppc/`, checks the result with
-`tools/check_no_setup_block.sh` and `tools/check_host_paths.sh`, and prints
-its sha256 sum. By hand:
+`build-ppc.bash` deletes and rebuilds `build-ppc/`, which holds both
+applications, `SevenTTY` and the background sshd `SevenTTYd`. It checks both
+with `tools/check_no_setup_block.sh` and `tools/check_host_paths.sh` and prints
+both sha256 sums. Use `--strict` for a build you publish: it checks host paths
+without `tools/host_paths_allow.txt`. Every daemon link also runs
+`tools/check_daemon_link.sh`, which fails on dialog, window or menu calls and on
+undefined symbols. By hand:
 
 ```bash
 mkdir build-ppc && cd build-ppc
 cmake .. -DCMAKE_TOOLCHAIN_FILE=/path/to/Retro68-build/toolchain/powerpc-apple-macos/cmake/retroppc.toolchain.cmake
 cmake --build . --parallel
 ```
+
+This builds both applications but skips the release checks: run
+`tools/check_no_setup_block.sh` and `tools/check_host_paths.sh` (without
+`--allow`) on both `.bin` files before you hand a build out.
 
 The 68K build (`retro68.toolchain.cmake` from the `m68k-apple-macos` folder)
 and the fat binary from `build-fat.bash` (both toolchains, `RETRO68_PATH` set)
