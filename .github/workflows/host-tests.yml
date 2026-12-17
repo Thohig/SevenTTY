@@ -2,9 +2,10 @@ name: host tests
 
 # Runs the tests that build on Linux: the sshd engine (hardening checks
 # and a short fuzz run, with AddressSanitizer and UndefinedBehaviorSanitizer),
-# the password hashes, the run log and MacBinary parsers, and the prompt
-# line editor; and checks that the daemon's sources call no dialogs. The
-# Mac applications (SevenTTY, SevenTTYd) need Retro68 and are not built here.
+# the password hashes, the run log and MacBinary parsers, the prompt
+# line editor and the activity file summaries; and checks that the
+# daemon's sources call no dialogs. The Mac applications (SevenTTY,
+# SevenTTYd) need Retro68 and are not built here.
 
 on:
   push:
@@ -71,6 +72,12 @@ jobs:
             -fsanitize=address,undefined -fno-sanitize-recover=all \
             -o test_lineprompt tools/test_lineprompt.c lineprompt.c
           ./test_lineprompt
+      - name: Activity file
+        run: |
+          cc -g -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o test_act_file tools/test_act_file.c act_file.c
+          ./test_act_file
       - name: Setup block check
         run: |
           printf 'code' > clean.bin
