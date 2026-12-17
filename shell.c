@@ -13480,7 +13480,7 @@ static void shell_complete(int idx)
 				int tail2 = s->shell_line_len - cur;
 				if (s->shell_line_len < (int)sizeof(s->shell_line) - 1)
 				{
-					if (tail2 > 0)
+					if (cur >= 0 && tail2 > 0)
 						memmove(line + cur + 1, line + cur, tail2);
 					line[cur] = ' ';
 					s->shell_line_len++;
@@ -13708,7 +13708,7 @@ static void shell_complete(int idx)
 			int tail2 = s->shell_line_len - cur;
 			if (s->shell_line_len < (int)sizeof(s->shell_line) - 1)
 			{
-				if (tail2 > 0)
+				if (cur >= 0 && tail2 > 0)
 					memmove(line + cur + 1, line + cur, tail2);
 				line[cur] = ':';
 				s->shell_line_len++;
@@ -15166,7 +15166,7 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 	{
 		if (s->shell_line_len < (int)sizeof(s->shell_line) - 1)
 		{
-			if (s->shell_cursor_pos < s->shell_line_len)
+			if (s->shell_cursor_pos >= 0 && s->shell_cursor_pos < s->shell_line_len)
 			{
 				/* insert in middle: shift chars right */
 				memmove(s->shell_line + s->shell_cursor_pos + 1,
