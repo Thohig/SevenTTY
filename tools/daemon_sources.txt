@@ -17,6 +17,8 @@ keydecode.c
 keydecode.h
 shell_parse.c
 shell_parse.h
+net_parse.c
+net_parse.h
 nc.c
 nc.h
 input.c

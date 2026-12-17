@@ -20,6 +20,7 @@
 #include "input.h"
 #include "lineprompt.h"
 #include "shell_parse.h"
+#include "net_parse.h"
 
 #include <Files.h>
 #include <Folders.h>
@@ -5688,85 +5689,6 @@ static int check_macbinary(const unsigned char* hdr, int hdr_len,
 	return 1;
 }
 
-/* find a header value (case-insensitive); returns pointer into hdr or NULL */
-static const char* http_header_find(const char* headers, const char* name)
-{
-	int name_len = strlen(name);
-	const char* p = headers;
-	while (*p)
-	{
-		/* start of a line */
-		int i;
-		int match = 1;
-		for (i = 0; i < name_len; i++)
-		{
-			if (p[i] == '\0' ||
-			    tolower((unsigned char)p[i]) != tolower((unsigned char)name[i]))
-			{
-				match = 0;
-				break;
-			}
-		}
-		if (match && p[name_len] == ':')
-		{
-			const char* val = p + name_len + 1;
-			while (*val == ' ') val++;
-			return val;
-		}
-		/* advance to next line */
-		while (*p && *p != '\n') p++;
-		if (*p == '\n') p++;
-	}
-	return NULL;
-}
-
-/* extract filename from URL path or Content-Disposition header */
-static void extract_filename(const char* url_path, const char* headers,
-                             char* out, int maxlen)
-{
-	const char* p;
-	const char* name_start;
-
-	/* try Content-Disposition first */
-	p = http_header_find(headers, "content-disposition");
-	if (p)
-	{
-		const char* fn = strstr(p, "filename=");
-		if (!fn) fn = strstr(p, "filename*=");
-		if (fn)
-		{
-			fn = strchr(fn, '=') + 1;
-			if (*fn == '"') fn++;
-			{
-				int i = 0;
-				while (*fn && *fn != '"' && *fn != '\r' && *fn != '\n' && i < maxlen - 1)
-					out[i++] = *fn++;
-				out[i] = '\0';
-				if (i > 0) return;
-			}
-		}
-	}
-
-	/* fall back to URL path */
-	name_start = url_path;
-	p = url_path;
-	while (*p)
-	{
-		if (*p == '/') name_start = p + 1;
-		p++;
-	}
-
-	{
-		int i = 0;
-		while (*name_start && *name_start != '?' && *name_start != '#' && i < maxlen - 1)
-			out[i++] = *name_start++;
-		out[i] = '\0';
-	}
-
-	if (out[0] == '\0')
-		strncpy(out, "download", maxlen - 1);
-}
-
 static long wget_percent(long total_written, long content_length)
 {
 	if (content_length <= 0) return 0;
@@ -6109,19 +6031,20 @@ retry_redirect:
 				resp_len += copy;
 				resp_buf[resp_len] = '\0';
 
-				/* look for \r\n\r\n */
+				/* look for the blank line after the headers */
 				{
-					char* end = strstr(resp_buf, "\r\n\r\n");
-					if (end)
+					int header_len = np_http_header_end(resp_buf, resp_len);
+					if (header_len > 0)
 					{
-						int header_len = (end - resp_buf) + 4;
 						int body_start = header_len;
 						int body_bytes = resp_len - body_start;
 
 						/* parse status line */
+						status_code = np_http_status(resp_buf);
+						if (status_code < 0)
 						{
-							const char* sp = strchr(resp_buf, ' ');
-							if (sp) status_code = atoi(sp + 1);
+							vt_write(idx, "\r\nwget: not an HTTP response\r\n");
+							break;
 						}
 
 						/* copy headers for later inspection */
@@ -6136,53 +6059,16 @@ retry_redirect:
 						/* handle redirects */
 						if (status_code >= 300 && status_code < 400)
 						{
-							const char* loc = http_header_find(headers_str, "location");
+							const char* loc = np_http_header(headers_str, "location");
 							if (loc && redirect_count < 5)
 							{
-								int li = 0;
-								while (*loc && *loc != '\r' && *loc != '\n' && li < (int)sizeof(redirect_url) - 1)
-									redirect_url[li++] = *loc++;
-								redirect_url[li] = '\0';
-
-								/* handle relative redirects */
-								if (redirect_url[0] == '/' && redirect_url[1] == '/')
+								char next_url[512];
+								if (np_http_redirect(loc, host, port, path, next_url, sizeof(next_url)))
 								{
-									/* scheme-relative: //host/path */
-									char abs_url[800];
-									snprintf(abs_url, sizeof(abs_url), "%s%s",
-									         "http:",
-									         redirect_url);
-									strncpy(redirect_url, abs_url, sizeof(redirect_url) - 1);
-									redirect_url[sizeof(redirect_url) - 1] = '\0';
+									vt_write(idx, "\r\nwget: redirect to an empty or too long address\r\n");
+									break;
 								}
-								else if (redirect_url[0] == '/')
-								{
-									/* absolute path: /path */
-									char abs_url[800];
-									snprintf(abs_url, sizeof(abs_url), "%s%s:%d%s",
-									         "http://",
-									         host, (int)port, redirect_url);
-									strncpy(redirect_url, abs_url, sizeof(redirect_url) - 1);
-									redirect_url[sizeof(redirect_url) - 1] = '\0';
-								}
-								else if (strncmp(redirect_url, "http://", 7) != 0 &&
-								         strncmp(redirect_url, "https://", 8) != 0)
-								{
-									/* bare relative: foo/bar -> resolve against current path */
-									char abs_url[800];
-									char base_path[512];
-									char* last_slash;
-									strncpy(base_path, path, sizeof(base_path) - 1);
-									base_path[sizeof(base_path) - 1] = '\0';
-									last_slash = strrchr(base_path, '/');
-									if (last_slash) last_slash[1] = '\0';
-									else strcpy(base_path, "/");
-									snprintf(abs_url, sizeof(abs_url), "%s%s:%d%s%s",
-									         "http://",
-									         host, (int)port, base_path, redirect_url);
-									strncpy(redirect_url, abs_url, sizeof(redirect_url) - 1);
-									redirect_url[sizeof(redirect_url) - 1] = '\0';
-								}
+								memcpy(redirect_url, next_url, sizeof(redirect_url));
 
 								/* a redirect to https:// is refused by the
 								   URL parse at retry_redirect */
@@ -6208,20 +6094,14 @@ retry_redirect:
 
 						/* get content-length */
 						{
-							const char* cl = http_header_find(headers_str, "content-length");
-							if (cl) content_length = atol(cl);
+							content_length = np_http_content_length(headers_str);
 						}
 
 						/* figure out filename */
-						extract_filename(path, headers_str, filename, sizeof(filename));
-
-						/* truncate to 31 chars for HFS */
-						{
-							int nlen = strlen(filename);
-							if (nlen > 31) nlen = 31;
-							memcpy(local_name, filename, nlen);
-							local_name[nlen] = '\0';
-						}
+						/* a name from the server: no ':' (that would be a
+						   path to another folder), at most 31 characters */
+						np_download_name(path, headers_str, local_name);
+						copy_cstr_trunc(filename, sizeof(filename), local_name);
 
 						printf_s(idx, "Saving to: %s", local_name);
 						if (content_length >= 0)
@@ -6632,7 +6512,6 @@ static int ftp_command(int idx, EndpointRef ctrl_ep,
 	{
 		int line_len;
 		int code;
-		char* line_start;
 
 		line_len = ftp_recv_line(idx, ctrl_ep, line_buf, sizeof(line_buf), &line_pos);
 		if (line_len < 0)
@@ -6646,36 +6525,9 @@ static int ftp_command(int idx, EndpointRef ctrl_ep,
 			resp_buf[resp_total] = '\0';
 		}
 
-		/* parse 3-digit code from line_buf BEFORE shifting it */
-		line_start = line_buf;
-		if (line_len >= 4 && line_start[0] >= '1' && line_start[0] <= '5' &&
-		    line_start[1] >= '0' && line_start[1] <= '9' &&
-		    line_start[2] >= '0' && line_start[2] <= '9')
-		{
-			code = (line_start[0] - '0') * 100 +
-			       (line_start[1] - '0') * 10 +
-			       (line_start[2] - '0');
-
-			if (first_code == -1)
-			{
-				first_code = code;
-				/* multiline: "NNN-" means keep reading */
-				if (line_start[3] != '-')
-					return first_code; /* single-line response */
-			}
-			else if (code == first_code && line_start[3] == ' ')
-			{
-				/* terminating line of multiline response */
-				return first_code;
-			}
-			/* else: continuation line of multiline, keep reading */
-		}
-		else if (first_code == -1)
-		{
-			/* no valid code on first line */
-			return -1;
-		}
-		/* else: text-only continuation line in multiline, keep reading */
+		/* the reply code, before line_buf is shifted */
+		code = np_ftp_reply(line_buf, line_len, &first_code);
+		if (code != 0) return code;   /* complete, or -1: no code on the first line */
 
 		/* shift remaining data in line_buf for next recv */
 		if (line_len < line_pos)
@@ -6688,32 +6540,6 @@ static int ftp_command(int idx, EndpointRef ctrl_ep,
 			line_pos = 0;
 		}
 	}
-}
-
-/* parse PASV response: "227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)"
-   extracts IP and port. returns 1 on success, 0 on parse failure. */
-static int ftp_parse_pasv(const char* resp,
-                          char* ip_out, unsigned short* port_out)
-{
-	const char* p;
-	int h1, h2, h3, h4, p1, p2;
-	int n;
-
-	/* find the opening paren */
-	p = strchr(resp, '(');
-	if (!p) return 0;
-	p++;
-
-	n = sscanf(p, "%d,%d,%d,%d,%d,%d", &h1, &h2, &h3, &h4, &p1, &p2);
-	if (n != 6) return 0;
-
-	if (h1 < 0 || h1 > 255 || h2 < 0 || h2 > 255 ||
-	    h3 < 0 || h3 > 255 || h4 < 0 || h4 > 255 ||
-	    p1 < 0 || p1 > 255 || p2 < 0 || p2 > 255) return 0;
-
-	snprintf(ip_out, 64, "%d.%d.%d.%d", h1, h2, h3, h4);
-	*port_out = (unsigned short)(p1 * 256 + p2);
-	return 1;
 }
 
 /* log in to FTP server. returns 1 on success, 0 on failure. */
@@ -6766,7 +6592,7 @@ static EndpointRef ftp_open_data(int idx, EndpointRef ctrl_ep,
 		return kOTInvalidEndpointRef;
 	}
 
-	if (!ftp_parse_pasv(resp, pasv_ip, &data_port))
+	if (!np_ftp_pasv(resp, pasv_ip, &data_port))
 	{
 		vt_write(idx, "ftp: could not parse PASV response\r\n");
 		return kOTInvalidEndpointRef;
@@ -6780,107 +6606,6 @@ static EndpointRef ftp_open_data(int idx, EndpointRef ctrl_ep,
 	}
 
 	return ftp_tcp_connect(idx, control_host, data_port);
-}
-
-/* parse ftp://[user[:pass]@]host[:port]/path
-   returns 1 on success. missing user defaults to "anonymous",
-   missing password left empty (caller decides). */
-static int ftp_parse_url(const char* url,
-                         char* user, int user_max,
-                         char* pass, int pass_max,
-                         char* host, int host_max,
-                         unsigned short* port,
-                         char* path, int path_max)
-{
-	const char* p = url;
-	const char* at;
-	int hi;
-
-	user[0] = '\0';
-	pass[0] = '\0';
-	host[0] = '\0';
-	*port = 21;
-	path[0] = '\0';
-
-	if (strncmp(p, "ftp://", 6) != 0)
-		return 0;
-	p += 6;
-
-	/* check for user[:pass]@ */
-	at = NULL;
-	{
-		const char* scan = p;
-		while (*scan && *scan != '/' && *scan != '@') scan++;
-		if (*scan == '@') at = scan;
-	}
-
-	if (at != NULL)
-	{
-		/* user[:pass] before @ */
-		const char* colon = NULL;
-		const char* scan = p;
-		while (scan < at) { if (*scan == ':') { colon = scan; break; } scan++; }
-
-		if (colon != NULL)
-		{
-			int ulen = colon - p;
-			int plen = at - (colon + 1);
-			if (ulen <= 0 || ulen >= user_max) return 0;
-			if (plen < 0 || plen >= pass_max) return 0;
-			memcpy(user, p, ulen); user[ulen] = '\0';
-			memcpy(pass, colon + 1, plen); pass[plen] = '\0';
-		}
-		else
-		{
-			int ulen = at - p;
-			if (ulen <= 0 || ulen >= user_max) return 0;
-			memcpy(user, p, ulen); user[ulen] = '\0';
-		}
-		p = at + 1;
-	}
-
-	/* host[:port] */
-	hi = 0;
-	while (*p && *p != '/' && *p != ':' && hi < host_max - 1)
-		host[hi++] = *p++;
-	host[hi] = '\0';
-
-	if (*p == ':')
-	{
-		unsigned long pv = 0;
-		int ndigits = 0;
-		p++;
-		while (*p >= '0' && *p <= '9')
-		{
-			pv = pv * 10 + (*p - '0');
-			ndigits++;
-			p++;
-		}
-		if (ndigits == 0 || pv == 0 || pv > 65535) return 0;
-		*port = (unsigned short)pv;
-	}
-
-	/* skip optional colon between port and path (ftp://host:port:/path) */
-	if (*p == ':') p++;
-
-	/* path */
-	if (*p == '/')
-	{
-		strncpy(path, p, path_max - 1);
-		path[path_max - 1] = '\0';
-	}
-	else
-	{
-		strcpy(path, "/");
-	}
-
-	if (host[0] == '\0') return 0;
-
-	/* default user */
-	if (user[0] == '\0')
-		strncpy(user, "anonymous", user_max - 1);
-
-	return 1;
 }
 
 /* extract basename from a Mac path (strip colon-delimited prefixes)
@@ -6984,16 +6709,8 @@ static int ftp_download_buf(int idx, EndpointRef ctrl_ep,
 
 	/* extract filename from remote path */
 	ftp_basename(remote_path, filename, sizeof(filename));
-	if (filename[0] == '\0')
-		strcpy(filename, "download");
-
-	/* truncate to 31 chars for HFS */
-	{
-		int nlen = strlen(filename);
-		if (nlen > 31) nlen = 31;
-		memcpy(local_name, filename, nlen);
-		local_name[nlen] = '\0';
-	}
+	copy_cstr_trunc(local_name, sizeof(local_name), filename);
+	np_hfs_name(local_name);
 
 	printf_s(idx, "Saving to: %s", local_name);
 	if (content_length >= 0)
@@ -7444,7 +7161,7 @@ static void ftp_wget_download(int idx, const char* url, int no_progress)
 	char resp[512];
 	int code;
 
-	if (!ftp_parse_url(url, user, sizeof(user), pass, sizeof(pass),
+	if (!np_ftp_url(url, user, sizeof(user), pass, sizeof(pass),
 	                   host, sizeof(host), &port, path, sizeof(path)))
 	{
 		vt_write(idx, "wget: invalid FTP URL\r\n");
@@ -7514,76 +7231,6 @@ static void ftp_wget_download(int idx, const char* url, int no_progress)
 	ftp_command(idx, ctrl_ep, "QUIT", resp, sizeof(resp));
 	ftp_tcp_close(ctrl_ep);
 	s->endpoint = kOTInvalidEndpointRef;
-}
-
-/* parse user@host[:port]:/path (SCP-like spec) for FTP.
-   returns 1 if matches, 0 otherwise. */
-static int ftp_parse_spec(const char* arg,
-                          char* user, int user_max,
-                          char* host, int host_max,
-                          unsigned short* port,
-                          char* remote_path, int path_max)
-{
-	const char* at;
-	const char* colon;
-	const char* second_colon;
-	int ulen, hlen;
-
-	/* also accept ftp:// URLs */
-	if (strncmp(arg, "ftp://", 6) == 0)
-	{
-		char pass_tmp[256];
-		return ftp_parse_url(arg, user, user_max, pass_tmp, sizeof(pass_tmp),
-		                     host, host_max, port, remote_path, path_max);
-	}
-
-	at = strchr(arg, '@');
-	if (at == NULL) return 0;
-
-	colon = strchr(at + 1, ':');
-	if (colon == NULL) return 0;
-
-	/* user */
-	ulen = at - arg;
-	if (ulen <= 0 || ulen >= user_max) return 0;
-	memcpy(user, arg, ulen);
-	user[ulen] = '\0';
-
-	/* check for port: user@host:port:/path */
-	second_colon = strchr(colon + 1, ':');
-	if (second_colon != NULL && second_colon > colon + 1)
-	{
-		const char* p;
-		int all_digits = 1;
-
-		for (p = colon + 1; p < second_colon; p++)
-		{
-			if (*p < '0' || *p > '9') { all_digits = 0; break; }
-		}
-
-		if (all_digits)
-		{
-			*port = (unsigned short)atoi(colon + 1);
-			colon = second_colon;
-		}
-	}
-
-	/* host */
-	hlen = colon - (at + 1);
-	/* if port was found, hlen was calculated before colon advancement */
-	{
-		const char* host_end = strchr(at + 1, ':');
-		hlen = host_end - (at + 1);
-	}
-	if (hlen <= 0 || hlen >= host_max) return 0;
-	memcpy(host, at + 1, hlen);
-	host[hlen] = '\0';
-
-	/* remote path: everything after the (final) colon */
-	strncpy(remote_path, colon + 1, path_max - 1);
-	remote_path[path_max - 1] = '\0';
-
-	return 1;
 }
 
 /* FTP worker thread: dispatches get/put/ls based on ftp_direction */
@@ -7813,7 +7460,7 @@ static void cmd_ftp(int idx, int argc, char** argv)
 			return;
 		}
 
-		if (!ftp_parse_spec(argv[argi],
+		if (!np_ftp_spec(argv[argi],
 		                    s->ftp_user, sizeof(s->ftp_user),
 		                    s->ftp_host, sizeof(s->ftp_host),
 		                    &s->ftp_port,
@@ -7830,7 +7477,7 @@ static void cmd_ftp(int idx, int argc, char** argv)
 			char tmp_pass[256];
 			char tmp_user[256], tmp_host[256], tmp_path[512];
 			unsigned short tmp_port;
-			ftp_parse_url(argv[argi], tmp_user, sizeof(tmp_user),
+			np_ftp_url(argv[argi], tmp_user, sizeof(tmp_user),
 			              tmp_pass, sizeof(tmp_pass),
 			              tmp_host, sizeof(tmp_host),
 			              &tmp_port, tmp_path, sizeof(tmp_path));
@@ -7856,7 +7503,7 @@ static void cmd_ftp(int idx, int argc, char** argv)
 		local_arg = argv[argi];
 		remote_arg = argv[argi + 1];
 
-		if (!ftp_parse_spec(remote_arg,
+		if (!np_ftp_spec(remote_arg,
 		                    s->ftp_user, sizeof(s->ftp_user),
 		                    s->ftp_host, sizeof(s->ftp_host),
 		                    &s->ftp_port,
@@ -7949,7 +7596,7 @@ static void cmd_ftp(int idx, int argc, char** argv)
 			char tmp_pass[256];
 			char tmp_user[256], tmp_host[256], tmp_path[512];
 			unsigned short tmp_port;
-			ftp_parse_url(remote_arg, tmp_user, sizeof(tmp_user),
+			np_ftp_url(remote_arg, tmp_user, sizeof(tmp_user),
 			              tmp_pass, sizeof(tmp_pass),
 			              tmp_host, sizeof(tmp_host),
 			              &tmp_port, tmp_path, sizeof(tmp_path));
@@ -7968,7 +7615,7 @@ static void cmd_ftp(int idx, int argc, char** argv)
 			return;
 		}
 
-		if (!ftp_parse_spec(argv[argi],
+		if (!np_ftp_spec(argv[argi],
 		                    s->ftp_user, sizeof(s->ftp_user),
 		                    s->ftp_host, sizeof(s->ftp_host),
 		                    &s->ftp_port,
@@ -7984,7 +7631,7 @@ static void cmd_ftp(int idx, int argc, char** argv)
 			char tmp_pass[256];
 			char tmp_user[256], tmp_host[256], tmp_path[512];
 			unsigned short tmp_port;
-			ftp_parse_url(argv[argi], tmp_user, sizeof(tmp_user),
+			np_ftp_url(argv[argi], tmp_user, sizeof(tmp_user),
 			              tmp_pass, sizeof(tmp_pass),
 			              tmp_host, sizeof(tmp_host),
 			              &tmp_port, tmp_path, sizeof(tmp_path));
