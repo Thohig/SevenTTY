@@ -88,7 +88,7 @@ refuses such a file; `build-ppc.bash` and `build-fat.bash` run it.
 | `sshd addkey ssh-ed25519 AAAA… [comment]` | Authorize a key (at most 8) |
 | `sshd keys` / `sshd delkey <n>` | List and remove keys |
 | `sshd autostart on\|off` | Start the server when SevenTTY launches |
-| `sshd startitem on\|off` | Alias in Startup Items, so SevenTTY starts at boot |
+| `sshd startitem [on\|off]` | Alias in Startup Items, so SevenTTY starts at boot; without an argument, show it |
 | `sshd hw on\|off` | Allow hardware writes (`poke`, `membuf`, `pcicfg write`) over ssh from a private address. Only at the Mac; reads are always allowed |
 | `sshd seed <text>` | Mix extra randomness into the pool; needed (16 characters or more) before the first host key |
 | `sshd hostkey` | Print the public host key (for `known_hosts`) |
@@ -167,21 +167,29 @@ the Startup Items alias on the old one until it has served one login (or
 listened for 10 minutes): `sshd status` shows `startup item: on (older copy
 until a login here)`. So a build that never comes up is not started at the
 next boot. Log in once (`ssh mac@<address> true`) to move the alias.
+This holds whenever another copy runs at launch, also for a copy opened by
+hand with autostart off: such a copy never moves the alias. Run `sshd
+startitem on` in the copy that should start at boot.
 
 If sshd does not come back:
 
 1. Wait 2–3 minutes. If no new copy took over within 120 s, the old copy
    takes port 22 and the startup item back.
 2. If commands over ssh fail but an interactive login works: `ssh -t
-   mac@<address>`, then `open SevenTTY-good`, `sshd handover` and log out.
+   mac@<address>`, then `sshd handover; open SevenTTY-good` on one line,
+   and log out at once: the good copy's 30 s of bind retries start when it
+   opens.
    A build can also be fetched from a web server on your side with `wget` and
    unpacked with `unbin` in the Mac's shell.
 3. If only the relay answers: the same through the relay. Hardware writes are
    refused there, but `open` and `sshd handover` work.
 4. If the Mac hangs or crashes at boot (someone must be at the Mac): restart
-   with Shift held down (no extensions, no Startup Items), remove the alias
-   from Startup Items, open `SevenTTY-good`, run `sshd startitem on` and look
-   at `lastrun`.
+   and hold Shift from when the extension icons are done until the desktop
+   appears. That skips Startup Items but keeps the extensions, Open
+   Transport among them. Remove the alias from Startup Items, open
+   `SevenTTY-good`, run `sshd startitem on` and look at `lastrun`. Shift held
+   from the start of the boot ("Extensions Off") also turns off Open
+   Transport: then remove the alias and restart normally first.
 5. If the settings are damaged: put back a copy of `SevenTTY sshd`,
    `SevenTTY sshd host key` and `SevenTTY random seed` from the Preferences
    folder (keep one before risky updates). Without the host key file, a new

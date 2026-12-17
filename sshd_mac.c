@@ -590,14 +590,14 @@ static int cb_auth_password(void* ctx, const char* user, const char* pass)
 	int ok;
 	void* work;
 	Ptr mem;
-	UnsignedWide t0;
+	UnsignedWide t_check;
 	unsigned long ms;
-	char how[48];
+	char how[64];
 	if (!cfg.have_pw) { sshd_log("password auth for '%s': disabled", user); return 0; }
 	if (pw_fails && TickCount() - pw_last_fail > 10L * 60 * 60) pw_fails = 0;
 	/* the hash runs for every attempt, also for a wrong user name, so
 	   the time taken does not tell which part was wrong */
-	Microseconds(&t0);
+	Microseconds(&t_check);
 	mem = pw_work_new(pwhash_work_size(&cfg.pw), &work);
 	if (!mem)
 	{
@@ -607,7 +607,7 @@ static int cb_auth_password(void* ctx, const char* user, const char* pass)
 	}
 	ok = pwhash_check(&cfg.pw, pass, work, pw_yield);
 	DisposePtr(mem);
-	ms = ms_since(&t0);
+	ms = ms_since(&t_check);
 	snprintf(how, sizeof(how), "check %lu ms, %lu KiB, %lu pass%s", ms, (unsigned long)cfg.pw.blocks,
 	         (unsigned long)cfg.pw.passes, cfg.pw.passes == 1 ? "" : "es");
 	ok = const_eq(user, cfg.user) & ok;
@@ -2937,7 +2937,7 @@ static void usage(int idx)
 	         "       sshd keys | delkey <n>  list / remove authorized keys\r\n"
 	         "       sshd autostart on|off   start the server when SevenTTY launches\r\n"
 	         "       sshd hw on|off          allow writes (poke/membuf/pcicfg write) over ssh (LAN only; set at the Mac)\r\n"
-	         "       sshd startitem on|off   alias in Startup Items: start SevenTTY at boot\r\n"
+	         "       sshd startitem [on|off] alias in Startup Items: start SevenTTY at boot\r\n"
 	         "       sshd relay <ip> <port> <secret>   also serve through a relay server\r\n"
 	         "       sshd relay on | off [-f] | forget   use the saved relay / pause it / delete it\r\n"
 	         "       sshd seed <text>        mix extra randomness into the pool\r\n"
@@ -3100,7 +3100,9 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			S.alias_pending = 0;
 			out(idx, "sshd: startup item removed\r\n");
 		}
-		else out(idx, startitem_exists() ? "sshd: startup item on\r\n" : "sshd: startup item off\r\n");
+		else out(idx, !startitem_exists() ? "sshd: startup item off\r\n"
+		              : S.alias_pending ? "sshd: startup item on (older copy until a login here)\r\n"
+		              : "sshd: startup item on\r\n");
 	}
 	else if (strcmp(sub, "autostart") == 0 && argc > 2)
 	{
