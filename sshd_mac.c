@@ -3231,8 +3231,14 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 	{
 		if (argc > 3 && (strcmp(argv[3], "on") == 0 || strcmp(argv[3], "off") == 0))
 		{
+			int old = cfg.exec_headless;
 			cfg.exec_headless = strcmp(argv[3], "on") == 0;
-			if (save_config() != 0) { fail(idx, "sshd: could not save the settings\r\n"); return; }
+			if (save_config() != 0)
+			{
+				cfg.exec_headless = old;   /* unchanged, as the message says */
+				fail(idx, "sshd: could not save the settings\r\n");
+				return;
+			}
 			sshd_log("exec headless %s", cfg.exec_headless ? "on" : "off");
 			out(idx, cfg.exec_headless ? "sshd: exec runs without a tab, from the next command on\r\n"
 			                           : "sshd: exec opens a tab again, from the next command on\r\n");
