@@ -76,7 +76,7 @@ the same file again changes nothing.
 
 The file with a block works for anyone who launches it, so keep it to
 yourself and delete it after the install. `tools/check_no_setup_block.sh`
-refuses such a file, and `build-fat.bash` runs it on every build.
+refuses such a file; `build-ppc.bash` and `build-fat.bash` run it.
 
 ## sshd commands
 

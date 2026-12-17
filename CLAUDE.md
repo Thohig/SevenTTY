@@ -21,7 +21,7 @@ notes about the computers it is tested on, in files or commit messages.
 SevenTTY builds with [Retro68](https://github.com/autc04/Retro68/), a GCC cross-compiler for classic Macintosh. The toolchain lives at:
 
 ```
-~/git/Retro68-build/toolchain/
+~/Retro68-build/toolchain/
 ├── m68k-apple-macos/     # 68K toolchain (upstream; not built here)
 │   └── cmake/retro68.toolchain.cmake
 └── powerpc-apple-macos/  # PPC toolchain
@@ -31,7 +31,7 @@ SevenTTY builds with [Retro68](https://github.com/autc04/Retro68/), a GCC cross-
 Retro68 provides Universal Interfaces headers (Mac Toolbox APIs) and the `add_application()` cmake macro which handles Mac resource forks, MacBinary packaging, and HFS disk image creation.
 
 The toolchain can live anywhere: the paths here are examples, and
-`build-fat.bash` reads it from `RETRO68_PATH`. It must be built with Apple's
+`build-ppc.bash` and `build-fat.bash` read it from `RETRO68_PATH`. It must be built with Apple's
 Universal Interfaces. A toolchain with only the free Multiversal headers lacks
 `Threads.h`, `Folders.h` and others, and mbedtls and `sshd_mac.c` do not
 compile.
@@ -41,24 +41,38 @@ of its own (`framework`), and cmake stops without it.
 
 ### Building
 
-This fork builds PPC only: the toolchain in `~/git/Retro68-build` has no 68K
-part, so the 68K and fat-binary steps below are upstream's.
+This fork builds PPC only: the toolchain used here has no 68K part, so the
+68K and fat-binary steps below are upstream's. `build-ppc.bash` is this
+fork's build: it requires `RETRO68_PATH`, deletes and rebuilds `build-ppc/`,
+runs `tools/check_no_setup_block.sh` and `tools/check_host_paths.sh` (with
+`tools/host_paths_allow.txt`; `--strict` without it) and prints the sha256
+sum. `build-fat.bash` is upstream's fat build and needs both toolchains.
+
+```bash
+RETRO68_PATH=~/Retro68-build ./build-ppc.bash
+```
+
+`CMakeLists.txt` maps the source folder to `.` (`-ffile-prefix-map`), so
+`__FILE__` strings carry no path of the build host. Three newlib paths from
+the toolchain's libc remain until the toolchain is built under a neutral
+folder; `tools/host_paths_allow.txt` lists them. A release must pass both
+checks.
 
 Always delete and recreate build directories when cmake config changes (target rename, new files, etc.) — stale CMakeCache.txt causes cryptic errors.
 
 ```bash
-# 68K build
+# 68K build (upstream)
 mkdir build-m68k && cd build-m68k
-cmake .. -DCMAKE_TOOLCHAIN_FILE=~/git/Retro68-build/toolchain/m68k-apple-macos/cmake/retro68.toolchain.cmake
+cmake .. -DCMAKE_TOOLCHAIN_FILE=~/Retro68-build/toolchain/m68k-apple-macos/cmake/retro68.toolchain.cmake
 cmake --build . --parallel    # Linux: --parallel $(nproc); macOS has no nproc
 
-# PPC build
+# PPC build by hand
 mkdir build-ppc && cd build-ppc
-cmake .. -DCMAKE_TOOLCHAIN_FILE=~/git/Retro68-build/toolchain/powerpc-apple-macos/cmake/retroppc.toolchain.cmake
+cmake .. -DCMAKE_TOOLCHAIN_FILE=~/Retro68-build/toolchain/powerpc-apple-macos/cmake/retroppc.toolchain.cmake
 cmake --build . --parallel
 
-# Fat binary (both architectures combined)
-./build-fat.bash
+# Fat binary (both architectures combined; upstream)
+RETRO68_PATH=~/Retro68-build ./build-fat.bash
 ```
 
 Build outputs: `SevenTTY.bin` (MacBinary), `SevenTTY.dsk` (HFS disk image), `SevenTTY.APPL` (raw application)
@@ -78,8 +92,9 @@ A setup block appended to the application's data fork (`sshd_mac.c`,
 id and seed), `wait-hello` receives the Mac's address and host key, `show`
 prints a block; see `SSHD.md`. Never hand out a
 build that carries one: whoever launches it turns on sshd with that key.
-`tools/check_no_setup_block.sh <files>` fails on such a file; `build-fat.bash`
-runs it on its outputs. Run it by hand on any file before a release.
+`tools/check_no_setup_block.sh <files>` fails on such a file; `build-ppc.bash`
+and `build-fat.bash` run it on their outputs. Run it, and
+`tools/check_host_paths.sh`, by hand on any file before a release.
 
 ### Deploy to QEMU Emulator (upstream, not used here)
 
@@ -128,13 +143,15 @@ Do NOT modify files inside these submodule directories.
 | `constants.r` | ~145 | All `#define` constants: version, resource IDs, menu IDs, dialog IDs |
 | `resources.r` | ~670 | Rez resource definitions: dialogs, alerts, menus, SIZE, version, icons |
 | `icons.r` | ~490 | Application and file icon pixel data |
-| `build-fat.bash` | ~48 | Script to build combined 68K+PPC fat binary |
+| `build-ppc.bash` | ~50 | This fork's build: clean PPC build, setup block and host path checks, sha256 |
+| `build-fat.bash` | ~50 | Upstream's script to build combined 68K+PPC fat binary (needs both toolchains) |
 | `tools/generate_symbolfont.py` | ~1180 | Generates `symbolfont.r` bitmap font at 7 sizes |
 | `tools/generate_unicode_table.py` | ~370 | Generates `unicode.h` translation table |
 | `tools/itermcolors2sttheme.py` | ~36 | Converts iTerm2 color schemes to `.sttheme` format |
 | `tools/check_no_setup_block.sh` | ~20 | Exit status 1 if a file carries a setup block |
+| `tools/check_host_paths.sh` | ~45 | Exit status 1 if a file holds a home folder path of the build host; `--allow tools/host_paths_allow.txt` accepts the toolchain's newlib paths |
 | `tools/setup_block.py` | ~330 | Writes a setup block into a copy of a MacBinary build; receives the first-install hello (Python 3, stdlib). Its block format must match `apply_setup()` in `sshd_mac.c`; tests in `tools/test_setup_block.py` |
-| `.github/workflows/host-tests.yml` | ~70 | CI: the host tests below plus the parser tests in `tools/`, on every push |
+| `.github/workflows/host-tests.yml` | ~80 | CI: the host tests below plus the parser tests in `tools/`, on every push |
 | `tools/relay.py` | ~230 | Relay server for `sshd relay` (Python 3, asyncio); its protocol must match `relay_poll()` in `sshd_mac.c` |
 | `SSHD.md` | | User documentation for sshd and the relay. Update it with any change to `sshd` commands or the relay |
 | `DAEMON.md` | | Plan for running sshd as a separate background-only application (not built yet) |

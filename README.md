@@ -99,13 +99,25 @@ Requires [Retro68](https://github.com/autc04/Retro68/) with Universal Headers an
 
 Dependencies (mbedtls, libssh2, libvterm) are pulled in as submodules and built automatically.
 
+This fork builds PPC only:
+
 ```bash
-mkdir build-m68k && cd build-m68k
-cmake .. -DCMAKE_TOOLCHAIN_FILE=/path/to/Retro68-build/toolchain/m68k-apple-macos/cmake/retro68.toolchain.cmake
-cmake --build . --parallel $(nproc)
+RETRO68_PATH=/path/to/Retro68-build ./build-ppc.bash
 ```
 
-The script `build-fat.bash` can also be used to build a fat binary.
+`build-ppc.bash` deletes and rebuilds `build-ppc/`, checks the result with
+`tools/check_no_setup_block.sh` and `tools/check_host_paths.sh`, and prints
+its sha256 sum. By hand:
+
+```bash
+mkdir build-ppc && cd build-ppc
+cmake .. -DCMAKE_TOOLCHAIN_FILE=/path/to/Retro68-build/toolchain/powerpc-apple-macos/cmake/retroppc.toolchain.cmake
+cmake --build . --parallel
+```
+
+The 68K build (`retro68.toolchain.cmake` from the `m68k-apple-macos` folder)
+and the fat binary from `build-fat.bash` (both toolchains, `RETRO68_PATH` set)
+are upstream's and untested here.
 
 license
 -------
