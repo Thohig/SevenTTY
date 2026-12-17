@@ -1,8 +1,13 @@
-# Sources the background daemon (DAEMON.md step 4) will compile, one path
-# per line, relative to the top of the repository. app.c and console.c
-# stay out: the daemon stubs their functions (password_dialog, key_dialog,
-# scp_auth_dialog, new_host_dialog, ...). tools/check_no_dialogs.sh reads
-# this list in CI. Add every file the daemon links, and its headers.
+# Sources the background daemon SevenTTYd (DAEMON.md step 4) compiles, one
+# path per line, relative to the top of the repository. app.c and console.c
+# stay out: daemon_stubs.c stands in for their functions (password_dialog,
+# key_dialog, scp_auth_dialog, new_host_dialog, ...). tools/check_no_dialogs.sh
+# reads this list in CI. Add every file the daemon links, and its headers;
+# the list in CMakeLists.txt (SEVENTTY_CORE_SOURCES and the SevenTTYd
+# target) is the one that counts.
+daemon_main.c
+daemon_stubs.c
+daemon.h
 session.c
 shell.c
 shell.h
