@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Tests for tools/setup_block.py.
 
-  python3 -I tools/test_setup_block.py [ENCODER DECODER]
+  python3 -I tools/test_setup_block.py [ENCODER DECODER [PARSER]]
 
 ENCODER and DECODER are tools/test_macbin_encode.c and tools/test_macbinary.c
 built on the host. With them the test also checks that macbinary.c (the
 parser SevenTTYd itself uses) reads a file with a setup block back, and that
-tools/check_no_setup_block.sh finds the block.
+tools/check_no_setup_block.sh finds the block. PARSER is
+tools/test_setup_parse.c: with it the test checks that setup_parse.c, the
+block reader of SevenTTYd, reads every line this tool writes.
 """
 
 import base64
@@ -169,7 +171,7 @@ def hello_roundtrip():
         check(open(kh).read() == "127.0.0.1 ssh-ed25519 %s\n" % want, "wait-hello writes the known_hosts line")
 
 
-def integration(encoder, decoder):
+def integration(encoder, decoder, parser=None):
     with tempfile.TemporaryDirectory() as t:
         p = lambda n: os.path.join(t, n)
         data, rsrc = os.urandom(1500) + CODE_MARK + os.urandom(1480), os.urandom(701)
@@ -196,12 +198,38 @@ def integration(encoder, decoder):
                              stdout=subprocess.PIPE, text=True).stdout
         check("id " in out and "startitem 1" in out and "not shown" in out and "hello 192.0.2.10 8001" in out,
               "show prints the block without the seed")
+        if parser:
+            # what setup_parse.c (on the Mac) reads from the data fork
+            sb.main(["add", p("app.bin"), p("setup2.bin"), "--key", test_key(7, "me@laptop"),
+                     "--key", test_key(9, "second"), "--password-off", "--hello", "198.51.100.7:8123"])
+            subprocess.run([decoder, p("setup2.bin"), p("back2")], check=True, stdout=subprocess.PIPE)
+            block = sb.find_block(open(p("back2.data"), "rb").read()).decode()
+            lines = block.replace("\r", "\n").split("\n")
+            block_id = [l[3:] for l in lines if l.startswith("id ")][0]
+            seed = [l[5:] for l in lines if l.startswith("seed ")][0]
+            res = subprocess.run([parser, p("back2.data")], stdout=subprocess.PIPE, text=True)
+            want = ["id " + block_id,
+                    "key " + "07" * 32 + " me@laptop",
+                    "key " + "09" * 32 + " second",
+                    "autostart 1", "startitem 1", "password -",
+                    "seed " + seed,
+                    "hello 198.51.100.7 8123",
+                    "bad 0"]
+            got = res.stdout.splitlines()
+            check(res.returncode == 0 and got == want, "setup_parse.c reads every line setup_block.py writes")
+            if got != want:
+                print("    got:  %r\n    want: %r" % (got, want))
+            # the clean build has none
+            res = subprocess.run([parser, p("data.in")], stdout=subprocess.PIPE, text=True)
+            check(res.returncode == 1 and res.stdout.strip() == "no block",
+                  "setup_parse.c finds no block in a clean build (the bare marker is code)")
 
 
 unit_tests()
 hello_roundtrip()
-if len(sys.argv) == 3:
-    integration(os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]))
+if len(sys.argv) in (3, 4):
+    integration(os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]),
+                os.path.abspath(sys.argv[3]) if len(sys.argv) == 4 else None)
 else:
     print("(no encoder/decoder given: MacBinary cross-check skipped)")
 print("%d check(s) FAILED" % fails if fails else "all checks passed")

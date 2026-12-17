@@ -19,6 +19,10 @@ shell_parse.c
 shell_parse.h
 net_parse.c
 net_parse.h
+relay_proto.c
+relay_proto.h
+setup_parse.c
+setup_parse.h
 nc.c
 nc.h
 input.c

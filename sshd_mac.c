@@ -45,6 +45,8 @@
 #include "act_file.h"
 #include "cfg_file.h"
 #include "keydecode.h"
+#include "relay_proto.h"
+#include "setup_parse.h"
 #include "daemon.h"
 
 #define TX_SIZE      65536u   /* encrypted bytes waiting for OTSnd */
@@ -1047,24 +1049,10 @@ static struct
 	long next_try;          /* R_IDLE: TickCount of the next attempt */
 	long backoff;
 	long since;             /* state entered or last byte from the relay */
-	char line[96];
-	int line_len;
+	struct relay_proto rp;  /* the handshake and keepalives (relay_proto.c) */
 	char status[64];
 	int up;                 /* link announced in the activity file */
 } R = { .ep = kOTInvalidEndpointRef };
-
-static void hmac_sha256(const uint8_t* key, size_t klen, const uint8_t* msg, size_t mlen, uint8_t out[32])
-{
-	uint8_t k[64], pad[64], inner[32];
-	sha256_ctx c;
-	int i;
-	memset(k, 0, sizeof(k));
-	if (klen > 64) sha256(key, klen, k); else memcpy(k, key, klen);
-	for (i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36;
-	sha256_init(&c); sha256_update(&c, pad, 64); sha256_update(&c, msg, mlen); sha256_final(&c, inner);
-	for (i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c;
-	sha256_init(&c); sha256_update(&c, pad, 64); sha256_update(&c, inner, 32); sha256_final(&c, out);
-}
 
 static void relay_close(void)
 {
@@ -1112,22 +1100,6 @@ static int relay_byte(int* c)
 	return -1;
 }
 
-static void relay_answer(void)
-{
-	static const char hx[] = "0123456789abcdef";
-	uint8_t mac[32];
-	char reply[66];
-	int i;
-	if (R.line_len < 20 || strncmp(R.line, "SEVENTTY-RELAY1 ", 16) != 0) { relay_drop("not a SevenTTY relay"); return; }
-	hmac_sha256((const uint8_t*)cfg.relay_secret, strlen(cfg.relay_secret),
-	            (const uint8_t*)R.line, (size_t)R.line_len, mac);
-	for (i = 0; i < 32; i++) { reply[2*i] = hx[mac[i] >> 4]; reply[2*i+1] = hx[mac[i] & 15]; }
-	reply[64] = '\n';
-	if (!relay_send(reply, 65)) { relay_drop("send failed"); return; }
-	R.state = R_WAIT_OK;
-	R.line_len = 0;
-}
-
 /* advance the relay link; called from the server thread, also while a
    login is being served (keepalives keep flowing) */
 static void relay_poll(void)
@@ -1169,7 +1141,7 @@ static void relay_poll(void)
 		call.addr.len = sizeof(addr);
 		err = OTConnect(R.ep, &call, NULL);
 		R.since = now;
-		R.line_len = 0;
+		rp_start(&R.rp);
 		if (err == noErr) R.state = R_CHALLENGE;
 		else if (err == kOTNoDataErr) R.state = R_CONNECTING;
 		else relay_drop("connect failed");
@@ -1191,28 +1163,21 @@ static void relay_poll(void)
 	/* R_CHALLENGE, R_WAIT_OK, R_WAITING: read what the relay sent */
 	for (n = 0; n < 128; n++)
 	{
+		char reply[RP_REPLY_MAX];
+		int reply_len;
 		r = relay_byte(&c);
 		if (r < 0) { relay_drop(R.state == R_WAIT_OK ? "relay refused the secret" : "relay closed the link"); return; }
 		if (r == 0) break;
 		R.since = now;
-		if (R.state == R_WAITING)
+		switch (rp_byte(&R.rp, c, cfg.relay_secret, reply, &reply_len))
 		{
-			if (c == '.') { if (!relay_send(".", 1)) { relay_drop("send failed"); return; } }
-			else if (c == 'G') { R.state = R_GO; return; }
-			else { relay_drop("protocol error"); return; }
-			continue;
-		}
-		if (c == '\r') continue;
-		if (c != '\n')
-		{
-			if (R.line_len >= (int)sizeof(R.line) - 1) { relay_drop("protocol error"); return; }
-			R.line[R.line_len++] = (char)c;
-			continue;
-		}
-		R.line[R.line_len] = 0;
-		if (R.state == R_CHALLENGE) { relay_answer(); if (R.state != R_WAIT_OK) return; }
-		else if (strcmp(R.line, "OK") == 0)
-		{
+		case RP_NONE:
+			break;
+		case RP_SEND:
+			if (!relay_send(reply, (size_t)reply_len)) { relay_drop("send failed"); return; }
+			if (R.rp.state == RP_WAIT_OK) R.state = R_WAIT_OK;
+			break;
+		case RP_UP:
 			R.state = R_WAITING;
 			R.backoff = RELAY_BACKOFF_MIN;
 			snprintf(R.status, sizeof(R.status), "connected, waiting for a client");
@@ -1222,8 +1187,14 @@ static void relay_poll(void)
 			               (cfg.relay_ip >> 16) & 255, (cfg.relay_ip >> 8) & 255, cfg.relay_ip & 255,
 			               (unsigned)cfg.relay_port);
 			R.up = 1;
+			break;
+		case RP_GOT_GO:
+			R.state = R_GO;
+			return;
+		case RP_ERR_NOT_RELAY: relay_drop("not a SevenTTY relay"); return;
+		case RP_ERR_REFUSED: relay_drop("relay refused the secret"); return;
+		default: relay_drop("protocol error"); return;
 		}
-		else { relay_drop("relay refused the secret"); return; }
 	}
 	if (R.state == R_WAITING ? now - R.since > RELAY_SILENCE : now - R.since > RELAY_HANDSHAKE)
 		relay_drop(R.state == R_WAITING ? "relay went silent" : "handshake timed out");
@@ -2374,8 +2345,6 @@ static int startitem_exists(void)
    set up, sshd starts, and "setup_block.py wait-hello" learns the
    address and host key. */
 
-#define SETUP_MARK "#SevenTTY-setup-1"
-#define SETUP_MAX  4096
 
 static unsigned long hello_ip;
 static unsigned short hello_port;
@@ -2394,95 +2363,73 @@ static int own_spec(FSSpec* app)
 /* the text after the marker at the end of our data fork, or 0 */
 static long read_setup(char* text, long max)
 {
-	static char buf[SETUP_MAX + 1];
+	static char buf[SB_MAX + 1];
 	FSSpec app;
 	short ref;
-	long eof = 0, n, i, ml = (long)strlen(SETUP_MARK);
+	long eof = 0, n, at, len;
 	if (!own_spec(&app) || FSpOpenDF(&app, fsRdPerm, &ref) != noErr) return 0;
 	GetEOF(ref, &eof);
-	n = eof < SETUP_MAX ? eof : SETUP_MAX;
+	n = eof < SB_MAX ? eof : SB_MAX;
 	SetFPos(ref, fsFromStart, eof - n);
 	if (FSRead(ref, &n, buf) != noErr && n <= 0) n = 0;
 	FSClose(ref);
 	buf[n] = 0;
-	/* a block is the marker followed by a line break; the bare marker,
-	   followed by a NUL, is this string constant in our own code */
-	for (i = n - ml - 1; i >= 0; i--)
-		if (memcmp(buf + i, SETUP_MARK, ml) == 0 && (buf[i + ml] == '\r' || buf[i + ml] == '\n'))
-		{
-			long len = n - i - ml;
-			if (len > max - 1) len = max - 1;
-			memcpy(text, buf + i + ml, len);
-			text[len] = 0;
-			return len;
-		}
-	return 0;
+	at = sb_find(buf, n);
+	if (at < 0) return 0;
+	len = n - at;
+	if (len > max - 1) len = max - 1;
+	memcpy(text, buf + at, len);
+	text[len] = 0;
+	return len;
 }
 
 /* apply the block once (per id); 1 when something was applied */
 static int apply_setup(void)
 {
-	static char text[SETUP_MAX + 1];
-	char* line;
-	char id[24] = "";
-	int startitem = 0, changed = 0;
+	static char text[SB_MAX + 1];
+	static struct setup_block b;
+	long len;
+	int i, k;
 
-	if (read_setup(text, sizeof(text)) <= 0) return 0;
-	/* first pass: the id decides whether this block is new */
-	for (line = strtok(text, "\r\n"); line; line = strtok(NULL, "\r\n"))
+	len = read_setup(text, sizeof(text));
+	if (len <= 0 || !sb_parse(text, len, &b) || strcmp(b.id, cfg.setupid) == 0) return 0;
+	for (i = 0; i < b.nkeys && cfg.nkeys < MAX_KEYS; i++)
 	{
-		if (strcmp(line, "#end") == 0) break;
-		if (strncmp(line, "id ", 3) == 0) { strncpy(id, line + 3, sizeof(id) - 1); break; }
+		int have = 0;
+		for (k = 0; k < cfg.nkeys; k++) if (memcmp(cfg.keys[k], b.keys[i], 32) == 0) have = 1;
+		if (have) continue;
+		memcpy(cfg.keys[cfg.nkeys], b.keys[i], 32);
+		strcpy(cfg.key_comment[cfg.nkeys], b.comment[i]);
+		cfg.nkeys++;
 	}
-	if (!id[0] || strcmp(id, cfg.setupid) == 0) return 0;
-	read_setup(text, sizeof(text));
-	for (line = strtok(text, "\r\n"); line; line = strtok(NULL, "\r\n"))
+	if (b.seed[0])
 	{
-		if (strcmp(line, "#end") == 0) break;
-		if (strncmp(line, "key ", 4) == 0 && cfg.nkeys < MAX_KEYS)
-		{
-			uint8_t k[32]; char comment[48]; int i, have = 0;
-			if (!cfg_parse_pubkey(line + 4, k, comment, sizeof(comment))) continue;
-			for (i = 0; i < cfg.nkeys; i++) if (memcmp(cfg.keys[i], k, 32) == 0) have = 1;
-			if (!have)
-			{
-				memcpy(cfg.keys[cfg.nkeys], k, 32);
-				strcpy(cfg.key_comment[cfg.nkeys], comment);
-				cfg.nkeys++;
-			}
-		}
-		else if (strncmp(line, "seed ", 5) == 0)
-		{
-			/* randomness from the computer that made the block, so the
-			   first launch can make a host key (see sshd seed) */
-			sshd_mac_entropy(line + 5, strlen(line + 5));
-			if (strlen(line + 5) >= 16) cfg.seeded = 1;
-		}
-		else if (strcmp(line, "autostart 1") == 0) cfg.autostart = 1;
-		else if (strcmp(line, "password -") == 0) cfg.have_pw = 0;
-		else if (strcmp(line, "startitem 1") == 0) startitem = 1;
-		else if (strncmp(line, "hello ", 6) == 0)
-		{
-			char ip[32]; unsigned port = 0;
-			if (sscanf(line + 6, "%31s %u", ip, &port) == 2 && port > 0 && port < 65536 &&
-			    cfg_parse_ipv4(ip, &hello_ip))
-			{
-				hello_port = (unsigned short)port;
-				hello_pending = 1;
-			}
-		}
+		/* randomness from the computer that made the block, so the
+		   first launch can make a host key (see sshd seed) */
+		sshd_mac_entropy(b.seed, strlen(b.seed));
+		if (strlen(b.seed) >= 16) cfg.seeded = 1;
 	}
-	strcpy(cfg.setupid, id);
+	if (b.autostart) cfg.autostart = 1;
+	if (b.password_off) cfg.have_pw = 0;
+	if (b.hello)
+	{
+		hello_ip = b.hello_ip;
+		hello_port = b.hello_port;
+		hello_pending = 1;
+	}
+	if (b.bad_lines) sshd_log("setup: %d line(s) of the block could not be used", b.bad_lines);
+	strcpy(cfg.setupid, b.id);
 	save_config();
-	changed = 1;
-	if (startitem)
+	if (b.startitem)
 	{
 		OSErr e = startitem_create();
 		if (e != noErr) sshd_log("setup: could not create the startup item (%d)", (int)e);
 	}
-	sshd_log("setup %s applied: %d key(s), autostart %s, password %s", id, cfg.nkeys,
+	sshd_log("setup %s applied: %d key(s), autostart %s, password %s", b.id, cfg.nkeys,
 	         cfg.autostart ? "on" : "off", cfg.have_pw ? "set" : "none");
-	return changed;
+	memset(&b, 0, sizeof(b));   /* the seed */
+	memset(text, 0, sizeof(text));
+	return 1;
 }
 
 static void url_encode(const char* in, char* out, size_t max)
