@@ -749,11 +749,14 @@ static void* telnet_read_thread(void* arg)
 
 	s->thread_state = OPEN;
 
-	/* enable paste */
+	/* enable paste (no menus in the background sshd, which refuses
+	   telnet in its sessions anyway) */
+#ifndef SSHD_DAEMON
 	{
 		void* menu = GetMenuHandle(MENU_EDIT);
 		EnableItem(menu, 5);
 	}
+#endif
 
 	while (s->thread_command == READ && s->thread_state == OPEN)
 	{
@@ -768,10 +771,12 @@ static void* telnet_read_thread(void* arg)
 	if (s->thread_command == EXIT)
 		tcp_free_buffers(s);
 
+#ifndef SSHD_DAEMON
 	{
 		void* menu = GetMenuHandle(MENU_EDIT);
 		DisableItem(menu, 5);
 	}
+#endif
 
 	s->thread_state = DONE;
 	return 0;
@@ -898,11 +903,13 @@ int telnet_connect(int session_idx)
 		draw_tab_bar(wc);
 	}
 
+#ifndef SSHD_DAEMON
 	{
 		void* menu = GetMenuHandle(MENU_FILE);
 		DisableItem(menu, FMENU_CONNECT);
 		EnableItem(menu, FMENU_DISCONNECT);
 	}
+#endif
 
 	return 1;
 }
@@ -958,12 +965,14 @@ void telnet_disconnect(int session_idx)
 
 	snprintf(s->tab_label, sizeof(s->tab_label), "disconnected");
 
+#ifndef SSHD_DAEMON
 	if (wc != NULL && session_idx == wc->session_ids[wc->active_session_idx])
 	{
 		void* menu = GetMenuHandle(MENU_FILE);
 		EnableItem(menu, FMENU_CONNECT);
 		DisableItem(menu, FMENU_DISCONNECT);
 	}
+#endif
 
 	if (wc != NULL && wc->num_sessions > 1)
 	{

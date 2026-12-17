@@ -882,10 +882,13 @@ void* read_thread(void* arg)
 		return 0;
 	}
 
-	/* if we connected, allow pasting */
+	/* if we connected, allow pasting (the background sshd has no menus;
+	   it makes no ssh client sessions either) */
 	{
+#ifndef SSHD_DAEMON
 		void* menu = GetMenuHandle(MENU_EDIT);
 		EnableItem(menu, 5);
+#endif
 
 		/* read until failure, command to EXIT, or remote EOF */
 		while (s->thread_command == READ && s->thread_state == OPEN && libssh2_channel_eof(s->channel) == 0)
@@ -903,7 +906,9 @@ void* read_thread(void* arg)
 		if (s->thread_state != DONE) end_connection(session_idx);
 
 		/* disallow pasting after connection is closed */
+#ifndef SSHD_DAEMON
 		DisableItem(menu, 5);
+#endif
 	}
 
 	return 0;
