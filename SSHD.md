@@ -104,11 +104,15 @@ refuses such a file; `build-ppc.bash` and `build-fat.bash` run it.
 Settings live in `System Folder:Preferences:` as `SevenTTY sshd` (text),
 `SevenTTY sshd host key`, `SevenTTY random seed`, `SevenTTY sshd log` and
 `SevenTTY activity`. The background sshd adds `SevenTTY sshd daemon` (its
-marker) and `SevenTTY sshd run log`.
+marker), `SevenTTY sshd status` (its window-title text, for the terminal)
+and `SevenTTY sshd run log`.
 
 Everything sshd does shows on the Mac: an `sshd activity` tab with a timestamped
 line per login and command, the login state at the end of every window title,
-and a blinking icon in the menu bar during a relay login.
+and a blinking icon in the menu bar during a relay login. The first key
+typed at the Mac after remote work prints a line above an empty prompt
+with what happened since the last key (or since SevenTTY was opened):
+`[since 09:12 over ssh: 1 shell login (4 min), 7 commands. ...]`.
 
 ## Commands and scripts over ssh
 
@@ -371,10 +375,28 @@ off until `sshd start`. To make the terminal the only server again, use
 `sshd daemon forget` (below).
 
 **Differences in the daemon.** Logins and `ssh mac@<address> '<command>'`
-both run without a tab (`sshd exec headless` does not matter there). There
-is no activity tab: `sshd activity` prints the day. `lastrun` shows the
-daemon's own run log, `SevenTTY sshd run log`. `ssh` and `telnet` are
-refused, as in every ssh session.
+both run without a tab (`sshd exec headless` does not matter there). It
+has no activity tab of its own: `sshd activity` prints the day. `lastrun`
+shows the daemon's own run log, `SevenTTY sshd run log`. `ssh` and
+`telnet` are refused, as in every ssh session.
+
+**On the screen.** A SevenTTY that runs beside the daemon shows what the
+daemon does, as it did for its own server:
+
+- the daemon's state at the end of every window title (`ssh login from
+  ...`, `relay connected`, ...), from the file `SevenTTY sshd status`,
+  which the daemon writes when the state changes and empties when it
+  quits. It is looked at once a second, and shown only while the daemon
+  runs;
+- the `sshd activity` tab, which follows the activity file: new lines
+  appear within a second or two, and the tab opens on the first one. A
+  relay login brings it to the front, unless a key was typed at the Mac
+  in the last minute;
+- the `[since ...]` line at the first key after remote work;
+- the menu bar icon during a relay login comes from the daemon itself.
+
+Without a SevenTTY open, nothing shows but the icon; the activity file
+keeps everything (`sshd activity` in a login).
 
 **Quit** it with `sshd quit` in a login (it quits after logout), or
 `quit S7sd` in the terminal or a script. The Finder quits it at Shut Down
@@ -383,8 +405,8 @@ and Restart.
 **At boot** (when it is started from Startup Items later): the port is
 retried for 2 minutes instead of 30 s, and if the server is still not
 running, starting it is retried every 10 s for 10 minutes after launch, as
-TCP/IP and DHCP may still be coming up. A newer copy that takes over from a
-daemon also has these 2 minutes.
+TCP/IP and DHCP may still be coming up. While another daemon or a
+SevenTTY runs (a handover), the port is retried for 3 minutes.
 
 **Notes.** A background program cannot open a window; problems at launch
 show as an alert with a beep (a Notification Manager note), which waits
