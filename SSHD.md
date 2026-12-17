@@ -435,7 +435,25 @@ next launch). The daemon quits when you log out; the terminal binds port 22
 then (an older one within its 30 s of retries; a current one starts its
 server once the daemon is gone and the marker deleted, if autostart is on).
 At the Mac: `quit S7sd` in the terminal, then `sshd daemon forget` and
-`sshd start`.
+`sshd start`. Moving to the daemon again after `forget` counts as its
+first launch: an older SevenTTY that runs then is asked to quit (see
+"Moving to it").
+
+**If sshd does not come back** after an update of the daemon or the move
+to it:
+
+1. Wait 2–3 minutes. If the new copy did not take over within the
+   handover time, the old one (daemon or SevenTTY) takes the server back.
+2. If a SevenTTY is open at the Mac, it serves sshd itself once no daemon
+   has run for 3 minutes (with autostart on). Log in to it and open the
+   old daemon again (`open SevenTTYd`), or go back to the terminal as
+   above.
+3. If only the relay answers: the same through the relay.
+4. If nothing answers, someone at the Mac opens `SevenTTY-good`. With the
+   daemon gone it serves after 3 minutes (a current SevenTTY) or at once
+   (an older one, after `sshd start`); `quit S7sd` first if the daemon
+   still runs but does not answer. The steps under "Updating and
+   recovery" above apply from there.
 
 **Memory.** The partition is 3 MB, at least 2.5 MB (Get Info). That is a
 first guess, to be checked with `free` during a password login and an scp
