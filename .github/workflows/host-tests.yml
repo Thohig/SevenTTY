@@ -63,8 +63,11 @@ jobs:
       - name: Setup block check
         run: |
           printf 'code' > clean.bin
+          # every build holds the marker string itself, followed by a NUL
+          printf 'code#SevenTTY-setup-1\000more' > clean2.bin
           printf 'code#SevenTTY-setup-1\nid x\n#end\n' > dirty.bin
           sh tools/check_no_setup_block.sh clean.bin
+          sh tools/check_no_setup_block.sh clean2.bin
           if sh tools/check_no_setup_block.sh dirty.bin; then exit 1; fi
       - name: Setup block tool
         # uses the MacBinary test programs built in the round trip step
