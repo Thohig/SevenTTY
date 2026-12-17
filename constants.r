@@ -22,6 +22,15 @@
 /* preferred size: room for the ssh server (~300 KB) on top of the 2 MB minimum */
 #define APP_PREFERRED_PARTITION 3*1024*1024
 
+/* the background-only sshd (SevenTTYd, built with -DSSHD_DAEMON from the
+   same sources; DAEMON.md step 4). Its own creator code, so the Finder,
+   the Process Manager and "quit"/"ps" tell it apart from the terminal.
+   Partition: a first guess (with VM off the code fragment loads into the
+   partition too), to be set from 'free' measured on a Mac (MACTEST.md M4) */
+#define DAEMON_CREATOR              'S7sd'
+#define DAEMON_MINIMUM_PARTITION    (2*1024*1024 + 512*1024)
+#define DAEMON_PREFERRED_PARTITION  3*1024*1024
+
 /* size in bytes for recv and send thread buffers */
 /* making this too large is bad for responsiveness on 68k machines */
 #define SSH_BUFFER_SIZE 4*1024
