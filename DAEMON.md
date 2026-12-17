@@ -58,9 +58,9 @@ close to headless; the work is elsewhere.
   resources these crash the Mac.
 - **`net.c` and `telnet.c`** call `window_for_session()`,
   `draw_tab_bar()`, `save_prefs()`, `active_session_global()`,
-  `ButtonFrameProc` and read `prefs`. `nc` inline output goes straight to
-  `vterm_input_write()` and console `printf_s`, so it is not mirrored to
-  an ssh client today.
+  `ButtonFrameProc` and read `prefs`. `nc` inline output and console
+  `printf_s` go through `shell_term_out()`, so they reach an ssh client
+  (fixed in step 1).
 - **`sshd_mac.c`** is mostly UI-free (server thread, OT listener, engine
   glue, config and keys, relay). The UI parts: the session tab per
   login, the activity tab, `restore_prev_tab`, the window-title status,
@@ -85,8 +85,11 @@ Interfaces) and a test on a Mac before the next one starts.
      `exit_requested` and return "no") and leave when `exit_requested` is
      set. They wait with `WaitNextEvent`, never with only
      `YieldToAnyThread`, which would starve every other process.
-   - [ ] `nc` inline output goes through `term_write()` (mind the redirect
-     file: `nc_raw_read()` already writes it).
+   - [x] `nc` inline output goes through `term_write()` (mind the redirect
+     file: `nc_raw_read()` already writes it). Done with
+     `shell_term_out()`, which console `printf_s` uses as well; the
+     redirect is written in `nc_raw_read()` only. `nc` also ends when the
+     peer closes (`shell_idle`), so `ssh mac 'nc ...'` returns.
    - [ ] `launch_app` accepts `appe` as well as `APPL`.
    - [ ] A CI check (grep) fails if daemon sources call `GetNewDialog`,
      `ModalDialog`, `InitDialogs`, `TEInit`, `Alert` or `StopAlert`. The

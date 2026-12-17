@@ -8901,8 +8901,25 @@ static void cmd_power(int idx, int argc, char* argv[], OSType what)
 }
 
 static void shell_chain_idle(void);
+static void nc_finish(int idx);
 void shell_idle(void)
 {
+	int i;
+	/* nc whose connection closed (or never opened): finish it here, not
+	   at the next key, so ssh exec and lists like "nc a b; ls" go on.
+	   Main thread only; after nc_finish worker_mode is WORKER_NONE */
+	for (i = 0; i < MAX_SESSIONS; i++)
+	{
+		struct session* s = &sessions[i];
+		if (!s->in_use || s->type != SESSION_LOCAL ||
+		    s->worker_mode != WORKER_NC || s->thread_state != DONE) continue;
+		if (s->thread_id != kNoThreadID)
+		{
+			session_reap_thread(i, 0);
+			if (s->thread_id != kNoThreadID) continue;   /* next pass */
+		}
+		nc_finish(i);
+	}
 	shell_chain_idle();
 	if (power_request && !exit_requested && (long)(TickCount() - power_at) >= 0)
 		exit_requested = 1;
@@ -14740,6 +14757,24 @@ void shell_init(int session_idx)
 	shell_prompt(session_idx);
 }
 
+/* nc ended (peer closed, connect failed, or disconnect in progress):
+   free it and show the prompt. In ssh exec (remote 2) there is neither
+   the "(connection closed)" line nor a prompt, so the output holds only
+   the data; a running list prints its prompt when it is done */
+static void nc_finish(int idx)
+{
+	struct session* s = &sessions[idx];
+	nc_inline_disconnect(idx);
+	if (s->thread_state != UNINITIALIZED ||
+		s->recv_buffer != NULL ||
+		s->send_buffer != NULL)
+		return;
+	redir_close(idx);
+	if (s->remote == 2) return;
+	vt_write(idx, "\r\n(connection closed)\r\n");
+	if (!chain[idx].active) shell_prompt(idx);
+}
+
 void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char vkeycode)
 {
 	struct session* s = &sessions[session_idx];
@@ -14757,14 +14792,7 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 		if (s->thread_state == DONE || s->thread_command == EXIT)
 		{
 			/* connection finished, failed, or disconnect in progress */
-			nc_inline_disconnect(session_idx);
-			if (s->thread_state != UNINITIALIZED ||
-				s->recv_buffer != NULL ||
-				s->send_buffer != NULL)
-				return;
-			redir_close(session_idx);
-			vt_write(session_idx, "\r\n(connection closed)\r\n");
-			shell_prompt(session_idx);
+			nc_finish(session_idx);
 			return;
 		}
 

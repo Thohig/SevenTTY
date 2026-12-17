@@ -222,3 +222,71 @@ name: do not publish it.
 - [ ] Get Info in the Finder shows 1.2.1 (both the short and the long
       version).
 - [ ] The next restart brings sshd up from Startup Items.
+
+## M1: output reaches the ssh client (nc, printf_s)
+
+Install the build with the install line. The host you test from is
+192.0.2.10 in the examples; it runs `nc -l 7777` (a listener that stays
+open) or, for the closing tests, a one-shot server:
+
+```bash
+python3 -c 'import socket;s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(("",7777));s.listen(1);c,_=s.accept();c.sendall(b"hello\n");c.close()'
+```
+
+### M1.1 printf_s through shell_term_out
+
+1. [ ] Host: `nc -l 7777`. Interactive login (`ssh mac`), then
+       `nc 192.0.2.10 7777`: the client shows `Connecting to
+       "192.0.2.10:7777"... done.` (before this build only the Mac tab did).
+2. [ ] Interactive, a closed port (`nc 192.0.2.10 7778`): the client shows
+       `connection refused.` and `nc: cannot connect to 192.0.2.10:7778`.
+3. [ ] In a local tab at the Mac [at the Mac]: an ssh connection (Cmd-K),
+       `telnet 192.0.2.10` and `nc 192.0.2.10 7777` show their
+       `Connecting...`, `Authenticating... done.` and similar lines as
+       before, once each.
+4. [ ] Local tab [at the Mac]: `nc 192.0.2.10 7778 > err.txt`, then
+       `cat err.txt`: the `Connecting...` line is in the file once, and the
+       tab did not show it.
+5. [ ] Over ssh: `ssh mac 'scp user@192.0.2.10:/etc/hosts h.txt'` with
+       someone at the Mac for the auth dialog: the client now also sees the
+       connection lines that net.c prints (e.g. `Connecting...`).
+
+### M1.2 received data through shell_term_out
+
+1. [ ] Interactive login, `nc 192.0.2.10 7777` against `nc -l 7777` on the
+       host: lines typed on the host appear in the client; a line typed in
+       the client and Return appears on the host.
+2. [ ] The host sends `åäö` (UTF-8): the client shows `åäö` unchanged.
+3. [ ] `nc 192.0.2.10 7777 > nctest.txt`, the host sends three lines, then
+       Ctrl-C; `tx nctest.txt` holds each line once.
+4. [ ] The same with `>>`: the lines are added to the end of the file.
+5. [ ] A host line that starts with `usage: ` or `nc: ` does not change
+       the status: after the peer closes, `echo $?` prints 0.
+6. [ ] Local tab [at the Mac]: steps 1 and 3 work as before.
+
+### M1.3 nc ends when the connection closes
+
+1. [ ] One-shot server on the host, then
+       `ssh mac 'nc 192.0.2.10 7777'; echo $?`: prints `hello` and `0`
+       within about 2 s, and nothing else (no `Connecting...`, no
+       `Connection closed`). Before this build the command hung.
+2. [ ] `ssh mac 'nc 192.0.2.10 7778'; echo $?` (closed port): an error
+       line, `nc: cannot connect to 192.0.2.10:7778`, and `1`.
+3. [ ] `ssh mac 'nc 192.0.2.10 7778 || echo fallback'` prints `fallback`.
+4. [ ] `ssh mac 'nc 192.0.2.10 7777; echo after'` with the one-shot server:
+       `hello`, then `after`.
+5. [ ] Interactive login, one-shot server: after `hello` and
+       `Connection closed (rc=...)` the line `(connection closed)` and the
+       prompt come without pressing a key, and only one prompt.
+6. [ ] Local tab [at the Mac]: `nc 192.0.2.99 7777` (nothing answers), then
+       Ctrl-C while it says `Connecting...`: `(cancelled)` and the prompt.
+       Note whether a second `(connection closed)` and prompt follow a
+       moment later (known, harmless; it used to wait for the next key).
+7. [ ] Local tab [at the Mac]: an nc session that you end with Ctrl-C still
+       prints `(disconnected)` and one prompt.
+8. [ ] `ssh mac 'nc 192.0.2.10 7777'` against `nc -l 7777` that never
+       closes: kill the client on your side; the next login
+       (`ssh mac true`) gets in within a few seconds. Then check `ssh mac
+       ps` or the Mac's tabs: no leftover nc tab. Note what happens.
+9. [ ] `sshd log` shows no line repeated on every idle pass after an nc
+       ended (e.g. `worker thread could not be reclaimed`).

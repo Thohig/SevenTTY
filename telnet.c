@@ -147,7 +147,9 @@ static int tcp_init_connection(int session_idx, char* hostname)
 	sndCall.addr.buf = (UInt8 *) &hostDNSAddress;
 	sndCall.addr.len = OTInitDNSAddress(&hostDNSAddress, hostname);
 
-	printf_s(session_idx, "Connecting to \"%s\"... ", hostname);
+	/* nc in ssh exec (remote 2; telnet tabs never are): errors only */
+	if (s->remote != 2)
+		printf_s(session_idx, "Connecting to \"%s\"... ", hostname);
 	YieldToAnyThread();
 
 	/* OTConnect blocks during DNS + TCP handshake.
@@ -203,7 +205,8 @@ static int tcp_init_connection(int session_idx, char* hostname)
 		return 0;
 	}
 
-	printf_s(session_idx, "done.\r\n");
+	if (s->remote != 2)
+		printf_s(session_idx, "done.\r\n");
 	YieldToAnyThread();
 
 	/* switch to non-blocking for reads — disable idle events so OTRcv
@@ -668,7 +671,9 @@ static void nc_raw_read(int session_idx)
 	{
 		if (s->thread_command != EXIT)
 		{
-			printf_s(session_idx, "\r\nConnection closed (rc=%d).\r\n", (int)rc);
+			/* ssh exec (remote 2): the output holds only the data */
+			if (s->remote != 2)
+				printf_s(session_idx, "\r\nConnection closed (rc=%d).\r\n", (int)rc);
 			s->thread_command = EXIT;
 		}
 		return;
@@ -789,6 +794,9 @@ static void* nc_read_thread(void* arg)
 
 	if (!tcp_init_connection(session_idx, hostport))
 	{
+		/* not cancelled by the user: a line that sets nc's status to 1 */
+		if (s->thread_command != EXIT)
+			printf_s(session_idx, "nc: cannot connect to %s\r\n", hostport);
 		if (s->thread_command == EXIT)
 			tcp_free_buffers(s);
 		s->thread_state = DONE;

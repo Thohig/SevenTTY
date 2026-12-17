@@ -141,12 +141,20 @@ Testing programs:
 | `screenshot -` | Screenshot as BMP on stdout |
 | `osa -` | Run AppleScript from stdin |
 | `tail -f <file>` | Follow a log; end with Ctrl-C |
+| `nc <host> <port>` | Raw TCP (IPv4 address or name); see below |
 | `ext list` / `ext on\|off <name>` | Extensions and control panels; applies after a restart |
 | `restart` / `shutdown` | Restart or shut down the Mac |
 | `mouse`, `click`, `drag`, `key` | Synthetic mouse and keyboard input |
 
 A program that hangs without calling `WaitNextEvent` freezes the whole Mac,
 ssh included. There is no `kill`.
+
+`nc` shows what the other side sends and ends when it closes the
+connection, also in a command line (`ssh mac@<address> 'nc 192.0.2.10 7777'`)
+and in lists (`nc ... || echo failed`). It exits 1 when it cannot connect.
+In a command line it prints only the data (and errors) and sends nothing:
+stdin is not passed on. In an interactive login, type a line and press
+Return to send it; Ctrl-C ends `nc`.
 
 ## Updating and recovery
 
