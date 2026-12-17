@@ -87,6 +87,18 @@ static void shell_dispatch(int idx, int argc, char* argv[]);
 static void copy_cstr_trunc(char* dst, size_t dst_size, const char* src);
 static OSType parse_ostype(const char* s);
 static void shell_complete(int idx);
+static const char* shell_cmd_name(int i);
+static int shell_cmd_flags(const char* name);
+
+/* how wildcards in the arguments are treated (glob_prepare), and
+   whether tab completion offers the name */
+#define CF_RAW     0x01   /* arguments are not file names: no wildcards */
+#define CF_EACH    0x02   /* takes one file: run once per match */
+#define CF_HEADER  0x04   /* with CF_EACH: "==> name <==" when several match */
+#define CF_RM      0x08   /* deletes: '*' alone only with -f */
+#define CF_DEST    0x10   /* copies or moves: several matches need a folder last */
+#define CF_HIDDEN  0x20   /* not offered by tab completion */
+
 static void ls_show_file(int idx, FSSpec* tspec, int long_fmt);
 static void ls_show_dir(int idx, short vRef, long dID, int long_fmt, int show_all);
 static int local_shell_worker_active(const struct session* s);
@@ -11960,20 +11972,6 @@ static int escape_and_append(char* line, int pos, int max, const char* src, int 
 	return added;
 }
 
-static const char* shell_commands[] = {
-	"basename", "cal", "cat", "cd", "chattr", "chmod", "chown", "clear", "click",
-	"cls", "cmp", "copy", "cp", "crc32", "cut", "date", "debinhex", "del",
-	"delete", "df", "dir", "dirname", "dos2unix", "drag", "echo", "exit", "ext", "file",
-	"fixtype", "fold", "free", "ftp", "gestalt", "getinfo", "grep", "head", "help", "hexdump",
-	"history", "host", "hostname", "ifconfig", "info", "label", "key", "lastrun", "less",
-	"ln", "ls", "mac2unix", "macbin", "md", "membuf", "mkdir", "more", "mouse", "mv", "nc",
-	"nl", "open", "osa", "pcicfg", "peek", "ping", "poke", "poll", "ps", "pwd", "quit", "rd", "readlink",
-	"realpath", "reboot", "regs", "ren", "rename", "restart", "rev", "rget", "rlist", "rm", "rmdir", "rot13", "run", "rx", "seq",
-	"screeninfo", "screenshot", "setcreator", "settype", "sha256sum", "sha512sum", "shutdown", "sleep",
-	"source", "src", "sshd", "strings", "tail", "ticks", "touch", "trash", "tx", "type", "unbin", "uname",
-	"unix2dos", "unix2mac", "uptime", "vramdump", "wc", "wget", "which", "xxd"
-};
-#define NUM_SHELL_COMMANDS (sizeof(shell_commands) / sizeof(shell_commands[0]))
 
 static void shell_complete(int idx)
 {
@@ -12072,9 +12070,9 @@ static void shell_complete(int idx)
 			int cmd_match_len = 0;
 			int ci;
 
-			for (ci = 0; ci < (int)NUM_SHELL_COMMANDS; ci++)
+			for (ci = 0; shell_cmd_name(ci); ci++)
 			{
-				const char* cmd = shell_commands[ci];
+				const char* cmd = shell_cmd_name(ci);
 				int pi;
 				int matches = 1;
 				for (pi = 0; pi < word_len && cmd[pi]; pi++)
@@ -12170,9 +12168,9 @@ static void shell_complete(int idx)
 			if (cmd_match_count > 1 && cmd_match_len <= word_len)
 			{
 				vt_write(idx, "\r\n");
-				for (ci = 0; ci < (int)NUM_SHELL_COMMANDS; ci++)
+				for (ci = 0; shell_cmd_name(ci); ci++)
 				{
-					const char* cmd = shell_commands[ci];
+					const char* cmd = shell_cmd_name(ci);
 					int pi;
 					int matches = 1;
 					for (pi = 0; pi < word_len && cmd[pi]; pi++)
@@ -12843,33 +12841,6 @@ struct glob_job {
 	int header;            /* print "==> name <==" before each file */
 };
 
-/* arguments are not file names (addresses, URLs, AppleScript, numbers) */
-static const char* const glob_raw_cmds[] = {
-	"ftp", "wget", "nc", "host", "ping", "osa", "sshd",
-	"help", "?", "history", "seq", "peek", "poke", "pcicfg", "poll", "membuf", "vramdump",
-	"regs", "gestalt", "date", "cal", "sleep", "ticks", "expr",
-	"mouse", "click", "drag", "key", NULL
-};
-/* take one file: run once per match */
-static const char* const glob_each_cmds[] = {
-	"cat", "more", "less", "type", "touch", "getinfo", "info", "file", "chown",
-	"settype", "setcreator", "chmod", "chattr", "label",
-	"sha256sum", "sha512sum", "crc32", "wc", "head", "hexdump", "strings", "nl",
-	"rev", "dos2unix", "unix2dos", "mac2unix", "unix2mac", "fold", "xxd", "cut",
-	"grep", "realpath", "macbin", "debinhex", "unbin", "tx", "open", "rmdir",
-	"cp", "copy", "mv", "ren", "rename", NULL
-};
-/* print a header per file when there are several */
-static const char* const glob_header_cmds[] = {
-	"head", "hexdump", "strings", "nl", "rev", "fold", "xxd", "cut", "grep", NULL
-};
-
-static int glob_in(const char* cmd, const char* const* list)
-{
-	for (; *list; list++) if (strcmp(cmd, *list) == 0) return 1;
-	return 0;
-}
-
 static int glob_add(struct glob_job* g, const char* a, const char* b)
 {
 	size_t la = strlen(a), lb = b ? strlen(b) : 0;
@@ -12962,12 +12933,13 @@ static void glob_free(struct glob_job* g)
 static int glob_prepare(int idx, int argc, char* argv[], const unsigned char lit[], struct glob_job* g)
 {
 	const char* cmd = argv[0];
+	int flags = shell_cmd_flags(cmd);
 	int i, nglob = 0, all_star = 0, force = 0, is_rm;
 	int start[MAX_ARGS], count[MAX_ARGS];
 
 	memset(g, 0, sizeof(*g));
 	g->status = 1;
-	if (glob_in(cmd, glob_raw_cmds)) return 0;
+	if (flags & CF_RAW) return 0;
 	for (i = 1; i < argc; i++)
 		if (!lit[i] && is_glob(argv[i])) nglob++;
 	if (nglob == 0) return 0;
@@ -12982,7 +12954,7 @@ static int glob_prepare(int idx, int argc, char* argv[], const unsigned char lit
 		return -1;
 	}
 
-	is_rm = strcmp(cmd, "rm") == 0 || strcmp(cmd, "del") == 0 || strcmp(cmd, "delete") == 0;
+	is_rm = (flags & CF_RM) != 0;
 	for (i = 1; i < argc; i++)
 	{
 		count[i] = 0;
@@ -13013,7 +12985,7 @@ static int glob_prepare(int idx, int argc, char* argv[], const unsigned char lit
 		return -1;
 	}
 
-	if (glob_in(cmd, glob_each_cmds))
+	if (flags & CF_EACH)
 	{
 		int n = 0, total = 0;
 		g->slot = -1;
@@ -13036,8 +13008,7 @@ static int glob_prepare(int idx, int argc, char* argv[], const unsigned char lit
 				for (j = 0; j < count[i]; j++) g->names[k++] = g->names[start[i] + j];
 			g->nnames = k;
 		}
-		if (total > 1 && (strcmp(cmd, "cp") == 0 || strcmp(cmd, "copy") == 0 || strcmp(cmd, "mv") == 0 ||
-		                  strcmp(cmd, "ren") == 0 || strcmp(cmd, "rename") == 0))
+		if (total > 1 && (flags & CF_DEST))
 		{
 			FSSpec dspec;
 			const char* last = argv[argc - 1];
@@ -13048,7 +13019,7 @@ static int glob_prepare(int idx, int argc, char* argv[], const unsigned char lit
 				return -1;
 			}
 		}
-		g->header = total > 1 && glob_in(cmd, glob_header_cmds);
+		g->header = total > 1 && (flags & CF_HEADER) != 0;
 		g->mode = GLOB_EACH;
 		return 0;
 	}
@@ -13169,133 +13140,190 @@ static void shell_execute_one(int idx, char* line)
 		redir_close(idx);
 }
 
+/* ------------------------------------------------------------------ */
+/* the command table                                                  */
+/* ------------------------------------------------------------------ */
+
+/* wrappers for commands whose handler needs more than argc/argv */
+static void cmd_restart(int idx, int argc, char* argv[]) { cmd_power(idx, argc, argv, kAERestart); }
+static void cmd_shutdown(int idx, int argc, char* argv[]) { cmd_power(idx, argc, argv, kAEShutDown); }
+
+static void cmd_unbin_any(int idx, int argc, char* argv[])
+{
+	if (argc > 1 && strcmp(argv[1], "-") == 0) cmd_unbin_stdin(idx, argc, argv);
+	else cmd_unbin(idx, argc, argv);
+}
+
+static void cmd_exit(int idx, int argc, char* argv[])
+{
+	(void)argc; (void)argv;
+	/* the status of the command before: "ls nosuch; exit" fails */
+	shell_set_status(idx, st[idx].prev);
+	shell_end_session(idx);
+}
+
+/* "quit <app>" quits an application; "quit" alone is exit */
+static void cmd_quit(int idx, int argc, char* argv[])
+{
+	if (argc > 1) cmd_quit_app(idx, argc, argv);
+	else cmd_exit(idx, argc, argv);
+}
+
+typedef void (*shell_cmd_fn)(int idx, int argc, char* argv[]);
+
+/* every command, in alphabetical order (tab completion lists them so) */
+static const struct shell_cmd {
+	const char* name;
+	shell_cmd_fn fn;
+	unsigned char flags;
+} shell_cmds[] = {
+	{ "?",           cmd_help,                  CF_RAW | CF_HIDDEN },
+	{ "basename",    cmd_basename,              0 },
+	{ "cal",         cmd_cal,                   CF_RAW },
+	{ "cat",         cmd_cat,                   CF_EACH },
+	{ "cd",          cmd_cd,                    0 },
+	{ "chattr",      cmd_chattr,                CF_EACH },
+	{ "chmod",       cmd_chmod,                 CF_EACH },
+	{ "chown",       cmd_chown,                 CF_EACH },
+	{ "clear",       cmd_clear,                 0 },
+	{ "click",       cmd_click,                 CF_RAW },
+	{ "cls",         cmd_clear,                 0 },
+	{ "cmp",         cmd_cmp,                   0 },
+	{ "copy",        cmd_cp,                    CF_EACH | CF_DEST },
+	{ "cp",          cmd_cp,                    CF_EACH | CF_DEST },
+	{ "crc32",       cmd_crc32,                 CF_EACH },
+	{ "cut",         cmd_cut,                   CF_EACH | CF_HEADER },
+	{ "date",        cmd_date_maybe_set,        CF_RAW },
+	{ "debinhex",    cmd_debinhex,              CF_EACH },
+	{ "del",         cmd_rm,                    CF_RM },
+	{ "delete",      cmd_rm,                    CF_RM },
+	{ "df",          cmd_df,                    0 },
+	{ "dir",         cmd_ls,                    0 },
+	{ "dirname",     cmd_dirname,               0 },
+	{ "dos2unix",    cmd_dos2unix,              CF_EACH },
+	{ "drag",        cmd_drag,                  CF_RAW },
+	{ "echo",        cmd_echo,                  0 },
+	{ "exit",        cmd_exit,                  0 },
+	{ "ext",         cmd_ext,                   0 },
+	{ "file",        cmd_getinfo,               CF_EACH },
+	{ "fixtype",     cmd_fixtype,               0 },
+	{ "fold",        cmd_fold,                  CF_EACH | CF_HEADER },
+	{ "free",        cmd_free,                  0 },
+	{ "ftp",         cmd_ftp,                   CF_RAW },
+	{ "gestalt",     cmd_gestalt,               CF_RAW },
+	{ "getinfo",     cmd_getinfo,               CF_EACH },
+	{ "grep",        cmd_grep,                  CF_EACH | CF_HEADER },
+	{ "head",        cmd_head,                  CF_EACH | CF_HEADER },
+	{ "help",        cmd_help,                  CF_RAW },
+	{ "hexdump",     cmd_hexdump,               CF_EACH | CF_HEADER },
+	{ "history",     cmd_history,               CF_RAW },
+	{ "host",        cmd_host,                  CF_RAW },
+	{ "hostname",    cmd_hostname,              0 },
+	{ "ifconfig",    cmd_ifconfig,              0 },
+	{ "info",        cmd_getinfo,               CF_EACH },
+	{ "key",         cmd_key,                   CF_RAW },
+	{ "label",       cmd_label,                 CF_EACH },
+	{ "lastrun",     cmd_lastrun,               0 },
+	{ "less",        cmd_cat,                   CF_EACH },
+	{ "ln",          cmd_ln,                    0 },
+	{ "ls",          cmd_ls,                    0 },
+	{ "mac2unix",    cmd_mac2unix,              CF_EACH },
+	{ "macbin",      cmd_macbin,                CF_EACH },
+	{ "md",          cmd_mkdir,                 0 },
+	{ "membuf",      cmd_membuf,                CF_RAW },
+	{ "mkdir",       cmd_mkdir,                 0 },
+	{ "more",        cmd_cat,                   CF_EACH },
+	{ "mouse",       cmd_mouse,                 CF_RAW },
+	{ "mv",          cmd_mv,                    CF_EACH | CF_DEST },
+	{ "nc",          cmd_nc,                    CF_RAW },
+	{ "nl",          cmd_nl,                    CF_EACH | CF_HEADER },
+	{ "open",        cmd_open,                  CF_EACH },
+	{ "osa",         cmd_osa,                   CF_RAW },
+	{ "pcicfg",      cmd_pcicfg,                CF_RAW },
+	{ "peek",        cmd_peek,                  CF_RAW },
+	{ "ping",        cmd_ping,                  CF_RAW },
+	{ "poke",        cmd_poke,                  CF_RAW },
+	{ "poll",        cmd_poll,                  CF_RAW },
+	{ "ps",          cmd_ps,                    0 },
+	{ "pwd",         cmd_pwd,                   0 },
+	{ "quit",        cmd_quit,                  0 },
+	{ "rd",          cmd_rmdir,                 0 },
+	{ "readlink",    cmd_readlink,              0 },
+	{ "realpath",    cmd_realpath,              CF_EACH },
+	{ "reboot",      cmd_restart,               0 },
+	{ "regs",        cmd_regs,                  CF_RAW },
+	{ "ren",         cmd_mv,                    CF_EACH | CF_DEST },
+	{ "rename",      cmd_mv,                    CF_EACH | CF_DEST },
+	{ "restart",     cmd_restart,               0 },
+	{ "rev",         cmd_rev,                   CF_EACH | CF_HEADER },
+	{ "rget",        cmd_rget,                  0 },
+	{ "rlist",       cmd_rlist,                 0 },
+	{ "rm",          cmd_rm,                    CF_RM },
+	{ "rmdir",       cmd_rmdir,                 CF_EACH },
+	{ "rot13",       cmd_rot13,                 0 },
+	{ "run",         cmd_run,                   0 },
+	{ "rx",          cmd_rx,                    0 },
+	{ "screeninfo",  cmd_screeninfo,            0 },
+	{ "screenshot",  cmd_screenshot,            0 },
+	{ "seq",         cmd_seq,                   CF_RAW },
+	{ "setcreator",  cmd_setcreator,            CF_EACH },
+	{ "settype",     cmd_settype,               CF_EACH },
+	{ "sha256sum",   cmd_sha256sum,             CF_EACH },
+	{ "sha512sum",   cmd_sha512sum,             CF_EACH },
+	{ "shutdown",    cmd_shutdown,              0 },
+	{ "sleep",       cmd_sleep,                 CF_RAW },
+	{ "source",      cmd_src,                   0 },
+	{ "src",         cmd_src,                   0 },
+	{ "sshd",        sshd_mac_command,          CF_RAW },
+	{ "strings",     cmd_strings,               CF_EACH | CF_HEADER },
+	{ "tail",        cmd_tail_maybe_follow,     0 },
+	{ "ticks",       cmd_ticks,                 CF_RAW },
+	{ "touch",       cmd_touch,                 CF_EACH },
+	{ "trash",       cmd_trash,                 0 },
+	{ "tx",          cmd_tx,                    CF_EACH },
+	{ "type",        cmd_cat,                   CF_EACH },
+	{ "uname",       cmd_uname,                 0 },
+	{ "unbin",       cmd_unbin_any,             CF_EACH },
+	{ "unix2dos",    cmd_unix2dos,              CF_EACH },
+	{ "unix2mac",    cmd_unix2mac,              CF_EACH },
+	{ "uptime",      cmd_uptime,                0 },
+	{ "vramdump",    cmd_vramdump,              CF_RAW },
+	{ "wc",          cmd_wc,                    CF_EACH },
+	{ "wget",        cmd_wget,                  CF_RAW },
+	{ "which",       cmd_which,                 0 },
+	{ "xxd",         cmd_xxd,                   CF_EACH | CF_HEADER },
+};
+#define NUM_SHELL_CMDS ((int)(sizeof(shell_cmds) / sizeof(shell_cmds[0])))
+
+static const struct shell_cmd* shell_cmd_find(const char* name)
+{
+	int i;
+	for (i = 0; i < NUM_SHELL_CMDS; i++)
+		if (strcmp(shell_cmds[i].name, name) == 0) return &shell_cmds[i];
+	return NULL;
+}
+
+/* tab completion: the name of table entry i, "" if completion leaves
+   it out (CF_HIDDEN), NULL past the end */
+static const char* shell_cmd_name(int i)
+{
+	if (i < 0 || i >= NUM_SHELL_CMDS) return NULL;
+	return (shell_cmds[i].flags & CF_HIDDEN) ? "" : shell_cmds[i].name;
+}
+
+static int shell_cmd_flags(const char* name)
+{
+	const struct shell_cmd* c = shell_cmd_find(name);
+	return c ? c->flags : 0;
+}
+
 /* run one command (argv[0]) with its arguments */
 static void shell_dispatch(int idx, int argc, char* argv[])
 {
 	char* cmd = argv[0];
+	const struct shell_cmd* c = shell_cmd_find(cmd);
 
-	if      (strcmp(cmd, "ls") == 0)         cmd_ls(idx, argc, argv);
-	else if (strcmp(cmd, "dir") == 0)        cmd_ls(idx, argc, argv);
-	else if (strcmp(cmd, "cd") == 0)         cmd_cd(idx, argc, argv);
-	else if (strcmp(cmd, "pwd") == 0)        cmd_pwd(idx, argc, argv);
-	else if (strcmp(cmd, "cat") == 0)        cmd_cat(idx, argc, argv);
-	else if (strcmp(cmd, "more") == 0)       cmd_cat(idx, argc, argv);
-	else if (strcmp(cmd, "less") == 0)       cmd_cat(idx, argc, argv);
-	else if (strcmp(cmd, "type") == 0)       cmd_cat(idx, argc, argv);
-	else if (strcmp(cmd, "cp") == 0)         cmd_cp(idx, argc, argv);
-	else if (strcmp(cmd, "copy") == 0)       cmd_cp(idx, argc, argv);
-	else if (strcmp(cmd, "mv") == 0)         cmd_mv(idx, argc, argv);
-	else if (strcmp(cmd, "ren") == 0)        cmd_mv(idx, argc, argv);
-	else if (strcmp(cmd, "rename") == 0)     cmd_mv(idx, argc, argv);
-	else if (strcmp(cmd, "rm") == 0)         cmd_rm(idx, argc, argv);
-	else if (strcmp(cmd, "trash") == 0)      cmd_trash(idx, argc, argv);
-	else if (strcmp(cmd, "del") == 0)        cmd_rm(idx, argc, argv);
-	else if (strcmp(cmd, "delete") == 0)     cmd_rm(idx, argc, argv);
-	else if (strcmp(cmd, "mkdir") == 0)       cmd_mkdir(idx, argc, argv);
-	else if (strcmp(cmd, "md") == 0)         cmd_mkdir(idx, argc, argv);
-	else if (strcmp(cmd, "rmdir") == 0)      cmd_rmdir(idx, argc, argv);
-	else if (strcmp(cmd, "rd") == 0)         cmd_rmdir(idx, argc, argv);
-	else if (strcmp(cmd, "touch") == 0)      cmd_touch(idx, argc, argv);
-	else if (strcmp(cmd, "echo") == 0)       cmd_echo(idx, argc, argv);
-	else if (strcmp(cmd, "clear") == 0)      cmd_clear(idx, argc, argv);
-	else if (strcmp(cmd, "cls") == 0)        cmd_clear(idx, argc, argv);
-	else if (strcmp(cmd, "getinfo") == 0)    cmd_getinfo(idx, argc, argv);
-	else if (strcmp(cmd, "info") == 0)       cmd_getinfo(idx, argc, argv);
-	else if (strcmp(cmd, "file") == 0)       cmd_getinfo(idx, argc, argv);
-	else if (strcmp(cmd, "chown") == 0)      cmd_chown(idx, argc, argv);
-	else if (strcmp(cmd, "settype") == 0)    cmd_settype(idx, argc, argv);
-	else if (strcmp(cmd, "setcreator") == 0) cmd_setcreator(idx, argc, argv);
-	else if (strcmp(cmd, "fixtype") == 0)   cmd_fixtype(idx, argc, argv);
-	else if (strcmp(cmd, "chmod") == 0)      cmd_chmod(idx, argc, argv);
-	else if (strcmp(cmd, "chattr") == 0)     cmd_chattr(idx, argc, argv);
-	else if (strcmp(cmd, "label") == 0)      cmd_label(idx, argc, argv);
-	else if (strcmp(cmd, "df") == 0)         cmd_df(idx, argc, argv);
-	else if (strcmp(cmd, "date") == 0)       cmd_date_maybe_set(idx, argc, argv);
-	else if (strcmp(cmd, "uname") == 0)      cmd_uname(idx, argc, argv);
-	else if (strcmp(cmd, "free") == 0)       cmd_free(idx, argc, argv);
-	else if (strcmp(cmd, "ps") == 0)         cmd_ps(idx, argc, argv);
-	else if (strcmp(cmd, "nc") == 0)        cmd_nc(idx, argc, argv);
-	else if (strcmp(cmd, "host") == 0)      cmd_host(idx, argc, argv);
-	else if (strcmp(cmd, "ifconfig") == 0)  cmd_ifconfig(idx, argc, argv);
-	else if (strcmp(cmd, "ping") == 0)      cmd_ping(idx, argc, argv);
-	else if (strcmp(cmd, "open") == 0)      cmd_open(idx, argc, argv);
-	else if (strcmp(cmd, "sha256sum") == 0) cmd_sha256sum(idx, argc, argv);
-	else if (strcmp(cmd, "sha512sum") == 0) cmd_sha512sum(idx, argc, argv);
-	else if (strcmp(cmd, "crc32") == 0)     cmd_crc32(idx, argc, argv);
-	else if (strcmp(cmd, "wc") == 0)        cmd_wc(idx, argc, argv);
-	else if (strcmp(cmd, "rot13") == 0)     cmd_rot13(idx, argc, argv);
-	else if (strcmp(cmd, "grep") == 0)      cmd_grep(idx, argc, argv);
-	else if (strcmp(cmd, "head") == 0)      cmd_head(idx, argc, argv);
-	else if (strcmp(cmd, "tail") == 0)      cmd_tail_maybe_follow(idx, argc, argv);
-	else if (strcmp(cmd, "hexdump") == 0)   cmd_hexdump(idx, argc, argv);
-	else if (strcmp(cmd, "strings") == 0)   cmd_strings(idx, argc, argv);
-	else if (strcmp(cmd, "uptime") == 0)    cmd_uptime(idx, argc, argv);
-	else if (strcmp(cmd, "cal") == 0)       cmd_cal(idx, argc, argv);
-	else if (strcmp(cmd, "history") == 0)   cmd_history(idx, argc, argv);
-	else if (strcmp(cmd, "basename") == 0) cmd_basename(idx, argc, argv);
-	else if (strcmp(cmd, "dirname") == 0)  cmd_dirname(idx, argc, argv);
-	else if (strcmp(cmd, "sleep") == 0)    cmd_sleep(idx, argc, argv);
-	else if (strcmp(cmd, "nl") == 0)       cmd_nl(idx, argc, argv);
-	else if (strcmp(cmd, "cmp") == 0)      cmd_cmp(idx, argc, argv);
-	else if (strcmp(cmd, "seq") == 0)      cmd_seq(idx, argc, argv);
-	else if (strcmp(cmd, "rev") == 0)      cmd_rev(idx, argc, argv);
-	else if (strcmp(cmd, "dos2unix") == 0) cmd_dos2unix(idx, argc, argv);
-	else if (strcmp(cmd, "unix2dos") == 0) cmd_unix2dos(idx, argc, argv);
-	else if (strcmp(cmd, "mac2unix") == 0) cmd_mac2unix(idx, argc, argv);
-	else if (strcmp(cmd, "unix2mac") == 0) cmd_unix2mac(idx, argc, argv);
-	else if (strcmp(cmd, "fold") == 0)     cmd_fold(idx, argc, argv);
-	else if (strcmp(cmd, "xxd") == 0)      cmd_xxd(idx, argc, argv);
-	else if (strcmp(cmd, "cut") == 0)      cmd_cut(idx, argc, argv);
-	else if (strcmp(cmd, "realpath") == 0) cmd_realpath(idx, argc, argv);
-	else if (strcmp(cmd, "hostname") == 0) cmd_hostname(idx, argc, argv);
-	else if (strcmp(cmd, "which") == 0)    cmd_which(idx, argc, argv);
-	else if (strcmp(cmd, "ln") == 0)       cmd_ln(idx, argc, argv);
-	else if (strcmp(cmd, "readlink") == 0) cmd_readlink(idx, argc, argv);
-	else if (strcmp(cmd, "wget") == 0)     cmd_wget(idx, argc, argv);
-	else if (strcmp(cmd, "ftp") == 0)      cmd_ftp(idx, argc, argv);
-	else if (strcmp(cmd, "sshd") == 0)     sshd_mac_command(idx, argc, argv);
-	else if (strcmp(cmd, "unbin") == 0 && argc > 1 && strcmp(argv[1], "-") == 0) cmd_unbin_stdin(idx, argc, argv);
-	else if (strcmp(cmd, "unbin") == 0)    cmd_unbin(idx, argc, argv);
-	else if (strcmp(cmd, "debinhex") == 0) cmd_debinhex(idx, argc, argv);
-	else if (strcmp(cmd, "rx") == 0)       cmd_rx(idx, argc, argv);
-	else if (strcmp(cmd, "tx") == 0)       cmd_tx(idx, argc, argv);
-	else if (strcmp(cmd, "osa") == 0)      cmd_osa(idx, argc, argv);
-	else if (strcmp(cmd, "screenshot") == 0) cmd_screenshot(idx, argc, argv);
-	else if (strcmp(cmd, "screeninfo") == 0) cmd_screeninfo(idx, argc, argv);
-	else if (strcmp(cmd, "mouse") == 0)    cmd_mouse(idx, argc, argv);
-	else if (strcmp(cmd, "click") == 0)    cmd_click(idx, argc, argv);
-	else if (strcmp(cmd, "drag") == 0)     cmd_drag(idx, argc, argv);
-	else if (strcmp(cmd, "key") == 0)      cmd_key(idx, argc, argv);
-	else if (strcmp(cmd, "gestalt") == 0)  cmd_gestalt(idx, argc, argv);
-	else if (strcmp(cmd, "rlist") == 0)    cmd_rlist(idx, argc, argv);
-	else if (strcmp(cmd, "rget") == 0)     cmd_rget(idx, argc, argv);
-	else if (strcmp(cmd, "peek") == 0)     cmd_peek(idx, argc, argv);
-	else if (strcmp(cmd, "poke") == 0)     cmd_poke(idx, argc, argv);
-	else if (strcmp(cmd, "pcicfg") == 0)   cmd_pcicfg(idx, argc, argv);
-	else if (strcmp(cmd, "vramdump") == 0) cmd_vramdump(idx, argc, argv);
-	else if (strcmp(cmd, "poll") == 0)     cmd_poll(idx, argc, argv);
-	else if (strcmp(cmd, "membuf") == 0)   cmd_membuf(idx, argc, argv);
-	else if (strcmp(cmd, "regs") == 0)     cmd_regs(idx, argc, argv);
-	else if (strcmp(cmd, "src") == 0)      cmd_src(idx, argc, argv);
-	else if (strcmp(cmd, "source") == 0)   cmd_src(idx, argc, argv);
-	else if (strcmp(cmd, "lastrun") == 0)  cmd_lastrun(idx, argc, argv);
-	else if (strcmp(cmd, "ticks") == 0)    cmd_ticks(idx, argc, argv);
-	else if (strcmp(cmd, "macbin") == 0)   cmd_macbin(idx, argc, argv);
-	else if (strcmp(cmd, "run") == 0)      cmd_run(idx, argc, argv);
-	else if (strcmp(cmd, "quit") == 0 && argc > 1) cmd_quit_app(idx, argc, argv);
-	else if (strcmp(cmd, "restart") == 0)  cmd_power(idx, argc, argv, kAERestart);
-	else if (strcmp(cmd, "reboot") == 0)   cmd_power(idx, argc, argv, kAERestart);
-	else if (strcmp(cmd, "shutdown") == 0) cmd_power(idx, argc, argv, kAEShutDown);
-	else if (strcmp(cmd, "ext") == 0)      cmd_ext(idx, argc, argv);
-	else if (strcmp(cmd, "help") == 0)       cmd_help(idx, argc, argv);
-	else if (strcmp(cmd, "?") == 0)          cmd_help(idx, argc, argv);
-	else if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "quit") == 0)
-	{
-		/* the status of the command before: "ls nosuch; exit" fails */
-		shell_set_status(idx, st[idx].prev);
-		shell_end_session(idx);
-		return;
-	}
+	if (c) c->fn(idx, argc, argv);
 	else
 	{
 		/* try to resolve as application path */
@@ -13317,7 +13345,6 @@ static void shell_dispatch(int idx, int argc, char* argv[])
 			shell_set_status(idx, 127);
 		}
 	}
-
 }
 
 /* ------------------------------------------------------------------ */
