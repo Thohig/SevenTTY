@@ -255,6 +255,15 @@ static int daemon_self(void)
 #endif
 }
 
+/* 1 = this program may write the shared sshd files (settings, host key,
+   seed, log and activity trims, startup item).  The daemon always may;
+   the terminal only while no daemon is installed or running.  Asked
+   afresh each time: a daemon can be launched or quit meanwhile. */
+static int files_owned(void)
+{
+	return daemon_self() || sshd_daemon_present() == 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* debug log (System Folder:Preferences:SevenTTY sshd log)             */
 /* ------------------------------------------------------------------ */
@@ -466,7 +475,9 @@ static void load_config(void)
 	}
 
 	cfg.have_hostkey = read_file(HKEY_FILE, cfg.hostkey, 32) == 32;
-	if (migrated)
+	if (migrated && !files_owned())
+		sshd_log("password: old clear-text setting left as it is (the background sshd owns the settings)");
+	else if (migrated)
 	{
 		if (save_config() == 0)
 			sshd_log("password: old clear-text setting replaced by a hash (%lu ms, %lu KiB, %lu pass%s)",
@@ -532,6 +543,7 @@ static int save_config(void)
 static void save_seed(void)
 {
 	uint8_t seed[32];
+	if (!files_owned()) return;   /* the daemon's seed file */
 	pool_random(seed, 32);
 	write_file(SEED_FILE, seed, 32, 'rand');
 }
@@ -594,6 +606,7 @@ static struct
 };
 
 static int in_dispatch;
+static int daemon_wait;            /* terminal: a background sshd owned sshd at launch */
 static struct { int on; long until; long quit_at; } SB;   /* handover standby ("sshd handover") */
 static void flush_output(void);
 static int hello_pending;          /* first install: report to setup_block.py */
@@ -2470,6 +2483,16 @@ static void handover_poll(void)
 	if (!SB.on) return;
 	if (S.running) { SB.on = 0; return; }   /* "sshd start" typed meanwhile */
 	if (now - SB.until < 0) return;
+	if (!SB.quit_at && !files_owned())
+	{
+		/* a background sshd took over (or is installed): it keeps the
+		   server, the settings and the startup item */
+		SB.on = 0;
+		sshd_log("handover: the background sshd has the server; not taking it back");
+		runlog_line("sshd handover: the background sshd has the server");
+		actk(K_INFO, "handover: the background sshd has the server");
+		return;
+	}
 	if (!SB.quit_at)
 	{
 		int n = other_copies(1);
@@ -2497,6 +2520,7 @@ static void alias_poll(void)
 {
 	OSErr e;
 	if (!S.alias_pending || !S.running || !S.listening) return;
+	if (!files_owned()) { S.alias_pending = 0; return; }
 	if (!(S.conn && sshd_is_authenticated(S.conn)) &&
 	    TickCount() - S.listen_since < ALIAS_PROBATION) return;
 	S.alias_pending = 0;
@@ -2508,6 +2532,24 @@ static void alias_poll(void)
 		sshd_log("startup item now points at this copy");
 		actk(K_INFO, "startup item now points at this copy");
 	}
+}
+
+/* The terminal launched while a background sshd was installed or ran:
+   once there is none (it quit and its marker was deleted), sshd is the
+   terminal's again, with the settings as the daemon left them. */
+#define DAEMON_POLL (2L * 60)   /* ticks */
+static long daemon_poll_last;
+
+static void daemon_poll(void)
+{
+	if (!daemon_wait || TickCount() - daemon_poll_last < DAEMON_POLL) return;
+	daemon_poll_last = TickCount();
+	if (sshd_daemon_present() != 0) return;
+	daemon_wait = 0;
+	load_config();
+	sshd_log("the background sshd is gone: sshd belongs to SevenTTY again, autostart %s",
+	         cfg.autostart ? "on" : "off");
+	if (cfg.autostart && (cfg.have_pw || cfg.nkeys > 0)) server_start();
 }
 
 /* an exec command is done: its status to the client, and a line in the
@@ -2525,6 +2567,7 @@ void sshd_mac_idle(void)
 {
 	int idx;
 
+	daemon_poll();
 	handover_poll();
 	alias_poll();
 	if (G.count && TickCount() - G.last > GROUP_GAP) group_flush();
@@ -2972,6 +3015,17 @@ void sshd_mac_init(void)
 	}
 
 	load_config();
+	if (!files_owned())
+	{
+		/* a background sshd is installed or runs: it owns the files and
+		   the server.  No trims, setup block, startup item or autostart
+		   here; if it goes away (quit, marker deleted), daemon_poll
+		   starts the server after all */
+		sshd_log("--- SevenTTY launched (sshd built %s %s): the background sshd %s, it owns sshd",
+		         __DATE__, __TIME__, sshd_daemon_present() == 2 ? "runs" : "is installed");
+		daemon_wait = 1;
+		return;
+	}
 	log_trim();
 	act_trim();
 	if (apply_setup()) hello_sid = active_session_global();
@@ -3114,9 +3168,33 @@ static void usage(int idx)
 	         "       sshd log [on|off]       show the end of the debug log / turn it on or off\r\n");
 }
 
+/* subcommands that only read (or only act on this process) are allowed
+   in the terminal while the background sshd owns the files */
+static int changes_files(int argc, char* argv[])
+{
+	const char* sub = argc > 1 ? argv[1] : "status";
+	if (strcmp(sub, "status") == 0 || strcmp(sub, "keys") == 0 || strcmp(sub, "hostkey") == 0 ||
+	    strcmp(sub, "activity") == 0 || strcmp(sub, "quit") == 0 || strcmp(sub, "stop") == 0 ||
+	    strcmp(sub, "daemon") == 0)
+		return 0;
+	if (argc == 2 && (strcmp(sub, "log") == 0 || strcmp(sub, "relay") == 0 || strcmp(sub, "startitem") == 0))
+		return 0;
+	if (argc == 3 && strcmp(sub, "exec") == 0) return 0;   /* "sshd exec headless": show */
+	return 1;
+}
+
 void sshd_mac_command(int idx, int argc, char* argv[])
 {
 	const char* sub = argc > 1 ? argv[1] : "status";
+
+	if (changes_files(argc, argv) && !files_owned())
+	{
+		char m[200];
+		snprintf(m, sizeof(m), "sshd: the settings belong to the background sshd; use: ssh %s@127.0.0.1,\r\n"
+		         "      then sshd %s there ('sshd daemon' for more)\r\n", cfg.user, sub);
+		fail(idx, m);
+		return;
+	}
 
 	if (strcmp(sub, "status") == 0) print_status(idx);
 	else if (strcmp(sub, "start") == 0)
@@ -3440,7 +3518,12 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 				          "      ('quit S7sd', or 'sshd quit' in an ssh login to it)\r\n");
 				return;
 			}
-			if (pref_spec(DAEMON_MARK_FILE, &spec) == noErr && FSpDelete(&spec) != noErr)
+			if (pref_spec(DAEMON_MARK_FILE, &spec) != noErr)
+			{
+				out(idx, "sshd: no marker file\r\n");
+				return;
+			}
+			if (FSpDelete(&spec) != noErr)
 			{
 				fail(idx, "sshd: could not delete the marker file\r\n");
 				return;
