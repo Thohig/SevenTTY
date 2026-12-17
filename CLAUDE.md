@@ -134,6 +134,7 @@ Do NOT modify files inside these submodule directories.
 | `.github/workflows/host-tests.yml` | ~70 | CI: the host tests below plus the parser tests in `tools/`, on every push |
 | `tools/relay.py` | ~230 | Relay server for `sshd relay` (Python 3, asyncio); its protocol must match `relay_poll()` in `sshd_mac.c` |
 | `SSHD.md` | | User documentation for sshd and the relay. Update it with any change to `sshd` commands or the relay |
+| `DAEMON.md` | | Plan for running sshd as a separate background-only application (not built yet) |
 
 ## sshd Architecture (this fork)
 
