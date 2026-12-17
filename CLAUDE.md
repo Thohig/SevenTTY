@@ -4,10 +4,12 @@ SSH client, local shell, and terminal emulator for classic Mac OS 7/8/9.
 Fork of [ssheven](https://github.com/cy384/ssheven) by cy384. Upstream: LXXero/SevenTTY;
 this fork: Thohig/SevenTTY.
 
-**This is the `sshd-server` branch** of a public fork (`origin` = LXXero
-upstream). It adds an SSH *server* (`sshd` command), a relay link and a
-test-bench shell; usage is in `SSHD.md`. This file holds the code architecture
-only. The sections below marked upstream describe the original client.
+**This is the `sshd-server` branch** of a public fork. `origin` is this fork;
+there is no remote for upstream, which has not changed since the commit this
+fork is based on (`dfda5ee`, v1.2.0). It adds an SSH *server* (`sshd`
+command), a relay link and a test-bench shell; usage is in `SSHD.md`. This
+file holds the code architecture only. The sections below marked upstream
+describe the original client.
 
 This repository is public: no machine names, addresses, owners, secrets or
 notes about the computers it is tested on, in files or commit messages.
@@ -27,6 +29,15 @@ SevenTTY builds with [Retro68](https://github.com/autc04/Retro68/), a GCC cross-
 ```
 
 Retro68 provides Universal Interfaces headers (Mac Toolbox APIs) and the `add_application()` cmake macro which handles Mac resource forks, MacBinary packaging, and HFS disk image creation.
+
+The toolchain can live anywhere: the paths here are examples, and
+`build-fat.bash` reads it from `RETRO68_PATH`. It must be built with Apple's
+Universal Interfaces. A toolchain with only the free Multiversal headers lacks
+`Threads.h`, `Folders.h` and others, and mbedtls and `sshd_mac.c` do not
+compile.
+
+Clone with `git submodule update --init --recursive`: mbedtls has a submodule
+of its own (`framework`), and cmake stops without it.
 
 ### Building
 
@@ -61,6 +72,8 @@ A running SevenTTY with sshd can take a new copy over ssh:
 A setup block appended to the application's data fork (`sshd_mac.c`,
 "setup block") installs a key and settings on first launch. Never hand out a
 build that carries one: whoever launches it turns on sshd with that key.
+`tools/check_no_setup_block.sh <files>` fails on such a file; `build-fat.bash`
+runs it on its outputs. Run it by hand on any file before a release.
 
 ### Deploy to QEMU Emulator (upstream, not used here)
 
@@ -91,7 +104,7 @@ Do NOT modify files inside these submodule directories.
 | `console.c` | ~2300 | Terminal drawing (color + fast mode), symbol font, 256-color/RGB, font metrics, scrollback, cursor, mouse selection, tab bar |
 | `console.h` | ~42 | Console function prototypes (incl. `output_callback`) |
 | `shell.c` | ~15100 | Local shell: many commands (ls, cd, cat, cp, mv, rm, mkdir, ps, free, df, etc.), wildcards, `;`/`&&`/`\|\|` lists, tab completion, history, FTP client, wget/scp file transfer, test-bench commands (peek/poke, pcicfg, rlist, osa, ...) |
-| `sshd_mac.c` | ~3000 | sshd on Mac OS: Open Transport listener, server thread, session tab, `sshd` command, prefs/keys, setup block (`--first`), relay link, handover, activity tab |
+| `sshd_mac.c` | ~3200 | sshd on Mac OS: Open Transport listener, server thread, session tab, `sshd` command, prefs/keys, setup block (`--first`), relay link, handover, activity tab |
 | `sshd-core/sshd.c` | ~900 | Portable SSH-2 server engine, no OS calls (see below) |
 | `sshd-core/pwhash.c` | ~180 | Argon2id password hash for the settings file (`pwhash` line), conversion of old clear-text `password` lines |
 | `input.c` | ~280 | Synthetic mouse/keyboard (`mouse`, `click`, `drag`, `key`): a step script run by a Time Manager task, so a press is released even while the front app tracks the mouse. Moves via `CursorDeviceMoveTo` (Menu Manager tracking ignores the low-memory globals alone; needs `CursorDevicesGlue`), buttons via `MBState` + `PPostEvent` with our own where/modifiers |
@@ -113,6 +126,8 @@ Do NOT modify files inside these submodule directories.
 | `tools/generate_symbolfont.py` | ~1180 | Generates `symbolfont.r` bitmap font at 7 sizes |
 | `tools/generate_unicode_table.py` | ~370 | Generates `unicode.h` translation table |
 | `tools/itermcolors2sttheme.py` | ~36 | Converts iTerm2 color schemes to `.sttheme` format |
+| `tools/check_no_setup_block.sh` | ~20 | Exit status 1 if a file carries a setup block |
+| `.github/workflows/host-tests.yml` | ~70 | CI: the host tests below plus the parser tests in `tools/`, on every push |
 | `tools/relay.py` | ~230 | Relay server for `sshd relay` (Python 3, asyncio); its protocol must match `relay_poll()` in `sshd_mac.c` |
 | `SSHD.md` | | User documentation for sshd and the relay. Update it with any change to `sshd` commands or the relay |
 
@@ -174,8 +189,19 @@ Do NOT modify files inside these submodule directories.
 - Rekeying: between our KEXINIT and our NEWKEYS the engine holds channel
   output (`kex_hold`) and sends it in `kex_resume`.
 - Debug log: `Preferences:SevenTTY sshd log`, flushed per line.
+- Password: the settings file holds `pwhash argon2id <KiB> <passes> <salt>
+  <hash>` (`sshd-core/pwhash.c`), never the password. An old clear-text
+  `password` line is hashed in `load_config()` and the file is saved again.
+  The Argon2 work area is a `NewPtr` per hash, and the hash yields between
+  segments (`pw_yield`). `cb_auth_password` hashes on every attempt, also for
+  a wrong user.
+- Host key: `server_start()` makes none until `sshd seed` has had 16
+  characters or more (`cfg.seeded`, saved as `seeded 1`). The seed file is
+  no such sign: it is written at every quit. A setup block may carry a
+  `seed` line for the first launch.
 
-Host tests (run from `sshd-core/`, see `sshd-core/README.md`):
+Host tests (run from `sshd-core/`, see `sshd-core/README.md`; CI runs the
+first three on every push, with `-fno-sanitize-recover=all`):
 
 ```bash
 cc -g -fsanitize=address,undefined -o /tmp/test_hardening test_hardening.c sshd.c sha256.c monocypher.c monocypher-ed25519.c && /tmp/test_hardening

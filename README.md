@@ -14,6 +14,28 @@ A fork of [ssheven](https://github.com/cy384/ssheven) by cy384, expanded into a 
 > internet. Experimental and offered as is, without support. The rest of this README is
 > upstream's and covers the client.
 
+differences from upstream
+-------------------------
+This branch is upstream's v1.2.0 (`dfda5ee`, the latest upstream commit) plus the
+changes below. The client is the same.
+
+| | upstream v1.2.0 | this fork (`sshd-server`) |
+|---|---|---|
+| Builds | 68K, PPC and fat | PPC only (the 68K code is still there, but untested) |
+| SSH client, telnet, nc, FTP, wget, scp | yes | same |
+| Local shell | about 75 commands | about 115 commands |
+| SSH server (`sshd`) | no | yes: ed25519 keys, curve25519, chacha20-poly1305, Argon2id password hash |
+| Relay for a Mac behind NAT | no | `tools/relay.py` |
+| Test bench (run/quit, screenshots, AppleScript, mouse and keys, `peek`/`poke`, `pcicfg`) | no | yes |
+| File transfer over ssh (MacBinary, BinHex, `rx`/`tx`) | no | yes |
+| Listens on the network | no | port 22 while `sshd` runs (home network or VPN only) |
+| Automated tests | no | host tests, fuzzing with sanitizers, GitHub Actions |
+| Submodule URLs | ssh (needs a GitHub key) | https |
+
+To build this branch, fetch the submodules with
+`git submodule update --init --recursive` (mbedtls has one of its own), and use a
+Retro68 built with Apple's Universal Interfaces; see `CLAUDE.md`.
+
 ![SevenTTY screenshot](screenshot.png)
 
 features
