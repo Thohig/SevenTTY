@@ -124,6 +124,16 @@ jobs:
           if sh tools/check_daemon_link.sh fake.xcoff ./fake_nm; then exit 1; fi
           # no file given: a usage error, not a pass
           if sh tools/check_daemon_link.sh fake.xcoff; then exit 1; fi
+          # undefined symbols: a stand-in toolchain folder whose import
+          # library provides InitGraf only
+          mkdir -p tc/bin tc/powerpc-apple-macos/lib
+          : > tc/powerpc-apple-macos/lib/libInterfaceLib.a
+          printf '#!/bin/sh\ncase "$*" in *.a*) echo "00000000 T .InitGraf";; *) cat syms.txt;; esac\n' > tc/bin/nm
+          chmod +x tc/bin/nm
+          printf '         U .InitGraf\n         U ._ptrgl12\n00001000 T .main\n' > syms.txt
+          sh tools/check_daemon_link.sh fake.xcoff tc/bin/nm
+          printf '         U .InitGraf\n         U .save_prefs\n' > syms.txt
+          if sh tools/check_daemon_link.sh fake.xcoff tc/bin/nm; then exit 1; fi
       - name: Setup block tool
         # uses the MacBinary test programs built in the round trip step
         run: python3 -I tools/test_setup_block.py ./test_macbin_encode ./test_macbinary

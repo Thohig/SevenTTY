@@ -10,6 +10,11 @@
 # symbol in the linked file means a call to it can be reached.
 # With object files (the daemon's), it also prints which symbols
 # daemon_stubs.c supplies to the others: the stub surface to review.
+# It also fails on a symbol the link left undefined that no import
+# library of the toolchain (<nm>/../../powerpc-apple-macos/lib) provides:
+# the XCOFF link accepts it, MakePEF drops it, and a call to it crashes
+# the Mac. A few Retro68 runtime names are undefined in every build and
+# allowed. Without that folder (a stand-in nm) this part is skipped.
 # CMake runs it after every SevenTTYd link. Exit status 1 on a hit, 2 on
 # a usage error.
 if [ $# -lt 2 ]; then
@@ -56,11 +61,32 @@ if [ $# -gt 0 ]; then
 	fi
 fi
 
+# symbols left undefined that no import library provides
+: > "$tmp/unres"
+libdir=$(dirname "$nm")/../powerpc-apple-macos/lib
+if [ -d "$libdir" ]; then
+	for a in "$libdir"/lib*.a; do
+		"$nm" --defined-only "$a" 2>/dev/null
+	done | awk 'NF == 3 {print $3}' | LC_ALL=C sort -u > "$tmp/imports"
+	awk '$1 == "U" {print $2}' "$tmp/syms" | LC_ALL=C sort -u |
+		LC_ALL=C comm -23 - "$tmp/imports" |
+		LC_ALL=C grep -v -x -E '\.(CleanupLibraryManager|InitLibraryManager|LoadClass|SetCurrentClient|SetSelfAsClient|UnloadClass|__dl__FPv|_ptrgl12)' > "$tmp/unres"
+else
+	echo "check_daemon_link: no import libraries next to $nm, undefined symbols not checked"
+fi
+
+status=0
 if [ -s "$tmp/hits" ]; then
 	echo "check_daemon_link: $xcoff can call:" >&2
 	sed 's/^/  /' "$tmp/hits" >&2
 	echo "check_daemon_link: keep these out of the background sshd (#ifndef SSHD_DAEMON, or app.c)" >&2
-	exit 1
+	status=1
 fi
-echo "check_daemon_link: no dialog, window, menu or TextEdit calls in $xcoff"
-exit 0
+if [ -s "$tmp/unres" ]; then
+	echo "check_daemon_link: $xcoff leaves these undefined (a call crashes the Mac):" >&2
+	sed 's/^\.//; s/^/  /' "$tmp/unres" >&2
+	echo "check_daemon_link: give them a version in daemon_stubs.c or keep the caller out of the daemon" >&2
+	status=1
+fi
+[ $status -eq 0 ] && echo "check_daemon_link: no dialog, window, menu or TextEdit calls and no undefined symbols in $xcoff"
+exit $status
