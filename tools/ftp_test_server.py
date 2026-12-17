@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""Minimal FTP test server with working PASV data connections.
-Usage: python3 ftp_test_server.py [port]
-Connect from Mac: ftp get anonymous@10.0.2.2:<port>:/test.txt
-(10.0.2.2 is the QEMU SLIRP host gateway)
+"""Minimal FTP test server for the Mac's ftp and wget ftp:// (MACTEST.md, M1.5).
+
+  python3 -I tools/ftp_test_server.py [port [bind address]]    (2121, 0.0.0.0)
+
+then on the Mac: ftp get anonymous@<this computer's address>:<port>:/test.txt
+It serves one fixed file for any RETR, takes STOR, answers LIST, and greets
+USER with a multi-line 230 reply (as many real servers do). The PASV reply
+names 0.0.0.0: the Mac connects to the control connection's host instead.
+For tests on your own network only.
 """
 import socket, sys, time, threading
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 2121
+BIND = sys.argv[2] if len(sys.argv) > 2 else "0.0.0.0"
 
 # fake file content served for any RETR
 FILE_DATA = b"Hello from the FTP test server!\r\nThis is test file data.\r\n"
 
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("0.0.0.0", PORT))
+srv.bind((BIND, PORT))
 srv.listen(1)
-print(f"FTP test server on port {PORT}")
-print(f"From Mac QEMU, connect to: ftp get anonymous@10.0.2.2:{PORT}:/test.txt")
+print(f"FTP test server on {BIND}:{PORT}")
 
 def send_resp(conn, resp):
     conn.sendall(resp.encode())
@@ -46,31 +51,12 @@ while True:
                 cmd = parts[0].upper() if parts else ""
 
                 if cmd == "USER":
-                    # simulate ftp.gnu.org's multiline 230 response
-                    send_resp(conn, "230-NOTICE (Updated October 15 2021):\r\n"
+                    # a multi-line 230 reply, as many servers send
+                    send_resp(conn, "230-Welcome to the test server.\r\n"
                         "230-\r\n"
-                        "230-If you maintain scripts used to access ftp.gnu.org over FTP,\r\n"
-                        "230-we strongly encourage you to change them to use HTTPS instead.\r\n"
+                        "230-This greeting has several lines; the client\r\n"
+                        "230-must read up to the last one, \"230 \".\r\n"
                         "230-\r\n"
-                        "230-Eventually we hope to shut down FTP protocol access, but plan\r\n"
-                        "230-to note here and other places for several months ahead\r\n"
-                        "230-of time.\r\n"
-                        "230-\r\n"
-                        "230-----\r\n"
-                        "230-\r\n"
-                        "230-\r\n"
-                        "230-Due to U.S. Export Regulations, all cryptographic software on this\r\n"
-                        "230-site is subject to the following legal notice:\r\n"
-                        "230-\r\n"
-                        "230-    This site includes publicly available encryption source code\r\n"
-                        "230-    which, together with object code resulting from the compiling of\r\n"
-                        "230-    publicly available source code, may be exported from the United\r\n"
-                        "230-    States under License Exception TSU pursuant to 15 C.F.R. Section\r\n"
-                        "230-    740.13(e).\r\n"
-                        "230-\r\n"
-                        "230-This legal notice applies to cryptographic software only. Please see\r\n"
-                        "230-the Bureau of Industry and Security (www.bxa.doc.gov) for more\r\n"
-                        "230-information about current U.S. regulations.\r\n"
                         "230 Login successful.\r\n")
                 elif cmd == "PASS":
                     send_resp(conn, "230 Login successful.\r\n")
@@ -84,7 +70,7 @@ while True:
                         pasv_sock.close()
                     pasv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     pasv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    pasv_sock.bind(("0.0.0.0", 0))
+                    pasv_sock.bind((BIND, 0))
                     pasv_sock.listen(1)
                     pasv_sock.settimeout(30)
                     dp = pasv_sock.getsockname()[1]

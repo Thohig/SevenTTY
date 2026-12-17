@@ -1,5 +1,28 @@
+# builds
 build-ppc/
-build/
-.vscode/
+# host test programs and what CI's steps leave in the top folder
+/test_*
+!/test_*.c
+/fuzz_*
+/*.bin
+/*.in
+/back*
+/fake_nm
+/fake.xcoff
+/syms.txt
+/*_list.txt
+/dialog.c
+/nodialog.c
+/tc/
+/be.log
+sshd-core/test_hardening
+sshd-core/test_pwhash
+sshd-core/test_sshd
+sshd-core/fuzz_sshd
+sshd-core/fuzz.log
+sshd-core/hostkey.seed
+*.dSYM/
+*.o
+# editors and macOS
 .DS_Store
 __pycache__/

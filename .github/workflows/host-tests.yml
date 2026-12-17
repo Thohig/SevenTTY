@@ -26,7 +26,7 @@ jobs:
       run:
         working-directory: sshd-core
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Hardening checks
         run: |
           cc -g -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -53,7 +53,7 @@ jobs:
       # The test programs keep their input buffers until exit.
       ASAN_OPTIONS: detect_leaks=0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Run log
         run: |
           cc -g -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -204,7 +204,7 @@ jobs:
     # the engine in its Linux test server against the real ssh client
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build the test server
         working-directory: sshd-core
         run: |
@@ -220,7 +220,7 @@ jobs:
     # Mac's byte order is; no sanitizers there
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Cross compiler and qemu
         run: |
           sudo apt-get update -q
@@ -235,7 +235,7 @@ jobs:
     # clang's static analyzer on the portable files; any finding fails
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: clang --analyze
         run: |
           clang --version | head -1

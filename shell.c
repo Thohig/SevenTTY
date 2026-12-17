@@ -13049,9 +13049,9 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 
 		if (s->thread_state == OPEN && s->endpoint != kOTInvalidEndpointRef)
 		{
-			/* Ctrl+C or Ctrl+D: disconnect
-			   right-Ctrl via QEMU sends charcode without controlKey modifier,
-			   so also accept bare charcode 3/4 if not numpad Enter or End key */
+			/* Ctrl+C or Ctrl+D: disconnect. Keys from an ssh client come
+			   without modifiers (deliver_key), so a bare charcode 3/4
+			   counts too, unless its vkeycode says numpad Enter or End */
 			if ((c == 3 || c == 4) &&
 				((modifiers & controlKey) || (vkeycode != 0x4C && vkeycode != 0x77)))
 			{

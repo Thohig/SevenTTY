@@ -167,8 +167,8 @@ on such a file; `build-ppc.bash` runs it on its output. Run it, and
 
 Not listed: the other headers (prototypes of the `.c` file of the same
 name), `sshd-core/README.md` (how to run the host tests), Monocypher in
-`sshd-core/`, the host tests `tools/test_*.c`, and the ftp test helpers
-(`tools/ftp_test_server.py`, `tools/restart_ftp.sh`).
+`sshd-core/`, the host tests `tools/test_*.c`, and the ftp test server
+for MACTEST.md (`tools/ftp_test_server.py`).
 
 ## sshd Architecture
 
