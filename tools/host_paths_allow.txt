@@ -1,0 +1,8 @@
+# Paths that tools/check_host_paths.sh accepts (see there): newlib
+# sources compiled into the Retro68 toolchain's libc. They name the
+# folder the toolchain was built in, and go away only with a toolchain
+# built under a neutral folder (for example /opt/Retro68). A release
+# should pass the check without this list.
+/gcc/newlib/libc/stdlib/dtoa.c
+/gcc/newlib/libc/stdlib/gdtoa-gethex.c
+/gcc/newlib/libc/stdlib/mprec.c
