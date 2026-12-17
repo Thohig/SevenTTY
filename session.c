@@ -261,6 +261,24 @@ void session_teardown(int idx)
 	session_teardown_by(idx, TickCount() + SESSION_WORKER_WAIT);
 }
 
+/* A local shell session with no window, vterm, scrollback, history or
+   tab (window_id -1), for an ssh exec: its output goes only to the
+   client (term_write skips a missing vterm). The caller sets
+   shell_next_session_remote() first, as for new_session. Returns the
+   slot or -1. */
+int new_headless_session(void)
+{
+	int idx = find_free_session_slot(-1);
+	if (idx < 0) return -1;
+	init_session(&sessions[idx]);
+	sessions[idx].in_use = 1;
+	sessions[idx].type = SESSION_LOCAL;
+	sessions[idx].window_id = -1;
+	strcpy(sessions[idx].tab_label, "exec");
+	shell_init(idx);
+	return idx;
+}
+
 /* End any session: "exit", Ctrl-D or a lost client in an ssh login, a
    finished ssh exec. A session without a window is torn down here; one
    with a window goes to app.c, which closes its tab or window, or gives
