@@ -116,6 +116,8 @@ On the Mac without sshd settings (as after M0.1):
          password none`, `generating host key` and `hello to
          192.0.2.10:8001: sent`.
        - Startup Items holds an alias `SevenTTY sshd daemon`.
+       - `ssh mac 'sshd selftest'` prints `selftest: all passed`; write
+         down the time of a password check and the free memory.
 2. [ ] `ssh -o UserKnownHostsFile=<scratch>/kh mac 'sshd status'` works
        with the key: `sshd: running on port 22, client logged in`,
        `password: none`, `keys: 1`, `startup item: on`, and the same
@@ -302,6 +304,15 @@ In `ssh -t mac`:
        and stops with a status that is not 0.
 4. [ ] `wget ftp://<user>@192.0.2.10/<file>` and `ftp` against an FTP
        server on the host work as before (prompts in M2.3).
+5. [ ] File names from the server: a host http server that answers with
+       `Content-Disposition: attachment; filename="..:a:b.txt"` (a few
+       lines of Python's `http.server`), then `ssh mac 'wget
+       http://192.0.2.10/x; ls'`: the file is `_.-a-b.txt` in the current
+       folder, and nothing is written in any other folder. Then remove it.
+6. [ ] `ssh mac 'wget http://192.0.2.10/big.bin x.bin; free'` while `ssh
+       mac 'sshd log'` stays free of errors: wget's 32 KB buffer is taken
+       from the heap per transfer (it was on the thread's stack), and
+       `free` afterwards matches `free` before within a few KB.
 
 ### M1.6 nc
 

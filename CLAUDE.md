@@ -242,9 +242,10 @@ name), `sshd-core/README.md` (how to run the host tests), Monocypher in
   update scripts, hence the wait. A relay client that arrives during a
   direct login waits up to 15 s (`RELAY_GO_WAIT`) and is then dropped.
 - `sshd relay <ip> <port> <secret>`: the server thread also keeps one
-  outgoing link to a relay (`tools/relay.py`), a state machine
-  in `relay_poll()` called from the listener loop and from
-  `serve_connection()`. Handshake: HMAC-SHA256 of the relay's challenge line;
+  outgoing link to a relay (`tools/relay.py`): `relay_poll()`, called
+  from the listener loop and from `serve_connection()`, does the OT part,
+  and `rp_byte()` (`relay_proto.c`) the protocol, byte by byte, returning
+  what to send and what happened. Handshake: HMAC-SHA256 of the relay's challenge line;
   then "." keepalives both ways, and "G"/"g" hands the link over as a plain
   ssh connection (`S.via_relay`: no password auth). IPv4 only (no DNS).
   One Mac per relay secret. `sshd relay off` keeps address and secret
@@ -307,8 +308,12 @@ name), `sshd-core/README.md` (how to run the host tests), Monocypher in
   in `act_file.c` parse it; `sshd activity summary` passes `since_tod`
   0, the whole day). Exec lines are grouped per source until 10 s pass
   (`act_exec`/`group_flush`).
-- **First install**: `apply_setup()` reads the block once per id (`key`,
-  `seed`, `autostart 1`, `password -`, `startitem 1`, `hello`). With a
+- **First install**: `apply_setup()` applies the block once per id (`key`,
+  `seed`, `autostart 1`, `password -`, `startitem 1`, `hello`).
+  `read_setup()` reads the last 4096 bytes of the data fork, `sb_find()`
+  and `sb_parse()` (`setup_parse.c`) find and read the block; lines it
+  cannot use are counted and logged (`setup: N line(s) of the block
+  could not be used`), never their text. With a
   `hello` line the server thread reports address and host key to
   `setup_block.py wait-hello` (`send_hello`), and the main thread shows
   the same address and host key fingerprint at the Mac in a note
@@ -352,13 +357,18 @@ name), `sshd-core/README.md` (how to run the host tests), Monocypher in
   (`cfg.seeded`, saved as `seeded 1`). The seed file is no such sign: it
   is written at every quit and after every connection.
 
-Host tests (run from `sshd-core/`, see `sshd-core/README.md`; CI runs the
-first three on every push (the fuzz run with 20000 iterations), with
-`-fno-sanitize-recover=all`, and compiles `sshd.c` and `pwhash.c` with
-`-Wall -Wextra -Werror`; the tests in `tools/`, such as
-`tools/test_act_file.c`, `tools/test_keydecode.c` and
-`tools/test_cfg_file.c`, are run from the top folder as
-`.github/workflows/host-tests.yml` shows):
+Host tests. `sh tools/run_unit_tests.sh` builds and runs all unit tests
+(no sanitizers; CI also runs it as big-endian PowerPC under qemu-user).
+`.github/workflows/host-tests.yml` shows each with sanitizers
+(`-fno-sanitize-recover=all`), and the C89 compile of each portable file
+(`-std=c89 -pedantic`; `selftest.c`, which includes Monocypher's headers
+with `//` comments, as `-std=gnu89 -Wdeclaration-after-statement`).
+Integration tests from the top folder: `tools/test_openssh.sh <test_sshd>`
+(the engine against the OpenSSH client), `tools/test_relay.sh
+<test_relay>` (relay_proto.c against relay.py), `python3 -I
+tools/test_setup_block.py <encoder> <decoder> <test_setup_parse>`
+(setup_parse.c against setup_block.py). The engine's own tests, run from
+`sshd-core/` (see `sshd-core/README.md`):
 
 ```bash
 cc -g -fsanitize=address,undefined -o /tmp/test_hardening test_hardening.c sshd.c sha256.c monocypher.c monocypher-ed25519.c && /tmp/test_hardening
@@ -368,8 +378,10 @@ cc -O2 -o /tmp/test_sshd test_linux.c sshd.c sha256.c monocypher.c monocypher-ed
 ```
 
 If port 2222 is taken (an emulator's port forward, say), set another with
-`SSHD_TEST_PORT` (`tools/test_openssh.sh` picks a free one). The test server writes `hostkey.seed` in
-the current folder. Check rekeying with `ssh -o RekeyLimit=16K ... sink`.
+`SSHD_TEST_PORT` (`tools/test_openssh.sh` picks a free one). The test
+server writes `hostkey.seed` in the current folder. Check rekeying with
+`ssh -o RekeyLimit=16K ... sink`. On a Mac, `sshd selftest` and
+`tools/mactest.sh` (MACTEST.md, smoke test) come first.
 
 ## Sessions and the shell
 
@@ -431,8 +443,18 @@ client never reaches a prompt (the decoder waits for an escape sequence):
 over ssh only Ctrl-C cancels.
 
 Variables: `expand_vars()` replaces `$?` (status of the last command) and
-`$membuf.<name>.phys|log|size` before each command of a line or chain runs.
-There are no other variables.
+`$membuf.<name>.phys|log|size` before each command of a line or chain runs
+(`sp_expand_vars()` in `shell_parse.c`, with `expand_var()` looking up
+membuf). There are no other variables. The parsing itself (arguments,
+wildcards, lists, numbers, addresses) is in `shell_parse.c`; shell.c keeps
+thin wrappers.
+
+wget and ftp parse with `net_parse.c`. A downloaded file's name comes from
+the server (`Content-Disposition`, `filename*` first) or the URL, and goes
+through `np_hfs_name()`: `:` and control characters become `-`, a leading
+`.` becomes `_` (a driver name), at most 31 characters, `download` if
+empty. A server must never pick a folder: `:` is the path separator. A
+redirect, ftp URL or host that does not fit is refused, never cut.
 
 Removed commands (ssh, scp, telnet, md5sum, sha1sum, colors) are unknown
 commands now. `wget https://...`, and a redirect to https, is refused
@@ -516,13 +538,25 @@ sshd down, often the whole Mac.
   application heap (`THREAD_STACK_*` in `constants.r` for nc and the
   workers, `THREAD_STACK` 96 KB in `sshd_mac.c` for the server thread); the
   Argon2 work area is a `NewPtr` per hash
+- **Stacks are small and fixed**: workers 64 KB, nc's read thread 48 KB,
+  the server thread 96 KB, and interrupt code runs on whichever stack is
+  current. Never put a large buffer (kilobytes) in a local variable: use
+  `NewPtr` (as `xfer_buf_new()` for wget and ftp). `build-ppc.bash` fails
+  when a thread's deepest call chain leaves less than 16 KB
+  (`tools/stack_report.py`); a new callback needs its `INDIRECT` line
+- **Portable code in its own file**: logic without Toolbox calls
+  (parsers, protocols, formats) goes into a file with a host test, as
+  `shell_parse.c`, `net_parse.c` or `relay_proto.c`; add it to
+  `CMakeLists.txt`, `tools/daemon_sources.txt`, `tools/run_unit_tests.sh`,
+  the CI workflow and the analyzer list there
 - **cmake cache after renames**: Always nuke `build-ppc/` when renaming
   source files or the cmake target
 - **`constants.r` and Rez**: `daemon.r` is not rebuilt when `constants.r`
   changes, so an incremental build keeps the old version in the `vers`
   resources. Build clean (`build-ppc.bash`) after changing it
 - **C89 by convention**: Retro68's GCC accepts C99, and the build sets no
-  `-std`, so nothing enforces it. New and edited code stays C89: no `//`
+  `-std`; only CI's `-std=c89 -pedantic` compile of the portable files
+  enforces it. New and edited code stays C89: no `//`
   comments (never in headers shared with Rez), no mixed declarations and
   code, no VLAs. Much older code in shell.c still mixes declarations and
   code

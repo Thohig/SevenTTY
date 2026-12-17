@@ -29,7 +29,8 @@ features
 * **SSH server**: ed25519 keys and passwords (Argon2id hash on disk),
   curve25519-sha256 with strict kex, ssh-ed25519 host key,
   chacha20-poly1305. Its own engine in `sshd-core/` (Monocypher and its own
-  SHA-256), tested on the host with sanitizers and a fuzzer.
+  SHA-256), tested on the host with sanitizers, a fuzzer and the OpenSSH
+  client (see "testing").
 * **Shell**: SevenTTY's local shell over ssh, interactive or one command per
   `ssh` call: `ls`, `cd`, `cat`, `cp`, `mv`, `rm`, `grep`, `ps`, `free`,
   `df`, `getinfo`, `settype`, `setcreator` and many more; history, tab
@@ -71,7 +72,11 @@ RETRO68_PATH=/path/to/Retro68-build ./build-ppc.bash
 
 `build-ppc.bash` deletes and rebuilds `build-ppc/`, which then holds
 `SevenTTYd.bin` (MacBinary), `SevenTTYd.dsk` (HFS disk image) and
-`SevenTTYd.APPL`. It checks the build with `tools/check_no_setup_block.sh`
+`SevenTTYd.APPL`. Any compiler warning fails the build. It then reports
+the deepest stack of each thread against its stack size
+(`tools/stack_report.py`) and the memory the program needs against its
+partition (`tools/mem_report.sh`); either fails the build when the margin
+is too small. It checks the build with `tools/check_no_setup_block.sh`
 and `tools/check_host_paths.sh` and prints the sha256 sum. Use `--strict`
 for a build you publish: it checks host paths without
 `tools/host_paths_allow.txt`, which needs a toolchain built under a folder
@@ -109,11 +114,40 @@ file with a setup block lets anyone who launches it in, so keep it to
 yourself and delete it after the install. Details, other options, updates
 and recovery: [SSHD.md](SSHD.md).
 
+testing
+-------
+Most of the code that does not call the Mac Toolbox lives in files of its
+own and is tested on the host: the SSH engine, the password hash, the
+settings file, the key decoder, the shell's parsers, wget and ftp parsing,
+the relay protocol, the setup block, MacBinary, the run log and the
+activity file. GitHub Actions runs on every push:
+
+* every unit test with AddressSanitizer and UndefinedBehaviorSanitizer,
+  and again as 32-bit big-endian PowerPC binaries under qemu (the Mac's
+  byte order) with `tools/run_unit_tests.sh`;
+* the engine against the OpenSSH client (`tools/test_openssh.sh`): key and
+  password logins, refusals, exec, 4 MB in with rekeying;
+* the Mac's side of the relay against `tools/relay.py`, and the setup
+  block reader against `tools/setup_block.py`;
+* clang's static analyzer, and the release check scripts.
+
+A nightly run (`.github/workflows/fuzz-nightly.yml`) fuzzes the engine and
+the parsers with new seeds. To run the unit tests here:
+
+```bash
+sh tools/run_unit_tests.sh
+```
+
+On a Mac, `ssh mac 'sshd selftest'` runs known-answer tests of the crypto
+and parsers on the Mac's own build, and `sh tools/mactest.sh mac` runs the
+checks of MACTEST.md that need no one at the Mac.
+
 status
 ------
 The server engine comes from SevenTTY v1.2.0-sshd, which was tested on
-Mac OS 9.2. SevenTTYd 2.0.0 itself has not run on a Mac yet. Open until it
-has (MACTEST.md):
+Mac OS 9.2. SevenTTYd 2.0.0 itself has not run on a Mac yet; the first
+step there is `sshd selftest` and `tools/mactest.sh`. Open until it has
+run (MACTEST.md):
 
 * the partition size under load (an Argon2 login plus a transfer);
 * how long Open Transport takes to come up when SevenTTYd starts from

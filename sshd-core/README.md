@@ -14,12 +14,23 @@ Test on Linux or macOS against OpenSSH:
     ./test_sshd            # listens on 127.0.0.1:2222, user mac / password os9
     ssh -p 2222 mac@127.0.0.1
 
+`./test_sshd <64 hex digits>` also takes that ed25519 public key. From the
+top folder, `tools/test_openssh.sh` does it all on a free port: key and
+password logins, refusals, exec with exit status, 300 KB out, 4 MB in with
+and without rekeying, an aborted transfer (CI runs it on every push):
+
+    sh tools/test_openssh.sh sshd-core/test_sshd
+
 Hardening checks and the mutation fuzzer (host, with sanitizers):
 
     cc -g -fsanitize=address,undefined -o /tmp/test_hardening test_hardening.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
     /tmp/test_hardening
     cc -g -O1 -fsanitize=address,undefined -o /tmp/fuzz_sshd fuzz_sshd.c sshd.c sha256.c monocypher.c monocypher-ed25519.c
-    /tmp/fuzz_sshd 200000
+    /tmp/fuzz_sshd 200000          # [iterations] [first seed]
+
+CI runs 20000 iterations on every push, and four shards of a million each
+night (`.github/workflows/fuzz-nightly.yml`). The fuzzer logs a seed every
+5000 iterations: repeat a failure with `fuzz_sshd 5000 <that seed>`.
 
 Password hashes (Argon2id) and the conversion of old clear-text settings:
 
@@ -33,4 +44,7 @@ between KEXINIT and NEWKEYS). Against OpenSSH, force frequent rekeys:
 
 The test server prints `sink <bytes> <sha256>` when everything arrived. It
 writes `hostkey.seed` in the current folder. If port 2222 is taken (an
-emulator's port forward, say), change the port in a copy of `test_linux.c`.
+emulator's port forward, say), set another with `SSHD_TEST_PORT`.
+
+`../selftest.c` checks this engine's crypto against the standards' vectors
+on the Mac itself (`sshd selftest`).

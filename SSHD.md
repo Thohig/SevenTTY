@@ -56,7 +56,9 @@ Options of `add`:
   password anyway; set one later with `sshd password`, if you want one.
 
 `setup_block.py show <file>` prints a block, without the seed. A block is
-applied once per id: launching the same file again changes nothing.
+applied once per id: launching the same file again changes nothing. A
+line the Mac cannot use (a damaged key, say) is skipped and counted in the
+sshd log: `setup: 1 line(s) of the block could not be used`.
 
 The file with a block works for anyone who launches it, so keep it to
 yourself and delete the `.bin` files after the install.
@@ -214,6 +216,13 @@ rest of an escape sequence and takes the next key, so use Ctrl-C.
 
 `wget` fetches over http and ftp only. An `https://` URL, or a redirect to
 one, is refused: `wget: https is not supported; use http:// or ftp://`.
+A redirect too long to keep is refused too, rather than cut.
+
+Without a name on the command line, `wget` names the file after the
+server's `Content-Disposition` or the last part of the URL, and `ftp`
+after the remote file. Such a name never picks a folder: `:` and control
+characters become `-`, a leading `.` becomes `_`, it is cut to 31
+characters, and an empty name becomes `download`.
 
 ## Updating
 
@@ -242,6 +251,11 @@ never comes up is not started at the next boot. Log in once
 
 A build can also be fetched from a web server on your side with `wget`
 (http) and unpacked with `unbin` in the Mac's shell.
+
+After an update, `ssh mac@<address> 'sshd selftest'` checks the crypto
+and parsers of the new build on the Mac (`selftest: all passed`, status 0),
+and `sh tools/mactest.sh mac@<address>` from a checkout runs a short set of
+checks over ssh (see MACTEST.md).
 
 If sshd does not come back:
 
