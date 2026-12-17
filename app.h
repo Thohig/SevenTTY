@@ -274,6 +274,7 @@ pascal void ButtonFrameProc(DialogRef dlg, DialogItemIndex itemNo);
 pascal Boolean TwoItemFilter(DialogPtr dlog, EventRecord *event, short *itemHit);
 int password_dialog(int dialog_resource);
 int key_dialog(void);
+int scp_auth_dialog(int* use_password);   /* 1 = ok, 0 = cancel */
 
 // session management
 int new_session(struct window_context* wc, enum SESSION_TYPE type);

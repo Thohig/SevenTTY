@@ -12679,12 +12679,6 @@ static int scp_auth_terminal(int idx)
 static int scp_auth_prompt(int idx)
 {
 	struct session* s = &sessions[idx];
-	DialogPtr dlg;
-	DialogItemType type;
-	Handle itemH;
-	Rect box;
-	short item;
-	ControlHandle pw_radio, key_radio;
 	int use_password;
 	Str255 saved_pw;
 	int saved_auth;
@@ -12695,59 +12689,8 @@ static int scp_auth_prompt(int idx)
 
 	if (s->remote) return scp_auth_terminal(idx);
 
-	/* TEInit + InitDialogs may not have been called yet if the user
-	   went straight to local shell without opening any dialog first */
-	TEInit();
-	InitDialogs(NULL);
-	InitCursor();
-
-	/* show auth method chooser */
-	dlg = GetNewDialog(DLOG_SCP_AUTH, 0, (WindowPtr)-1);
-	if (!dlg) return 0;
-
-	/* draw default button indicator */
-	GetDialogItem(dlg, 2, &type, &itemH, &box);
-	SetDialogItem(dlg, 2, type, (Handle)NewUserItemUPP(&ButtonFrameProc), &box);
-
-	/* get radio button handles */
-	GetDialogItem(dlg, 4, &type, &itemH, &box);
-	pw_radio = (ControlHandle)itemH;
-	GetDialogItem(dlg, 5, &type, &itemH, &box);
-	key_radio = (ControlHandle)itemH;
-
-	/* default to password, or key if prefs has keys configured */
-	if (prefs.auth_type == USE_KEY &&
-	    prefs.pubkey_path && prefs.pubkey_path[0] != '\0' &&
-	    prefs.privkey_path && prefs.privkey_path[0] != '\0')
-	{
-		SetControlValue(key_radio, 1);
-		SetControlValue(pw_radio, 0);
-	}
-	else
-	{
-		SetControlValue(pw_radio, 1);
-		SetControlValue(key_radio, 0);
-	}
-
-	do {
-		ModalDialog(NULL, &item);
-		if (item == 4)
-		{
-			SetControlValue(pw_radio, 1);
-			SetControlValue(key_radio, 0);
-		}
-		else if (item == 5)
-		{
-			SetControlValue(pw_radio, 0);
-			SetControlValue(key_radio, 1);
-		}
-	} while (item != 1 && item != 6);
-
-	use_password = GetControlValue(pw_radio);
-	DisposeDialog(dlg);
-	FlushEvents(everyEvent, -1);
-
-	if (item == 6) return 0; /* cancel */
+	/* dialog at the Mac (app.c): password or key */
+	if (!scp_auth_dialog(&use_password)) return 0; /* cancel */
 
 	/* save prefs state — password_dialog/key_dialog mutate prefs */
 	memcpy(saved_pw, prefs.password, sizeof(Str255));

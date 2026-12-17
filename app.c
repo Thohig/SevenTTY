@@ -2636,6 +2636,74 @@ int key_dialog(void)
 	return 1;
 }
 
+/* scp at the Mac: pick password or key (DLOG_SCP_AUTH); the shell then
+   asks with password_dialog or key_dialog. Moved here from shell.c, so
+   that the shell calls no Dialog Manager function itself.
+   1 = ok (*use_password set), 0 = cancel */
+int scp_auth_dialog(int* use_password)
+{
+	DialogPtr dlg;
+	DialogItemType type;
+	Handle itemH;
+	Rect box;
+	short item;
+	ControlHandle pw_radio, key_radio;
+
+	/* TEInit + InitDialogs may not have been called yet if the user
+	   went straight to local shell without opening any dialog first */
+	TEInit();
+	InitDialogs(NULL);
+	InitCursor();
+
+	/* show auth method chooser */
+	dlg = GetNewDialog(DLOG_SCP_AUTH, 0, (WindowPtr)-1);
+	if (!dlg) return 0;
+
+	/* draw default button indicator */
+	GetDialogItem(dlg, 2, &type, &itemH, &box);
+	SetDialogItem(dlg, 2, type, (Handle)NewUserItemUPP(&ButtonFrameProc), &box);
+
+	/* get radio button handles */
+	GetDialogItem(dlg, 4, &type, &itemH, &box);
+	pw_radio = (ControlHandle)itemH;
+	GetDialogItem(dlg, 5, &type, &itemH, &box);
+	key_radio = (ControlHandle)itemH;
+
+	/* default to password, or key if prefs has keys configured */
+	if (prefs.auth_type == USE_KEY &&
+	    prefs.pubkey_path && prefs.pubkey_path[0] != '\0' &&
+	    prefs.privkey_path && prefs.privkey_path[0] != '\0')
+	{
+		SetControlValue(key_radio, 1);
+		SetControlValue(pw_radio, 0);
+	}
+	else
+	{
+		SetControlValue(pw_radio, 1);
+		SetControlValue(key_radio, 0);
+	}
+
+	do {
+		ModalDialog(NULL, &item);
+		if (item == 4)
+		{
+			SetControlValue(pw_radio, 1);
+			SetControlValue(key_radio, 0);
+		}
+		else if (item == 5)
+		{
+			SetControlValue(pw_radio, 0);
+			SetControlValue(key_radio, 1);
+		}
+	} while (item != 1 && item != 6);
+
+	*use_password = GetControlValue(pw_radio);
+	DisposeDialog(dlg);
+	FlushEvents(everyEvent, -1);
+
+	return item != 6;   /* 6 = cancel */
+}
+
 int intro_dialog(void)
 {
 	// modal dialog setup
