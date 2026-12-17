@@ -528,6 +528,18 @@ Mac with Cmd-W, so the ssh tab is the only one.
        stop`.
 7. [ ] Interactive login, then `exit` while the window has other tabs: the
        ssh tab closes, the window shows the tab that was active before.
+8. [ ] No memory for the fresh tab (hard to reach; skip if `membuf`
+       cannot fill the application heap). Setup as for 1. At the Mac, in
+       a second tab, `membuf alloc` buffers (up to 16M, at most 8) until
+       `free` shows the application heap's largest block under 30 KB, then
+       close that tab with Cmd-W (the buffers stay). `exit` in the client.
+       Expected: the client gets its status; SevenTTY does not quit; the
+       window hides, and clicks or keys do nothing. Then free the buffers
+       (`ssh mac 'membuf free <name>'` for each; needs `sshd hw on`, set at
+       the Mac beforehand, and a private address):
+       the window shows again by itself with one fresh `local shell` tab.
+       `lastrun` lists "no free slot or memory ... waiting" and "fresh tab
+       opened after a remote exit". `ssh mac 'sshd status'` says it runs.
 
 ### M3.4 headless exec (`sshd exec headless on`)
 

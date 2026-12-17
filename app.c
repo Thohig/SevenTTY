@@ -1057,7 +1057,9 @@ static int new_session_in(struct window_context* wc, enum SESSION_TYPE type, int
 		NewPtr(SCROLLBACK_LINES * SCROLLBACK_COLS * sizeof(struct sb_cell));
 	if (sessions[idx].scrollback == NULL)
 	{
+		/* no thread was started: the slot is free again */
 		sessions[idx].in_use = 0;
+		sessions[idx].thread_state = DONE;
 		return -1;
 	}
 	memset(sessions[idx].scrollback, 0,
@@ -1198,17 +1200,44 @@ int new_session(struct window_context* wc, enum SESSION_TYPE type)
 	return new_session_in(wc, type, -1);
 }
 
+/* window_end_session() could not open the fresh tab (no free slot or
+   no memory): the window waits empty and hidden, it takes no input,
+   and the event loop retries (fresh_tab_poll). fresh_tab_show: show
+   the window again once it has a tab. */
+static int fresh_tab_wid = -1;
+static int fresh_tab_show = 0;
+
+static void fresh_tab_poll(void)
+{
+	struct window_context* wc;
+
+	if (fresh_tab_wid < 0) return;
+	wc = &windows[fresh_tab_wid];
+	if (!wc->in_use) { fresh_tab_wid = -1; return; }
+	/* sshd may have opened a tab in it meanwhile */
+	if (wc->num_sessions == 0 && new_session_in(wc, SESSION_LOCAL, -1) < 0)
+		return;
+	fresh_tab_wid = -1;
+	window_tabs_changed(wc);
+	if (fresh_tab_show)
+	{
+		ShowWindow(wc->win);
+		SelectWindow(wc->win);
+	}
+	runlog_line("fresh tab opened after a remote exit");
+}
+
 /* end_session() (session.c) for a session that has a window: close its
    tab, or its window when it is the window's only tab. The last tab of
    the last window gets a fresh local shell tab instead, so a remote
    exit never hides or quits SevenTTY; the window stays shown or hidden
-   as it was. The new tab takes another slot when there is one: callers
-   further up the stack (a list after "exit", glob_run_each, the Return
-   key) test in_use of the old slot and must see it free. */
+   as it was. The new tab never takes the old slot: callers further up
+   the stack (a list after "exit", glob_run_each, the Return key) test
+   in_use of the old slot and must see it free. With no other slot or
+   no memory the fresh tab waits for the event loop (fresh_tab_poll). */
 void window_end_session(int idx)
 {
 	struct window_context* wc = window_for_session(idx);
-	int nidx;
 
 	if (wc == NULL) { session_teardown(idx); return; }
 	if (wc->num_sessions > 1) { close_session(idx); return; }
@@ -1216,16 +1245,15 @@ void window_end_session(int idx)
 
 	session_teardown(idx);
 	remove_session_from_window(wc, idx);
-	nidx = new_session_in(wc, SESSION_LOCAL, idx);
-	if (nidx < 0) nidx = new_session_in(wc, SESSION_LOCAL, -1);
-	if (nidx < 0)
+	if (new_session_in(wc, SESSION_LOCAL, idx) >= 0)
 	{
-		runlog_line("no memory for a new tab after a remote exit: quitting");
-		close_window((int)(wc - windows));
-		exit_requested = 1;
+		window_tabs_changed(wc);
 		return;
 	}
-	window_tabs_changed(wc);
+	runlog_line("no free slot or memory for a new tab after a remote exit: waiting");
+	fresh_tab_wid = (int)(wc - windows);
+	fresh_tab_show = ((WindowPeek)wc->win)->visible != 0;
+	if (fresh_tab_show) HideWindow(wc->win);
 }
 
 void switch_session(struct window_context* wc, int idx)
@@ -1369,6 +1397,12 @@ static void show_hidden_window(void)
 	hidden_win = NULL;
 	if (w != NULL && find_window_context(w) != NULL)
 	{
+		/* empty, waiting for its fresh tab: fresh_tab_poll shows it */
+		if (fresh_tab_wid >= 0 && windows[fresh_tab_wid].win == w)
+		{
+			fresh_tab_show = 1;
+			return;
+		}
 		ShowWindow(w);
 		SelectWindow(w);
 	}
@@ -1844,7 +1878,7 @@ void event_loop(void)
 			int i;
 			for (i = 0; i < MAX_WINDOWS; i++)
 			{
-				if (!windows[i].in_use) continue;
+				if (!windows[i].in_use || windows[i].num_sessions == 0) continue;
 				SetPort(windows[i].win);
 				check_cursor(&windows[i]);
 
@@ -1861,15 +1895,24 @@ void event_loop(void)
 					draw_screen(&windows[i], &(windows[i].win->portRect));
 				}
 			}
+			fresh_tab_poll();
 		}
 		if (exit_requested) break;   /* no new event to handle */
+
+		/* the only window is empty until its fresh tab exists: no input
+		   (keys, clicks and menus would act on the ended session) */
+		fresh_tab_poll();
+		if (fresh_tab_wid >= 0 &&
+		    (event.what == keyDown || event.what == autoKey ||
+		     event.what == mouseDown || event.what == mouseUp))
+			event.what = nullEvent;
 
 		// might need to toggle our cursor even if we got an event
 		{
 			int i;
 			for (i = 0; i < MAX_WINDOWS; i++)
 			{
-				if (!windows[i].in_use) continue;
+				if (!windows[i].in_use || windows[i].num_sessions == 0) continue;
 				SetPort(windows[i].win);
 				check_cursor(&windows[i]);
 			}
@@ -1884,11 +1927,14 @@ void event_loop(void)
 					struct window_context* wc = find_window_context(eventWin);
 					if (wc != NULL)
 					{
-						/* system-initiated redraws (expose, move) need full paint */
-						console_mark_full_dirty(wc->session_ids[wc->active_session_idx]);
 						SetPort(eventWin);
 						BeginUpdate(eventWin);
-						draw_screen(wc, &(eventWin->portRect));
+						if (wc->num_sessions > 0)
+						{
+							/* system-initiated redraws (expose, move) need full paint */
+							console_mark_full_dirty(wc->session_ids[wc->active_session_idx]);
+							draw_screen(wc, &(eventWin->portRect));
+						}
 						EndUpdate(eventWin);
 					}
 				}
@@ -2076,6 +2122,7 @@ void event_loop(void)
 		sshd_mac_entropy(&event, sizeof(event));
 		sshd_mac_idle();
 		shell_idle();
+		fresh_tab_poll();
 	} while (!exit_event_loop && !exit_requested);
 }
 
