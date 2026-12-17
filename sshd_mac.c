@@ -129,6 +129,7 @@ static struct
 	unsigned short relay_port;
 	char relay_secret[72];
 	int relay_on;           /* "sshd relay off" keeps address and secret */
+	int exec_headless;      /* "sshd exec headless on": exec without a tab */
 } cfg;
 
 #define RELAY_ACTIVE (cfg.relay_ip && cfg.relay_on)
@@ -393,6 +394,7 @@ static void load_config(void)
 			else if (strncmp(line, "hw ", 3) == 0) cfg.hw = atoi(line + 3);
 			else if (strncmp(line, "log ", 4) == 0) log_enabled = atoi(line + 4);
 			else if (strcmp(line, "seeded 1") == 0) cfg.seeded = 1;
+			else if (strcmp(line, "exec-headless 1") == 0) cfg.exec_headless = 1;
 			else if (strncmp(line, "setup ", 6) == 0) { strncpy(cfg.setupid, line + 6, sizeof(cfg.setupid) - 1); }
 			else if (strncmp(line, "relay ", 6) == 0 || strncmp(line, "relay-off ", 10) == 0)
 			{
@@ -469,6 +471,8 @@ static int save_config(void)
 	p += sprintf(p, "hw %d\r", cfg.hw);
 	p += sprintf(p, "log %d\r", log_enabled);
 	if (cfg.seeded) p += sprintf(p, "seeded 1\r");
+	/* only when on: older versions skip the line and keep the exec tab */
+	if (cfg.exec_headless) p += sprintf(p, "exec-headless 1\r");
 	if (cfg.setupid[0]) p += sprintf(p, "setup %s\r", cfg.setupid);
 	if (cfg.relay_ip)
 		p += sprintf(p, "%s %lu.%lu.%lu.%lu %u %s\r", cfg.relay_on ? "relay" : "relay-off", cfg.relay_ip >> 24, (cfg.relay_ip >> 16) & 255,
@@ -2155,6 +2159,17 @@ static void restore_prev_tab(void)
 	if (wc) act_show(wc, sid);
 }
 
+/* both kinds of login session are open: the activity bookkeeping */
+static void remote_session_opened(int exec_mode)
+{
+	/* an address fits; %.*s tells the compiler so */
+	snprintf(S.act_src, sizeof(S.act_src), "%.*s", (int)sizeof(S.act_src) - 1, S.via_relay ? "relay" : S.peer);
+	S.act_name[0] = 0;
+	if (!exec_mode) { actk(K_INFO, "%s: login, shell", S.act_src); S.act_shell = 1; }
+	A_remote_seen = 1;
+	if (S.via_relay) A.front = 1;
+}
+
 static void open_remote_session(int exec_mode)
 {
 	int wid = pick_window();
@@ -2176,11 +2191,26 @@ static void open_remote_session(int exec_mode)
 	if (windows[wid].session_ids[windows[wid].active_session_idx] == idx)
 		set_window_title(windows[wid].win, sessions[idx].tab_label, strlen(sessions[idx].tab_label));
 	windows[wid].needs_redraw = 1;
-	snprintf(S.act_src, sizeof(S.act_src), "%s", S.via_relay ? "relay" : S.peer);
-	S.act_name[0] = 0;
-	if (!exec_mode) { actk(K_INFO, "%s: login, shell", S.act_src); S.act_shell = 1; }
-	A_remote_seen = 1;
-	if (S.via_relay) A.front = 1;
+	remote_session_opened(exec_mode);
+}
+
+/* "sshd exec headless on": an exec runs in a session without window,
+   tab, vterm or scrollback; its output goes only to the client, and
+   the activity tab gets its line as before. No window is needed. */
+static void open_exec_session(void)
+{
+	int idx;
+	sshd_log("opening exec (no tab)");
+	S.prev_sid = -1;   /* no tab of ours to give back */
+
+	shell_next_session_remote(2);
+	S.opening = 1;
+	idx = new_headless_session();
+	S.opening = 0;
+	shell_next_session_remote(0);
+	if (idx < 0) { sshd_log("no free session"); S.session_idx = -1; sshd_disconnect(S.conn, "no free session"); return; }
+	S.session_idx = idx;
+	remote_session_opened(1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2461,7 +2491,8 @@ void sshd_mac_idle(void)
 		{
 			S.want_exec = 0;
 			S.exec_mode = 1;
-			open_remote_session(1);
+			if (cfg.exec_headless) open_exec_session();
+			else open_remote_session(1);
 			if (S.session_idx >= 0)
 			{
 				/* only the command name: arguments may hold a password */
@@ -2961,6 +2992,7 @@ static void print_status(int idx)
 	         runlog_prev_state() == 0 ? "quit normally" : runlog_prev_state() == 3 ? "no log" :
 	         runlog_prev_state() == 4 ? "old copy was running" : "CRASHED ('lastrun')");
 	out(idx, line);
+	if (cfg.exec_headless) out(idx, "  exec: headless (no tab; 'sshd exec headless off' to go back)\r\n");
 	if (cfg.have_hostkey)
 	{
 		sshd_fingerprint(cfg.hostkey, fp);
@@ -3007,6 +3039,7 @@ static void usage(int idx)
 	         "       sshd keys | delkey <n>  list / remove authorized keys\r\n"
 	         "       sshd autostart on|off   start the server when SevenTTY launches\r\n"
 	         "       sshd hw on|off          allow writes (poke/membuf/pcicfg write) over ssh (LAN only; set at the Mac)\r\n"
+	         "       sshd exec headless [on|off]   run 'ssh mac <command>' without a tab (default off)\r\n"
 	         "       sshd startitem [on|off] alias in Startup Items: start SevenTTY at boot\r\n"
 	         "       sshd relay <ip> <port> <secret>   also serve through a relay server\r\n"
 	         "       sshd relay on | off [-f] | forget   use the saved relay / pause it / delete it\r\n"
@@ -3179,6 +3212,20 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		cfg.autostart = strcmp(argv[2], "on") == 0;
 		save_config();
 		out(idx, cfg.autostart ? "sshd: autostart on\r\n" : "sshd: autostart off\r\n");
+	}
+	else if (strcmp(sub, "exec") == 0 && argc > 2 && strcmp(argv[2], "headless") == 0)
+	{
+		if (argc > 3 && (strcmp(argv[3], "on") == 0 || strcmp(argv[3], "off") == 0))
+		{
+			cfg.exec_headless = strcmp(argv[3], "on") == 0;
+			if (save_config() != 0) { fail(idx, "sshd: could not save the settings\r\n"); return; }
+			sshd_log("exec headless %s", cfg.exec_headless ? "on" : "off");
+			out(idx, cfg.exec_headless ? "sshd: exec runs without a tab, from the next command on\r\n"
+			                           : "sshd: exec opens a tab again, from the next command on\r\n");
+		}
+		else if (argc == 3)
+			out(idx, cfg.exec_headless ? "sshd: exec headless on\r\n" : "sshd: exec headless off (a tab per command)\r\n");
+		else { usage(idx); shell_set_status(idx, 2); }
 	}
 	else if (strcmp(sub, "hw") == 0 && argc > 2 && strcmp(argv[2], "relay") == 0)
 	{

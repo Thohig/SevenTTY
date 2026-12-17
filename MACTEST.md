@@ -527,3 +527,37 @@ Mac with Cmd-W, so the ssh tab is the only one.
        stop`.
 7. [ ] Interactive login, then `exit` while the window has other tabs: the
        ssh tab closes, the window shows the tab that was active before.
+
+### M3.4 headless exec (`sshd exec headless on`)
+
+Install with the install line while the setting is still off (the install
+itself is an exec). Then `ssh mac 'sshd exec headless on'`; `ssh mac 'sshd
+status'` shows `exec: headless`. Recovery if exec breaks: `ssh -t mac`, then
+`sshd exec headless off`.
+
+1. [ ] Note `ssh mac free`. `ssh mac 'echo hi; pwd'` prints `hi` and the
+       folder, status 0. No tab appears or flashes at the Mac; the activity
+       tab gets an exec line.
+2. [ ] `ssh mac 'ls nosuch'; echo $?` is not 0. `ssh mac help | head` is
+       not paged.
+3. [ ] `ssh mac 'wget http://192.0.2.10/big.bin x.bin'; echo $?` prints 0
+       when the transfer is done; then `ssh mac 'rm x.bin'`.
+4. [ ] `ssh mac 'unbin - t.bin' < build-ppc/SevenTTY.bin` works (the
+       install path); remove the copy again.
+5. [ ] `ssh mac 'exit'; echo $?` and `ssh mac quit; echo $?` print 0, and
+       SevenTTY still runs (`ssh mac 'sshd status'`).
+6. [ ] `ssh mac 'telnet 127.0.0.1 23'; echo $?`: refused, status 1.
+7. [ ] `for i in $(seq 30); do ssh mac 'echo ok' >/dev/null; done; ssh mac
+       free`: every exec works, and the free memory matches step 1 within
+       a few KB (no slot or memory leak).
+8. [ ] `ssh mac 'run -t 60 SimpleText'` (use the Mac's path); press
+       Ctrl-C in the client after 5 s. The next `ssh mac 'echo ok'` works.
+9. [ ] Hide the last window (Cmd-W while sshd runs), then `ssh mac 'echo
+       hi'`: the window stays hidden.
+10. [ ] [at the Mac] Cmd-Q while `ssh mac 'run -t 60 SimpleText'` waits:
+        SevenTTY quits; on the next launch `lastrun` reports a clean end.
+11. [ ] A full update round (install line, handover) with this build as
+        the old copy, the setting on.
+12. [ ] `ssh mac 'sshd exec headless off'`: the next `ssh mac 'echo hi'`
+        opens and closes an exec tab as before. An older build started
+        with the same settings file runs exec in a tab.

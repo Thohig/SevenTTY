@@ -89,6 +89,7 @@ refuses such a file; `build-ppc.bash` and `build-fat.bash` run it.
 | `sshd keys` / `sshd delkey <n>` | List and remove keys |
 | `sshd autostart on\|off` | Start the server when SevenTTY launches |
 | `sshd startitem [on\|off]` | Alias in Startup Items, so SevenTTY starts at boot; without an argument, show it |
+| `sshd exec headless [on\|off]` | Run `ssh mac@<address> '<command>'` without a tab (default off); without on/off, show the setting. See "Commands and scripts over ssh" |
 | `sshd hw on\|off` | Allow hardware writes (`poke`, `membuf`, `pcicfg write`) over ssh from a private address. Only at the Mac; reads are always allowed |
 | `sshd seed <text>` | Mix extra randomness into the pool; needed (16 characters or more) before the first host key |
 | `sshd hostkey` | Print the public host key (for `known_hosts`) |
@@ -109,7 +110,8 @@ and a blinking icon in the menu bar during a relay login.
 
 ## Commands and scripts over ssh
 
-`ssh mac@<address> '<command>'` runs one line in a new shell tab and returns
+`ssh mac@<address> '<command>'` runs one line in a new shell tab (see
+`sshd exec headless` below for none) and returns
 an exit status: 0 for success, 1 when the command printed an error, 2 for a
 usage error, 127 for an unknown command, 124 when `run -t` timed out, 130 when
 Ctrl-C stopped `run` waiting (the program keeps running) or cancelled an `scp`
@@ -122,6 +124,16 @@ interactive login, `exit` and Ctrl-D also return the last status to your
 ssh client. Ending a login (`exit`, Ctrl-D, or a lost connection) closes its
 tab; if it was the window's only tab, the window gets a new local shell tab
 instead, and a hidden window stays hidden.
+
+With `sshd exec headless on` (saved in the settings; default off), a
+command line runs in the background instead: no tab opens or flashes at the
+Mac, no window is needed, and a hidden window stays hidden. The output goes
+only to your ssh client; the activity tab still gets its line. A command
+that needs a window (`ssh`, `telnet`) is refused either way. This is new:
+keep `SevenTTY-good` around (see "Updating and recovery"). If commands stop
+working with it, log in interactively (`ssh -t mac@<address>`, which does
+not use this path) and run `sshd exec headless off`. Older versions ignore
+the setting.
 
 Moving files (nothing is overwritten; an interrupted transfer is removed):
 
