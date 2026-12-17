@@ -224,10 +224,11 @@ jobs:
       - name: Cross compiler and qemu
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q gcc-powerpc-linux-gnu libc6-dev-powerpc-cross qemu-user-static
+          sudo apt-get install -y -q gcc-powerpc-linux-gnu libc6-dev-powerpc-cross qemu-user
       - name: Unit tests on big-endian PowerPC
         run: |
-          CC="powerpc-linux-gnu-gcc -static" RUN=qemu-ppc-static sh tools/run_unit_tests.sh | tee be.log
+          set -o pipefail
+          CC="powerpc-linux-gnu-gcc -static" RUN=qemu-ppc sh tools/run_unit_tests.sh | tee be.log
           grep -qx big-endian be.log
 
   analyzer:

@@ -3,7 +3,7 @@
 # given compiler and runner. CI uses it for the big-endian run (the Mac's
 # byte order): 32-bit PowerPC Linux binaries under qemu-user.
 #   sh tools/run_unit_tests.sh                       host cc, run directly
-#   CC="powerpc-linux-gnu-gcc -static" RUN=qemu-ppc-static sh tools/run_unit_tests.sh
+#   CC="powerpc-linux-gnu-gcc -static" RUN=qemu-ppc sh tools/run_unit_tests.sh
 # CFLAGS adds flags (CI's big-endian run uses none: no sanitizers there).
 # Needs python3 for the MacBinary round trip.
 set -e
