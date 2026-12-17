@@ -2331,7 +2331,7 @@ static OSErr startitem_create(void)
 	if (err != noErr) { DisposeHandle((Handle)alias); return err; }
 	ref = FSpOpenResFile(&spec, fsRdWrPerm);
 	if (ref == -1) { DisposeHandle((Handle)alias); return ResError(); }
-	AddResource((Handle)alias, rAliasType, 0, "\p");
+	AddResource((Handle)alias, rAliasType, 0, (ConstStr255Param)"\p");
 	err = ResError();
 	if (err == noErr) WriteResource((Handle)alias);
 	CloseResFile(ref);          /* also releases the alias handle */

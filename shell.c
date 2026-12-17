@@ -519,7 +519,7 @@ static OSErr resolve_path(int idx, const char* path, FSSpec* spec)
 
 	/* bare "." means current directory */
 	if (path[0] == '.' && path[1] == '\0')
-		return FSMakeFSSpec(s->shell_vRefNum, s->shell_dirID, "\p", spec);
+		return FSMakeFSSpec(s->shell_vRefNum, s->shell_dirID, (ConstStr255Param)"\p", spec);
 
 	/* a path with / is split into components: "a/b" -> ":a:b", and each
 	   ".." adds a colon (HFS "::" is the parent), so "../x" -> "::x" and
@@ -1966,7 +1966,7 @@ static void cmd_mv(int idx, int argc, char* argv[])
 		return;
 	}
 	/* another folder: move, then rename if the name changes */
-	e = FSMakeFSSpec(dst.vRefNum, dst.parID, "\p", &dir);
+	e = FSMakeFSSpec(dst.vRefNum, dst.parID, (ConstStr255Param)"\p", &dir);
 	if (e == noErr) e = FSpCatMove(&src, &dir);
 	if (e != noErr) { move_error(idx, "mv", e); return; }
 	if (!EqualString(src.name, dst.name, true, true))
@@ -2010,7 +2010,7 @@ static void cmd_trash(int idx, int argc, char* argv[])
 			continue;
 		}
 		e = FindFolder(src.vRefNum, kTrashFolderType, kCreateFolder, &tv, &tid);
-		if (e == noErr) e = FSMakeFSSpec(tv, tid, "\p", &tdir);
+		if (e == noErr) e = FSMakeFSSpec(tv, tid, (ConstStr255Param)"\p", &tdir);
 		if (e == noErr && src.parID == tid) { printf_s(idx, "trash: already in the Trash: %s\r\n", argv[i]); continue; }
 		if (e == noErr) e = FSpCatMove(&src, &tdir);
 		if (e == dupFNErr)
@@ -4130,7 +4130,7 @@ static void cmd_hexdump(int idx, int argc, char** argv)
 	unsigned char buf[16];
 	long count;
 	long offset = 0;
-	char hex[8];
+	char hex[12];   /* 8 digits past 256 MB */
 	int i;
 
 	for (argi = 1; argi < argc; argi++)
@@ -5919,7 +5919,29 @@ static int transfer_progress_step(int idx,
 	return 1;
 }
 
+/* The 32 KB transfer buffer of wget and ftp comes from the heap: on the
+   worker thread's stack (THREAD_STACK_WORKER) it left too little room
+   (tools/stack_report.py) */
+#define XFER_BUF 32768
+
+static char* xfer_buf_new(int idx, const char* who)
+{
+	char* buf = (char*)NewPtr(XFER_BUF);
+	if (!buf) printf_s(idx, "%s: out of memory (%ld bytes needed)\r\n", who, (long)XFER_BUF);
+	return buf;
+}
+
+static void cmd_wget_run_buf(int idx, const char* initial_url, int no_progress, char* buf);
+
 static void cmd_wget_run(int idx, const char* initial_url, int no_progress)
+{
+	char* buf = xfer_buf_new(idx, "wget");
+	if (!buf) return;
+	cmd_wget_run_buf(idx, initial_url, no_progress, buf);
+	DisposePtr((Ptr)buf);
+}
+
+static void cmd_wget_run_buf(int idx, const char* initial_url, int no_progress, char* buf)
 {
 	const char* url = initial_url;
 	char host[256];
@@ -6009,11 +6031,7 @@ retry_redirect:
 		}
 
 		/* path (default /) */
-		if (*p == '/')
-			strncpy(path, p, sizeof(path) - 1);
-		else
-			strcpy(path, "/");
-		path[sizeof(path) - 1] = '\0';
+		copy_cstr_trunc(path, sizeof(path), *p == '/' ? p : "/");
 	}
 
 	if (host[0] == '\0')
@@ -6134,7 +6152,6 @@ retry_redirect:
 		while (1)
 		{
 			int r;
-			char buf[32768];
 			unsigned long now = TickCount();
 
 			if (s->thread_command == EXIT || !s->in_use)
@@ -6150,7 +6167,7 @@ retry_redirect:
 			}
 
 			{
-				OTResult otr = OTRcv(ep, buf, sizeof(buf), nil);
+				OTResult otr = OTRcv(ep, buf, XFER_BUF, nil);
 				if (otr == kOTNoDataErr) { YieldToAnyThread(); continue; }
 				if (otr == kOTLookErr)
 				{
@@ -6999,8 +7016,22 @@ static int ftp_is_dir_target(const char* path)
 /* FTP download: RETR a file over a PASV data connection.
    control endpoint must be logged in and ready.
    returns 1 on success, 0 on failure. */
+static int ftp_download_buf(int idx, EndpointRef ctrl_ep,
+                            const char* remote_path, int no_progress, char* buf);
+
 static int ftp_download(int idx, EndpointRef ctrl_ep,
                         const char* remote_path, int no_progress)
+{
+	int r;
+	char* buf = xfer_buf_new(idx, "ftp");
+	if (!buf) return 0;
+	r = ftp_download_buf(idx, ctrl_ep, remote_path, no_progress, buf);
+	DisposePtr((Ptr)buf);
+	return r;
+}
+
+static int ftp_download_buf(int idx, EndpointRef ctrl_ep,
+                            const char* remote_path, int no_progress, char* buf)
 {
 	struct session* s = &sessions[idx];
 	char resp[512];
@@ -7117,7 +7148,6 @@ static int ftp_download(int idx, EndpointRef ctrl_ep,
 	{
 		OTResult r;
 		OTFlags ot_flags = 0;
-		char buf[32768];
 
 		if (s->thread_command == EXIT || !s->in_use)
 		{
@@ -7131,7 +7161,7 @@ static int ftp_download(int idx, EndpointRef ctrl_ep,
 			break;
 		}
 
-		r = OTRcv(data_ep, buf, sizeof(buf), &ot_flags);
+		r = OTRcv(data_ep, buf, XFER_BUF, &ot_flags);
 		if (r == kOTNoDataErr) { YieldToAnyThread(); continue; }
 		if (r == kOTLookErr)
 		{
@@ -7259,9 +7289,25 @@ static int ftp_download(int idx, EndpointRef ctrl_ep,
 
 /* FTP upload: STOR a local file over a PASV data connection.
    returns 1 on success, 0 on failure. */
+static int ftp_upload_buf(int idx, EndpointRef ctrl_ep,
+                          const char* remote_path, FSSpec* local_spec,
+                          long file_size, int no_progress, char* buf);
+
 static int ftp_upload(int idx, EndpointRef ctrl_ep,
                       const char* remote_path, FSSpec* local_spec,
                       long file_size, int no_progress)
+{
+	int r;
+	char* buf = xfer_buf_new(idx, "ftp");
+	if (!buf) return 0;
+	r = ftp_upload_buf(idx, ctrl_ep, remote_path, local_spec, file_size, no_progress, buf);
+	DisposePtr((Ptr)buf);
+	return r;
+}
+
+static int ftp_upload_buf(int idx, EndpointRef ctrl_ep,
+                          const char* remote_path, FSSpec* local_spec,
+                          long file_size, int no_progress, char* buf)
 {
 	struct session* s = &sessions[idx];
 	char resp[512];
@@ -7323,7 +7369,6 @@ static int ftp_upload(int idx, EndpointRef ctrl_ep,
 
 	while (total_sent < file_size)
 	{
-		char buf[32768];
 		long to_read = file_size - total_sent;
 		long count;
 
@@ -7333,7 +7378,7 @@ static int ftp_upload(int idx, EndpointRef ctrl_ep,
 			break;
 		}
 
-		if (to_read > (long)sizeof(buf)) to_read = (long)sizeof(buf);
+		if (to_read > (long)XFER_BUF) to_read = (long)XFER_BUF;
 		count = to_read;
 		ferr = FSRead(in_ref, &count, buf);
 		if (ferr != noErr && ferr != eofErr) break;
@@ -9724,7 +9769,10 @@ static void cmd_screeninfo(int idx, int argc, char* argv[])
 			memset(&sw, 0, sizeof(sw));
 			pb.ioCRefNum = (**gd).gdRefNum;
 			pb.csCode = cscGetCurMode;
-			*(Ptr*)&pb.csParam[0] = (Ptr)&sw;
+			{
+				Ptr swp = (Ptr)&sw;
+				memcpy(&pb.csParam[0], &swp, sizeof(swp));
+			}
 			e = PBStatusSync((ParmBlkPtr)&pb);
 			if (e == noErr)
 				printf_s(idx, "  driver: mode 0x%X  displayMode %lu  page %ld  base 0x%08lX\r\n",
@@ -11735,7 +11783,7 @@ static void cmd_ln(int idx, int argc, char** argv)
 	res_ref = FSpOpenResFile(&link_spec, fsRdWrPerm);
 	if (res_ref != -1)
 	{
-		AddResource((Handle)alias, 'alis', 0, "\p");
+		AddResource((Handle)alias, 'alis', 0, (ConstStr255Param)"\p");
 		WriteResource((Handle)alias);
 		CloseResFile(res_ref);
 	}
