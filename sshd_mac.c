@@ -145,6 +145,15 @@ static Ptr pw_work_new(size_t size, void** work)
 	return p;
 }
 
+/* milliseconds since t0 (Microseconds); right for spans under 71 minutes.
+   A password check is timed with its yields: the wait the client sees. */
+static unsigned long ms_since(const UnsignedWide* t0)
+{
+	UnsignedWide t1;
+	Microseconds(&t1);
+	return (t1.lo - t0->lo) / 1000UL;
+}
+
 /* hash pw into cfg; 0 if there is no memory for it */
 static int pw_set(const char* pw)
 {
@@ -334,6 +343,7 @@ static void load_config(void)
 	long n;
 	char* line;
 	int migrated = 0;
+	unsigned long migrate_ms = 0;
 
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.port = 22;
@@ -361,6 +371,8 @@ static void load_config(void)
 				void* work = NULL;
 				Ptr mem = NULL;
 				int r;
+				UnsignedWide t0;
+				Microseconds(&t0);
 				if (line[1] == 'a')
 				{
 					pwhash d;
@@ -371,9 +383,10 @@ static void load_config(void)
 				r = pwhash_config_line(line, &cfg.pw, salt, work, pw_yield);
 				if (mem) DisposePtr(mem);
 				if (r == PWLINE_HASH) cfg.have_pw = 1;
-				else if (r == PWLINE_PLAIN) { cfg.have_pw = 1; migrated = 1; }
+				else if (r == PWLINE_PLAIN) { cfg.have_pw = 1; migrated = 1; migrate_ms = ms_since(&t0); }
 				else if (line[1] == 'a' && !mem)
-					sshd_log("could not convert the old password (out of memory): password login is off");
+					sshd_log("could not convert the old password (out of memory, largest block %ld): "
+					         "password login is off", (long)MaxBlock());
 				else sshd_log("unreadable password line in the settings: password login is off");
 			}
 			else if (strncmp(line, "autostart ", 10) == 0) cfg.autostart = atoi(line + 10);
@@ -412,7 +425,10 @@ static void load_config(void)
 	cfg.have_hostkey = read_file(HKEY_FILE, cfg.hostkey, 32) == 32;
 	if (migrated)
 	{
-		if (save_config() == 0) sshd_log("password: old clear-text setting replaced by a hash");
+		if (save_config() == 0)
+			sshd_log("password: old clear-text setting replaced by a hash (%lu ms, %lu KiB, %lu pass%s)",
+			         migrate_ms, (unsigned long)cfg.pw.blocks, (unsigned long)cfg.pw.passes,
+			         cfg.pw.passes == 1 ? "" : "es");
 		else sshd_log("password: could not write the hashed setting");
 	}
 }
@@ -574,27 +590,39 @@ static int cb_auth_password(void* ctx, const char* user, const char* pass)
 	int ok;
 	void* work;
 	Ptr mem;
+	UnsignedWide t0;
+	unsigned long ms;
+	char how[48];
 	if (!cfg.have_pw) { sshd_log("password auth for '%s': disabled", user); return 0; }
 	if (pw_fails && TickCount() - pw_last_fail > 10L * 60 * 60) pw_fails = 0;
 	/* the hash runs for every attempt, also for a wrong user name, so
 	   the time taken does not tell which part was wrong */
+	Microseconds(&t0);
 	mem = pw_work_new(pwhash_work_size(&cfg.pw), &work);
-	if (!mem) { sshd_log("password auth for '%s': out of memory", user); return 0; }
+	if (!mem)
+	{
+		sshd_log("password auth for '%s': out of memory (%lu KiB wanted, largest block %ld)",
+		         user, (unsigned long)cfg.pw.blocks, (long)MaxBlock());
+		return 0;
+	}
 	ok = pwhash_check(&cfg.pw, pass, work, pw_yield);
 	DisposePtr(mem);
+	ms = ms_since(&t0);
+	snprintf(how, sizeof(how), "check %lu ms, %lu KiB, %lu pass%s", ms, (unsigned long)cfg.pw.blocks,
+	         (unsigned long)cfg.pw.passes, cfg.pw.passes == 1 ? "" : "es");
 	ok = const_eq(user, cfg.user) & ok;
 	if (ok)
 	{
 		pw_fails = 0;
-		sshd_log("password auth for '%s': ok", user);
+		sshd_log("password auth for '%s': ok (%s)", user, how);
 	}
 	else
 	{
 		long delay, t0;
 		pw_fails++;
 		delay = pw_fails >= 5 ? 30 : 2L << (pw_fails - 1);
-		sshd_log("password auth for '%s': wrong user or password (failure %d, waiting %ld s)",
-		         user, pw_fails, delay);
+		sshd_log("password auth for '%s': wrong user or password (%s; failure %d, waiting %ld s)",
+		         user, how, pw_fails, delay);
 		t0 = TickCount();
 		while (!S.stop && (long)(TickCount() - t0) < delay * 60) YieldToAnyThread();
 		pw_last_fail = TickCount();
