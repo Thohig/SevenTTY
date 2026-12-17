@@ -2,6 +2,8 @@
  * lineprompt - a small line editor for prompts that read one line from an
  * ssh client (passwords, yes/no). No Toolbox calls: host-tested in
  * tools/test_lineprompt.c. Not the shell's own line editor.
+ *
+ * Copyright (c) 2026 SevenTTY contributors.  BSD 2-clause (see LICENSE).
  */
 #ifndef LINEPROMPT_H
 #define LINEPROMPT_H

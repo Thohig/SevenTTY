@@ -7,6 +7,8 @@
  * A line: "2026-12-01 10:12:42 +* text", ended by CR. Column 20 is the
  * kind (' ' info, '+' ok, '~' warning, '!' failure), column 21 a '*'
  * for a note from "sshd note" (shown bold), the text starts at 23.
+ *
+ * Copyright (c) 2026 SevenTTY contributors.  BSD 2-clause (see LICENSE).
  */
 #ifndef ACT_FILE_H
 #define ACT_FILE_H

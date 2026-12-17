@@ -5,6 +5,9 @@
  * reuse, worker thread reaping and session_teardown(). app.c keeps the
  * windows and tabs. The background daemon (DAEMON.md step 4) links this
  * file too, so it must not open windows or dialogs.
+ *
+ * Parts moved from app.c: Copyright (c) 2020 by cy384 <cy384@cy384.com>
+ * Copyright (c) 2026 SevenTTY contributors.  BSD 2-clause (see LICENSE).
  */
 
 #include "app.h"

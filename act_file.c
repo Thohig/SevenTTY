@@ -4,6 +4,8 @@
  * Moved out of sshd_mac.c (DAEMON.md step 8), so that the terminal can
  * show the background sshd's activity from the file, and so that the
  * summaries are tested on the host (tools/test_act_file.c).
+ *
+ * Copyright (c) 2026 SevenTTY contributors.  BSD 2-clause (see LICENSE).
  */
 #include <stdio.h>
 #include <stdlib.h>

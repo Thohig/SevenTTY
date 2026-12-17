@@ -6,6 +6,8 @@
  * the same rules as shell_input: charcode 3 is numpad Enter when the
  * vkeycode is 0x4C and Ctrl-C otherwise; charcode 4 is the End key when
  * the vkeycode is 0x77 and Ctrl-D otherwise.
+ *
+ * Copyright (c) 2026 SevenTTY contributors.  BSD 2-clause (see LICENSE).
  */
 #include <string.h>
 #include "lineprompt.h"
