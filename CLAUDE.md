@@ -215,7 +215,13 @@ Do NOT modify files inside these submodule directories.
   `Preferences:SevenTTY sshd daemon`; while it exists or a daemon runs
   (`sshd_daemon_present()`), the terminal's `files_owned()` is 0: no
   trims, setup block, startup item, autostart or routine seed saves, and
-  changing `sshd` subcommands are refused while the daemon runs. Both
+  changing `sshd` subcommands are refused while the daemon runs.
+  `daemon_poll()` (terminal, `daemon_wait`) yields the port to a running
+  daemon (stops its server when no client is on), serves itself when the
+  marker exists but no daemon has run for 3 minutes (`DAEMON_GRACE`; the
+  reboot case while the daemon has no startup item), and takes sshd back
+  when the marker is deleted. A handover to the daemon is taken back
+  unless a daemon process runs (`handover_poll`). Both
   programs share the other sshd files (creator `SSH7`). New code in the
   shared sources must not call windows, menus or dialogs in daemon paths:
   `tools/check_daemon_link.sh` fails the build if such glue is linked.

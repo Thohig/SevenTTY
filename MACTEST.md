@@ -589,15 +589,29 @@ the terminal".
 1. [ ] Install the new terminal with the install line. `ssh mac 'sshd
        daemon'` says `no background sshd`; `sshd status` has no
        `background sshd` line. Everything else as before.
-2. [ ] [at the Mac] Create the marker by hand: in a local tab `echo x >
-       "<Preferences path>:SevenTTY sshd daemon"`. `sshd status` shows
+2. [ ] [at the Mac] Create the marker by hand, in a local tab:
+       `cd "Macintosh HD:System Folder:Preferences"` (the start-up disk's
+       name instead of `Macintosh HD`; `df` lists it), then
+       `echo x > "SevenTTY sshd daemon"`. `sshd status` shows
        `background sshd: installed (not running)`. `sshd user x` still
        works (no daemon runs); set it back.
 3. [ ] [at the Mac] Quit and open the terminal: it does not start its
-       server (`sshd status`: stopped), and the sshd log says the
-       background sshd owns sshd. The startup item is unchanged.
-4. [ ] [at the Mac] `sshd daemon forget`: within 2 s the server starts
-       (autostart on), and ssh logins work again.
+       server at once (`sshd status`: stopped), and the sshd log says the
+       background sshd is installed (not running) and owns sshd. The
+       startup item is unchanged.
+4. [ ] [at the Mac] Wait 3 minutes: the server starts (no daemon runs,
+       autostart on), the sshd log says `has not run for 3 minutes`, the
+       activity tab has the line, and an ssh login works. The log and
+       activity files are not trimmed, the startup item is unchanged.
+5. [ ] [at the Mac] `sshd stop`, then wait 3 minutes: the server stays
+       stopped. `sshd start` starts it.
+6. [ ] [at the Mac] Restart the Mac with the marker still there and the
+       terminal's startup item on (the reboot case: nothing launches a
+       daemon). After about 3 minutes an ssh login reaches the terminal.
+7. [ ] [at the Mac] `sshd daemon forget`: within 2 s the sshd log says
+       sshd belongs to SevenTTY again; the server keeps running. Quit and
+       open the terminal: it starts its server at once (autostart on), and
+       ssh logins work.
 
 ### M4.4 first run of the daemon [at the Mac]
 
@@ -611,6 +625,18 @@ the terminal".
        sshd log has `the background sshd has the server`. The startup
        item still points where it did. `sshd user x` in the terminal is
        refused with the hint to log in.
+2a. [ ] The daemon gone during the standby: repeat step 1 with the daemon
+        quit (`quit S7sd` in the terminal) before the 300 s are over. When
+        they are over, the terminal takes the server back (sshd log:
+        `taking the server back`) and an ssh login reaches the terminal.
+        The startup item is unchanged (the marker is still there).
+2b. [ ] The daemon back: with the terminal serving after 2a and no login
+        open, `open SevenTTYd` at the Mac. Within a few seconds the
+        terminal stops its server (sshd log: `leaving the server to it`),
+        and within 2 minutes an ssh login reaches the daemon.
+2c. [ ] The daemon gone later: with the daemon serving and the terminal
+        running (after step 2), `quit S7sd`. About 3 minutes later the
+        terminal serves (`has not run for 3 minutes` in its sshd log).
 3. [ ] In `ssh -t mac`: prompt, line editing, arrow-up history, `ls`,
        `cat`, `help` paged by the client's height, `rm -i` answered from
        the client. `exit` ends the login with the last status; the daemon
@@ -674,9 +700,14 @@ remove the terminal's alias.
 1. [ ] Unplug Ethernet, restart, plug it in after one minute: an ssh login
        works within about 10 s after the Mac has its address, and the
        sshd log shows the retries (each error once).
-2. [ ] No network for more than 10 minutes after boot: one alert says sshd
-       could not start, with the error, and the Finder stays responsive
-       (no CPU load from the daemon).
+2. [ ] No network for more than 10 minutes after boot. Write down which
+       of two things happens, both are right: (a) one alert says sshd
+       could not start, with the error; or (b) no alert, because Open
+       Transport bound port 22 without a link (`ssh mac 'sshd log'` later
+       shows `listening` early), and a login works once the cable is in.
+       Either way the Finder stays responsive (no CPU load from the
+       daemon). If (b), step 1 shows no retries either: then check only
+       that the login works after the cable is plugged in.
 3. [ ] Handover between two daemon copies: `ssh mac 'unbin - SevenTTYd-2'
        < build-ppc/SevenTTYd.bin`, then `ssh mac 'sshd handover; open
        SevenTTYd-2'`. The new copy answers within 2 minutes, the old one

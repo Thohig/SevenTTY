@@ -214,6 +214,10 @@ Interfaces) and a test on a Mac before the next one starts.
    - [x] The minimum, with step 4: `sshd_daemon_present()`, the marker,
      `files_owned()`, and changing `sshd` subcommands refused in the
      terminal while the daemon runs; `sshd daemon [forget]`.
+   - [x] A terminal with the marker but no running daemon serves after 3
+     minutes (`daemon_poll`), and yields the port once a daemon runs, so a
+     restart without a daemon startup item does not leave the Mac without
+     sshd; a handover to a daemon that quit is taken back.
    - [ ] Older terminals still repoint an alias named `SevenTTY sshd` and
      take the server back after a handover; the daemon's own alias has
      another name.

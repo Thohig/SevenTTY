@@ -279,20 +279,35 @@ tries for 2 minutes). Log in again: `sshd status` says `background sshd: this
 program`. A terminal from before the daemon existed tries to take the server and
 its startup item back when its handover time is over: quit it within that
 time (`quit SSH7` in a login to the daemon). A current terminal sees the daemon and leaves the
-server to it; it keeps running as an ssh client and local shell.
+server to it; it keeps running as an ssh client and local shell. If the
+daemon has quit or died by the end of the handover time, the terminal takes
+the server back after all (not its startup item).
 
 **Shared files.** The terminal and the daemon use the same settings, host
 key, seed, debug log, activity file and `known_hosts`. At every launch the
 daemon writes the marker file `SevenTTY sshd daemon` in the Preferences
 folder. While a daemon runs or the marker exists, the terminal does not
 trim the log or the activity file, apply a setup block, touch its startup
-item, autostart its server or save the seed at logout and quit. While the
+item or save the seed at logout and quit, and it does not start its
+server at launch. While the
 daemon runs, `sshd` commands in the terminal that change settings are
 refused: log in to the daemon and type them there (`ssh mac@127.0.0.1` from
 the terminal's own ssh client should do; loopback is not tested on Mac OS 9
 yet). `status`, `keys`, `hostkey`, `log`, `activity`, `stop` and `quit`
 work. With the daemon installed but not running, the terminal may change the
 settings, for example to fix a daemon that cannot start.
+
+**When the daemon does not run.** A running terminal checks every 2
+seconds. If the daemon is installed (marker) but no daemon has run for 3
+minutes, the terminal starts its own server (with autostart on), so the Mac
+stays reachable; the log line says `has not run for 3 minutes`. This
+matters after a restart or power cut: the daemon makes no startup item yet,
+so nothing launches it, and the terminal's `SevenTTY sshd` alias brings up
+the terminal, which serves after those 3 minutes. Once a daemon runs
+again, the terminal stops its server as soon as no client is logged in to
+it, so the daemon can bind port 22. `sshd stop` in the terminal turns this
+off until `sshd start`. To make the terminal the only server again, use
+`sshd daemon forget` (below).
 
 **Differences in the daemon.** Logins and `ssh mac@<address> '<command>'`
 both run without a tab (`sshd exec headless` does not matter there). There
