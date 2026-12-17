@@ -219,6 +219,27 @@ static int write_file(const char* name, const void* buf, long len, OSType type)
 	return err == noErr ? 0 : -1;
 }
 
+#ifndef SSHD_DAEMON
+/* length and modification date (seconds) of a file in Preferences,
+   without opening it; 0 if it is not there (the terminal's look at the
+   background sshd's files) */
+static int pref_info(const char* name, long* len, unsigned long* mdat)
+{
+	FSSpec spec;
+	CInfoPBRec pb;
+	if (pref_spec(name, &spec) != noErr) return 0;
+	memset(&pb, 0, sizeof(pb));
+	pb.hFileInfo.ioNamePtr = spec.name;
+	pb.hFileInfo.ioVRefNum = spec.vRefNum;
+	pb.hFileInfo.ioDirID = spec.parID;
+	pb.hFileInfo.ioFDirIndex = 0;
+	if (PBGetCatInfoSync(&pb) != noErr) return 0;
+	*len = pb.hFileInfo.ioFlLgLen;
+	*mdat = pb.hFileInfo.ioFlMdDat;
+	return 1;
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 /* the background sshd (SevenTTYd, DAEMON.md step 4)                   */
 /* ------------------------------------------------------------------ */
@@ -2428,6 +2449,63 @@ static Handle nm_icon;
 static int nm_on;
 static long relay_seen;          /* TickCount of the last relay login, 0 = none */
 
+/* The background sshd writes its title status to this file (one line,
+   empty when there is nothing to say, and at quit); a terminal under it
+   shows the text in its window titles. */
+#define STATUS_FILE "SevenTTY sshd status"
+
+#ifndef SSHD_DAEMON
+
+static char ext_status[48];      /* the background sshd's status, "" = none */
+static long ext_next;            /* TickCount of the next look at the file */
+static long ext_len = -1;        /* the file as last read: length, */
+static unsigned long ext_mdat;   /* modification date */
+static unsigned long ext_read_at;  /* and when it was read (GetDateTime) */
+
+/* once a second while a background sshd is installed: its status file,
+   read again only when it changed.  "" when no daemon runs, so one that
+   quit or crashed leaves no stale "relay connected" behind. */
+static void ext_status_poll(void)
+{
+	long now = TickCount(), len, n;
+	unsigned long mdat;
+	char buf[sizeof(ext_status)];
+	if (now - ext_next < 0) return;
+	ext_next = now + 60;
+	if (!daemon_wait || sshd_daemon_present() != 2 || !pref_info(STATUS_FILE, &len, &mdat))
+	{
+		ext_status[0] = 0;
+		ext_len = -1;
+		return;
+	}
+	/* the date counts whole seconds: a read in the second of the last
+	   write may have come before it, so read again then */
+	if (len == ext_len && mdat == ext_mdat && ext_read_at > mdat) return;
+	GetDateTime(&ext_read_at);
+	ext_len = len;
+	ext_mdat = mdat;
+	n = len > 0 ? read_file(STATUS_FILE, buf, sizeof(buf) - 1) : 0;
+	if (n < 0) n = 0;
+	buf[n] = 0;
+	for (n = 0; buf[n]; n++)
+		if ((unsigned char)buf[n] < ' ') { buf[n] = 0; break; }
+	strcpy(ext_status, buf);
+}
+
+/* every window's title again, with the current status */
+static void titles_refresh(void)
+{
+	int i;
+	for (i = 0; i < MAX_WINDOWS; i++)
+		if (windows[i].in_use && windows[i].win && windows[i].num_sessions > 0)
+		{
+			int sid = windows[i].session_ids[windows[i].active_session_idx];
+			set_window_title(windows[i].win, sessions[sid].tab_label, strlen(sessions[sid].tab_label));
+		}
+}
+
+#endif /* !SSHD_DAEMON */
+
 static void status_poll(void)
 {
 	char now_status[48];
@@ -2442,19 +2520,20 @@ static void status_poll(void)
 	else if (SB.on)
 		snprintf(now_status, sizeof(now_status), "handing over to a newer copy");
 	else now_status[0] = 0;
+#ifndef SSHD_DAEMON
+	/* nothing of its own: the background sshd's, while it runs */
+	ext_status_poll();
+	if (!now_status[0]) strcpy(now_status, ext_status);
+#endif
 	if (strcmp(now_status, title_status) != 0)
 	{
 		strcpy(title_status, now_status);
-#ifndef SSHD_DAEMON
-		{
-			int i;
-			for (i = 0; i < MAX_WINDOWS; i++)
-				if (windows[i].in_use && windows[i].win && windows[i].num_sessions > 0)
-				{
-					int sid = windows[i].session_ids[windows[i].active_session_idx];
-					set_window_title(windows[i].win, sessions[sid].tab_label, strlen(sessions[sid].tab_label));
-				}
-		}
+#ifdef SSHD_DAEMON
+		/* no windows here: the terminal reads it (ext_status_poll) */
+		if (write_file(STATUS_FILE, title_status, (long)strlen(title_status), 'TEXT') != 0)
+			sshd_log("could not write the status file");
+#else
+		titles_refresh();
 #endif
 	}
 
@@ -3245,6 +3324,7 @@ void sshd_mac_init(void)
 		if (write_file(DAEMON_MARK_FILE, mark, sizeof(mark) - 1, 'TEXT') != 0)
 			sshd_log("could not write the daemon marker file");
 	}
+	write_file(STATUS_FILE, "", 0, 'TEXT');   /* nothing left from a crash */
 #endif
 	if (!files_owned())
 	{
@@ -3295,6 +3375,9 @@ void sshd_mac_shutdown(void)
 	if (A.n) { act_append(); A.n = 0; }
 	if (nm_on) { NMRemove(&nm); nm_on = 0; }
 	if (pool_samples > 0) save_seed_owned();
+#ifdef SSHD_DAEMON
+	write_file(STATUS_FILE, "", 0, 'TEXT');   /* the terminal's titles lose the suffix */
+#endif
 }
 
 /* ------------------------------------------------------------------ */
