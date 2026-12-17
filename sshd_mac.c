@@ -1242,7 +1242,7 @@ static void act_flush(void)
 		act_today(day);
 		act_print_day(A.tab, day, ACT_SHOW, 0);
 		{
-			char sum[ACT_WIDTH], line[ACT_WIDTH + 32];
+			char sum[ACT_WIDTH], line[ACT_WIDTH + 48];
 			act_summary(day, 0, 0, sum, sizeof(sum));
 			snprintf(line, sizeof(line), "\033[36m--- today so far: %s ---\033[0m\r\n", sum[0] ? sum : "nothing yet");
 			shell_write(A.tab, line);
@@ -2162,7 +2162,7 @@ void sshd_mac_local_key(int idx)
 	if (strcmp(day, away_day) != 0) { strcpy(away_day, day); away_since_tod = 0; }
 	if (A_remote_seen)
 	{
-		char sum[ACT_WIDTH], line[ACT_WIDTH + 64];
+		char sum[ACT_WIDTH], line[ACT_WIDTH + 96];
 		if (sessions[idx].shell_line_len != 0 || sessions[idx].worker_mode != WORKER_NONE) return;
 		group_flush();
 		act_flush();
