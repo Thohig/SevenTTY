@@ -95,8 +95,8 @@ other unknown form prints the usage (exit status 2).
 |---|---|
 | `sshd status` | State and port, the running copy and its build date, user, password, keys, autostart, hw, startup item, last run, host key fingerprint, relay, errors |
 | `sshd password <pw>` / `sshd password -` | Set the password, or turn off password login (refused while no key is installed) |
-| `sshd user <name>` | User name (default `mac`). Applies to the next login |
-| `sshd port <n>` | Port (default 22). Used from the next launch of SevenTTYd, or after `sshd handover` |
+| `sshd user <name> -f` | User name (default `mac`): 1 to 31 letters, digits, `.`, `_` or `-`. Applies to the next login. Without `-f` it only says what would change |
+| `sshd port <n> -f` | Port (default 22). Used from the next launch of SevenTTYd, or after `sshd handover`. Without `-f` it only says what would change |
 | `sshd addkey ssh-ed25519 AAAA… [comment]` | Authorize a key (at most 8) |
 | `sshd keys` / `sshd delkey <n> [-f]` | List and remove keys. The last key is not removed while no password is set; through the relay it also needs `-f` |
 | `sshd autostart on\|off` | Start the server when SevenTTYd launches |
@@ -125,9 +125,12 @@ Nothing at the Mac can change a setting: every change goes through ssh. So:
 - `sshd autostart off`, `sshd startitem off` and `sshd quit` work, but print
   a warning: after them, only a launch of SevenTTYd (open it in the Finder,
   or restart with autostart and the startup item on) starts sshd again.
-- `sshd user` and `sshd port` have no guard. A mistyped user name locks out
-  the next login; a new port needs `ssh -p` from the next launch on. Check
-  `sshd status` before you log out.
+- `sshd user` and `sshd port` change nothing without `-f`: they print
+  what would change (the new `user@`, or `ssh -p` from the next launch
+  on) and end with exit status 1. A user name with other characters than
+  letters, digits, `.`, `_` and `-`, or longer than 31, is refused. The
+  same value as now gives `sshd: user unchanged` or `sshd: port
+  unchanged`. Check `sshd status` before you log out.
 
 If you are locked out anyway, see "Recovery at the Mac".
 

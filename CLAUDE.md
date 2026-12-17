@@ -248,8 +248,10 @@ name), `sshd-core/README.md` (how to run the host tests), Monocypher in
   is set (through the relay it also needs `-f`, since the relay takes no
   password). `sshd autostart off`, `sshd startitem off` and `sshd quit`
   warn that nothing at the Mac can start sshd again except a launch of
-  SevenTTYd (`warn_no_way_back`). `sshd port` and `sshd user` have no
-  guard.
+  SevenTTYd (`warn_no_way_back`). `sshd user` and `sshd port` change
+  nothing without `-f` (they print what would change, status 1); a user
+  name must be 1 to 31 letters, digits, `.`, `_` or `-`; the same value
+  as now gives `unchanged`.
 - `sshd handover [s]` (updates over ssh; only from the current login):
   after logout the old copy stops its server but keeps running
   (`standby_begin`). The new copy, whose bind of port 22 needed retries
@@ -364,9 +366,16 @@ connect failed), `shell_idle()` calls `nc_finish()` on the main thread, so
 ### Shell
 
 `shell_execute()` splits a line into lists; `shell_execute_one()`
-dispatches a command via a long if/else chain (not a function table).
-Each command is `static void cmd_foo(int idx, int argc, char* argv[])`
-where `idx` is the session index.
+hands a command to `shell_dispatch()`, which looks it up in one
+alphabetical table, `shell_cmds[]` (name, function, `CF_` flags). The
+flags say how `glob_prepare()` treats wildcards (`CF_RAW` none, `CF_EACH`
+once per match, `CF_HEADER` with `==> name <==`, `CF_RM` `*` alone only
+with `-f`, `CF_DEST` several matches need a folder last) and hide a name
+from tab completion (`CF_HIDDEN`); completion lists the table in its
+order. Adding a command is one table line, kept in alphabetical order. Each
+command is `static void cmd_foo(int idx, int argc, char* argv[])` where
+`idx` is the session index; a command that needs other arguments gets a
+small wrapper (`cmd_exit`, `cmd_quit`, `cmd_restart`, ...).
 
 Output goes through `vt_write(idx, str)` (Mac Roman, null-terminated),
 `vt_write_n` and `vt_print_long(idx, num)`: Mac Roman is converted to UTF-8

@@ -2914,8 +2914,8 @@ static void usage(int idx)
 	         "       sshd handover [s]       after logout stop the server and let a newer copy\r\n"
 	         "                               take over; take it back if none does in s (120)\r\n"
 	         "       sshd password <pw>      set login password (\"sshd password -\" disables)\r\n"
-	         "       sshd user <name>        set login user name (default: mac)\r\n"
-	         "       sshd port <n>           set TCP port (default: 22)\r\n"
+	         "       sshd user <name> -f     set login user name (default: mac)\r\n"
+	         "       sshd port <n> -f        set TCP port (default: 22)\r\n"
 	         "       sshd addkey ssh-ed25519 AAAA... [comment]\r\n"
 	         "       sshd keys | delkey <n> [-f]  list / remove authorized keys\r\n"
 	         "       sshd autostart on|off   start the server when SevenTTYd launches\r\n"
@@ -3049,14 +3049,44 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 	}
 	else if (strcmp(sub, "user") == 0 && argc > 2)
 	{
-		strncpy(cfg.user, argv[2], sizeof(cfg.user) - 1); cfg.user[sizeof(cfg.user) - 1] = 0;
+		/* no terminal at the Mac can set it back: a typo locks everyone
+		   out, so the name is checked and the change needs -f */
+		const char* u = argv[2];
+		size_t n = strlen(u);
+		char line[96];
+		if (n == 0 || n >= sizeof(cfg.user) || strspn(u, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != n)
+		{
+			fail(idx, "sshd: a user name is 1 to 31 letters, digits, '.', '_' or '-'\r\n");
+			return;
+		}
+		if (strcmp(u, cfg.user) == 0) { out(idx, "sshd: user unchanged\r\n"); return; }
+		if (!(argc > 3 && strcmp(argv[3], "-f") == 0))
+		{
+			snprintf(line, sizeof(line), "sshd: every later login must then use '%s@'.\r\n", u);
+			out(idx, line);
+			fail(idx, "      'sshd user NAME -f' to change it\r\n");
+			return;
+		}
+		strcpy(cfg.user, u);
 		save_config();
-		out(idx, "sshd: user set\r\n");
+		snprintf(line, sizeof(line), "sshd: user set; log in as %s from now on\r\n", cfg.user);
+		out(idx, line);
 	}
 	else if (strcmp(sub, "port") == 0 && argc > 2)
 	{
 		int p = atoi(argv[2]);
+		char line[112];
 		if (p <= 0 || p > 65535) { fail(idx, "sshd: bad port\r\n"); return; }
+		if (p == cfg.port) { out(idx, "sshd: port unchanged\r\n"); return; }
+		/* the next launch listens there only: a port that is taken or
+		   blocked leaves no way in except the relay */
+		if (!(argc > 3 && strcmp(argv[3], "-f") == 0))
+		{
+			snprintf(line, sizeof(line), "sshd: from the next launch sshd listens on port %d only ('ssh -p %d').\r\n", p, p);
+			out(idx, line);
+			fail(idx, "      'sshd port N -f' to change it\r\n");
+			return;
+		}
 		cfg.port = (unsigned short)p;
 		save_config();
 		out(idx, S.running ? "sshd: port saved; used from the next launch of SevenTTYd or after sshd handover\r\n" : "sshd: port saved\r\n");

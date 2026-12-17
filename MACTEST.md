@@ -462,9 +462,23 @@ login slot.
 5. [ ] `ssh mac 'sshd quit'` (a direct login): `sshd: SevenTTYd quits when
        this ssh connection closes` and the warning; after logout `ps` at
        the Mac no longer lists it [at the Mac: open it again].
-6. [ ] `ssh mac 'sshd port 22'`: `sshd: port saved; used from the next
-       launch of SevenTTYd or after sshd handover`.
-7. [ ] Put the password and keys back as they were.
+6. [ ] `ssh mac 'sshd port 2222'`: `sshd: from the next launch sshd
+       listens on port 2222 only ('ssh -p 2222').` and `'sshd port N -f'
+       to change it`, status 1; `sshd status` still says port 22.
+       `ssh mac 'sshd port 22'`: `sshd: port unchanged`, status 0.
+7. [ ] `ssh mac 'sshd port 2222 -f; sshd port 22 -f'`: `sshd: port saved;
+       used from the next launch of SevenTTYd or after sshd handover`
+       twice; `sshd status` says port 22.
+8. [ ] `ssh mac 'sshd user test'`: `sshd: every later login must then use
+       'test@'.` and `'sshd user NAME -f' to change it`, status 1.
+       `ssh mac 'sshd user ro@t -f'` and a name of 32 characters: refused
+       with `sshd: a user name is 1 to 31 letters, digits, '.', '_' or
+       '-'`, status 1. `ssh mac 'sshd user mac'`: `sshd: user unchanged`.
+       `sshd status` still shows user `mac`.
+9. [ ] `ssh mac 'sshd user test -f; sshd user mac -f'`: `sshd: user set;
+       log in as test from now on`, then the same with `mac`; a login as
+       `mac` works.
+10. [ ] Put the password and keys back as they were.
 
 ## M4: handover, startup item, migration and notes
 
@@ -521,7 +535,7 @@ copies of the settings and the host key.
        SevenTTYd.
 5. [ ] [at the Mac] Restart: only SevenTTYd starts, and a login works.
 6. [ ] If the old settings had an `exec-headless` line: after any change
-       that saves the settings (`sshd user mac`), the line is gone.
+       that saves the settings (`sshd autostart on`), the line is gone.
 7. [ ] [at the Mac] Open the old SevenTTY by hand while SevenTTYd serves:
        SevenTTYd sends it no quit (no new `asked ... old SevenTTY` line);
        the old SevenTTY cannot bind port 22 and does not take the server.
