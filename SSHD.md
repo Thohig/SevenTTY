@@ -146,6 +146,45 @@ Testing programs:
 A program that hangs without calling `WaitNextEvent` freezes the whole Mac,
 ssh included. There is no `kill`.
 
+## Updating and recovery
+
+Keep a copy that is known to work on every Mac, named `SevenTTY-good`, and
+never overwrite it. Install new builds under another name, such as
+`SevenTTY-test` (`unbin` overwrites nothing: remove an old test copy first, or
+use a new name). Update in one exec, so that the new copy's 30 s of bind
+retries cover the handover:
+
+```bash
+ssh mac@<address> 'unbin - SevenTTY-test' < build-ppc/SevenTTY.bin
+ssh mac@<address> 'sshd handover; open SevenTTY-test'
+```
+
+The old copy stops its server when you log out; the new copy binds port 22
+and then asks the old one to quit. While another copy runs, a new copy leaves
+the Startup Items alias on the old one until it has served one login (or
+listened for 10 minutes): `sshd status` shows `startup item: on (older copy
+until a login here)`. So a build that never comes up is not started at the
+next boot. Log in once (`ssh mac@<address> true`) to move the alias.
+
+If sshd does not come back:
+
+1. Wait 2–3 minutes. If no new copy took over within 120 s, the old copy
+   takes port 22 and the startup item back.
+2. If commands over ssh fail but an interactive login works: `ssh -t
+   mac@<address>`, then `open SevenTTY-good`, `sshd handover` and log out.
+   A build can also be fetched from a web server on your side with `wget` and
+   unpacked with `unbin` in the Mac's shell.
+3. If only the relay answers: the same through the relay. Hardware writes are
+   refused there, but `open` and `sshd handover` work.
+4. If the Mac hangs or crashes at boot (someone must be at the Mac): restart
+   with Shift held down (no extensions, no Startup Items), remove the alias
+   from Startup Items, open `SevenTTY-good`, run `sshd startitem on` and look
+   at `lastrun`.
+5. If the settings are damaged: put back a copy of `SevenTTY sshd`,
+   `SevenTTY sshd host key` and `SevenTTY random seed` from the Preferences
+   folder (keep one before risky updates). Without the host key file, a new
+   key needs `sshd seed` at the Mac.
+
 ## Relay
 
 A Mac behind a router cannot be reached from outside. With `sshd relay`,

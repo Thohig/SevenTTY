@@ -66,8 +66,11 @@ Build outputs: `SevenTTY.bin` (MacBinary), `SevenTTY.dsk` (HFS disk image), `Sev
 ### Install over ssh (this fork)
 
 A running SevenTTY with sshd can take a new copy over ssh:
-`ssh mac 'unbin - SevenTTY-new' < build-ppc/SevenTTY.bin`, then `open` it;
-`sshd handover` lets the new copy take over port 22 (see below).
+`ssh mac 'unbin - SevenTTY-test' < build-ppc/SevenTTY.bin`, then
+`ssh mac 'sshd handover; open SevenTTY-test'` in one exec, so the new copy's
+30 s of bind retries cover the handover (see below). `SevenTTY-good` on each
+Mac is never overwritten; SSHD.md, "Updating and recovery", has the order of
+steps when sshd does not come back.
 
 A setup block appended to the application's data fork (`sshd_mac.c`,
 "setup block") installs a key and settings on first launch.
@@ -174,6 +177,10 @@ Do NOT modify files inside these submodule directories.
   quit once it is reachable (relay link up if one is on). If nobody takes
   over within s (120) the old copy quits the others and restarts its server
   and startup item (`handover_poll`, called first in `sshd_mac_idle`).
+  A copy launched while another copy runs (`other_copies(0)` in
+  `sshd_mac_init`) does not repoint the startup item at launch
+  (`S.alias_pending`): `alias_poll()` does it after the first authenticated
+  login, or after 10 minutes of listening.
 - On screen: `actk(kind, ...)` / `act_add()` queue timestamped lines (any
   thread) and `act_flush()` appends them to `Preferences:SevenTTY activity`
   (text, `YYYY-MM-DD HH:MM:SS K* text`, trimmed at launch) and writes them,

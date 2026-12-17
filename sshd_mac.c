@@ -517,6 +517,9 @@ static struct
 	int act_shell;          /* a shell login is open: log its logout */
 	int act_quiet;          /* this exec was "sshd note": no line of its own */
 	int took_over;          /* port 22 was busy at start: an older copy handed over */
+	int listening;          /* port bound, the listener loop runs */
+	long listen_since;      /* TickCount when the port was bound */
+	int alias_pending;      /* launched beside another copy: startup item not yet moved */
 } S = {
 	.tid = kNoThreadID,
 	.listener = kOTInvalidEndpointRef,
@@ -1620,6 +1623,8 @@ static pascal void* server_thread(void* arg)
 	}
 	OTSetNonBlocking(S.listener);
 	S.last_error[0] = 0;
+	S.listening = 1;
+	S.listen_since = TickCount();
 	sshd_log("listening on port %u", (unsigned)cfg.port);
 	actk(K_INFO, "sshd listening on port %u%s", (unsigned)cfg.port, RELAY_ACTIVE ? ", connecting to the relay" : "");
 	R.state = RELAY_ACTIVE ? R_IDLE : R_OFF;
@@ -1748,6 +1753,7 @@ out:
 	snprintf(R.status, sizeof(R.status), "server stopped");
 	close_ep(&S.listener);
 	sshd_log("server thread exits");
+	S.listening = 0;
 	S.running = 0;
 	return NULL;
 }
@@ -2320,11 +2326,36 @@ static void handover_poll(void)
 	server_start();
 }
 
+/* A copy launched while another copy runs (an update: "sshd handover;
+   open SevenTTY-test") leaves the startup item on the old copy until it
+   has shown that it works: one authenticated login, or ALIAS_PROBATION
+   ticks of listening.  If it never binds the port, the alias stays on
+   the copy that is known to work. */
+#define ALIAS_PROBATION (10L * 60 * 60)
+
+static void alias_poll(void)
+{
+	OSErr e;
+	if (!S.alias_pending || !S.running || !S.listening) return;
+	if (!(S.conn && sshd_is_authenticated(S.conn)) &&
+	    TickCount() - S.listen_since < ALIAS_PROBATION) return;
+	S.alias_pending = 0;
+	if (!startitem_exists()) return;   /* removed meanwhile */
+	e = startitem_create();
+	if (e != noErr) sshd_log("could not update the startup item (%d)", (int)e);
+	else
+	{
+		sshd_log("startup item now points at this copy");
+		actk(K_INFO, "startup item now points at this copy");
+	}
+}
+
 void sshd_mac_idle(void)
 {
 	int idx;
 
 	handover_poll();
+	alias_poll();
 	if (G.count && TickCount() - G.last > GROUP_GAP) group_flush();
 	act_flush();
 	status_poll();
@@ -2760,11 +2791,20 @@ void sshd_mac_init(void)
 	log_trim();
 	act_trim();
 	if (apply_setup()) hello_sid = active_session_global();
-	/* a new version (SevenTTY-NNN) takes over the startup item */
+	/* a new version (SevenTTY-NNN) takes over the startup item; while
+	   another copy runs, only after it has served a login (alias_poll) */
 	if (startitem_exists())
 	{
-		OSErr e = startitem_create();
-		if (e != noErr) sshd_log("could not update the startup item (%d)", (int)e);
+		if (other_copies(0) > 0)
+		{
+			S.alias_pending = 1;
+			sshd_log("another copy runs: the startup item moves here after the first login");
+		}
+		else
+		{
+			OSErr e = startitem_create();
+			if (e != noErr) sshd_log("could not update the startup item (%d)", (int)e);
+		}
 	}
 	sshd_log("--- SevenTTY launched (sshd built %s %s), autostart %s",
 	         __DATE__, __TIME__, cfg.autostart ? "on" : "off");
@@ -2818,7 +2858,8 @@ static void print_status(int idx)
 	snprintf(line, sizeof(line), "  user: %s   password: %s   keys: %d   autostart: %s   hw: %s\r\n",
 	         cfg.user, cfg.have_pw ? "set" : "none", cfg.nkeys, cfg.autostart ? "on" : "off", cfg.hw ? "on" : "off");
 	out(idx, line);
-	snprintf(line, sizeof(line), "  startup item: %s   last run: %s\r\n", startitem_exists() ? "on" : "off",
+	snprintf(line, sizeof(line), "  startup item: %s   last run: %s\r\n",
+	         !startitem_exists() ? "off" : S.alias_pending ? "on (older copy until a login here)" : "on",
 	         runlog_prev_state() == 0 ? "quit normally" : runlog_prev_state() == 3 ? "no log" :
 	         runlog_prev_state() == 4 ? "old copy was running" : "CRASHED ('lastrun')");
 	out(idx, line);
@@ -3020,6 +3061,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		if (argc > 2 && strcmp(argv[2], "on") == 0)
 		{
 			OSErr e = startitem_create();
+			S.alias_pending = 0;
 			if (e != noErr) { char m[80]; snprintf(m, sizeof(m), "sshd: could not create the startup item (%d)\r\n", (int)e); fail(idx, m); return; }
 			out(idx, "sshd: alias '" STARTITEM_NAME "' in Startup Items points at this copy\r\n");
 			if (!cfg.autostart) out(idx, "sshd: note: autostart is off ('sshd autostart on')\r\n");
@@ -3027,6 +3069,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		else if (argc > 2 && strcmp(argv[2], "off") == 0)
 		{
 			if (startitem_spec(&spec) == noErr) FSpDelete(&spec);
+			S.alias_pending = 0;
 			out(idx, "sshd: startup item removed\r\n");
 		}
 		else out(idx, startitem_exists() ? "sshd: startup item on\r\n" : "sshd: startup item off\r\n");
