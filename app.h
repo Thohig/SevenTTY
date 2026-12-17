@@ -302,6 +302,8 @@ int new_window(void);
 void close_window(int wid);
 /* while sshd runs: hide the last window instead of quitting (1 = hidden) */
 int hide_window_of_session(int session_idx);
+/* 1 = the last window is hidden: SevenTTY only runs for its sshd */
+int app_window_hidden(void);
 
 // connection (operates on a session)
 int ssh_connect(int session_idx);

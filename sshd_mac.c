@@ -2672,6 +2672,47 @@ static void standby_begin(long secs)
 	SB.quit_at = 0;
 }
 
+#define AE_HAS_SERVER 'yild'   /* event class DAEMON_CREATOR: "I have port 22" */
+
+#ifndef SSHD_DAEMON
+
+/* A background sshd has the server: stand by no longer and leave the
+   port, the files and the startup item to it.  A SevenTTY that only ran
+   for its server (the last window hidden) quits; one with a window
+   stays, as a terminal and ssh client. */
+static void yield_to_daemon(const char* how)
+{
+	SB.on = 0;
+	daemon_wait = 1;
+	daemon_absent_since = 0;
+	sshd_log("handover: %s; not taking it back", how);
+	runlog_line("sshd handover: %s", how);
+	actk(K_INFO, "handover: %s", how);
+	if (app_window_hidden())
+	{
+		sshd_log("handover: no window is shown, SevenTTY quits");
+		exit_requested = 1;
+	}
+}
+
+/* The daemon sends this once it has taken port 22 over and is reachable
+   (terminals_yield).  Handling it also tells the daemon that this is a
+   terminal that knows about it: an older one, which has no handler, is
+   asked to quit instead (only at the daemon's first launch). */
+static pascal OSErr ae_has_server(const AppleEvent* ev, AppleEvent* reply, long refcon)
+{
+	(void)ev; (void)reply; (void)refcon;
+	if (SB.on && !S.running) yield_to_daemon("the background sshd took over");
+	else
+	{
+		daemon_wait = 1;           /* daemon_poll stops a server of ours */
+		daemon_absent_since = 0;
+	}
+	return noErr;
+}
+
+#endif /* !SSHD_DAEMON */
+
 static void handover_poll(void)
 {
 	long now = TickCount();
@@ -2694,20 +2735,17 @@ static void handover_poll(void)
 	if (!SB.on) return;
 	if (S.running) { SB.on = 0; return; }   /* "sshd start" typed meanwhile */
 	if (now - SB.until < 0) return;
-	if (!SB.quit_at && !daemon_self() && sshd_daemon_present() == 2)
+#ifndef SSHD_DAEMON
+	if (!SB.quit_at && sshd_daemon_present() == 2)
 	{
 		/* a background sshd took over: it keeps the server, the settings
 		   and the startup item.  daemon_poll notices if it goes away.
 		   Only its marker left (it quit or died) is no reason to stay
 		   down: then the server is taken back below. */
-		SB.on = 0;
-		daemon_wait = 1;
-		daemon_absent_since = 0;
-		sshd_log("handover: the background sshd has the server; not taking it back");
-		runlog_line("sshd handover: the background sshd has the server");
-		actk(K_INFO, "handover: the background sshd has the server");
+		yield_to_daemon("the background sshd has the server");
 		return;
 	}
+#endif
 	if (!SB.quit_at)
 	{
 		int n = other_copies(1);
@@ -3337,6 +3375,14 @@ void sshd_mac_init(void)
 	}
 
 	load_config();
+#ifndef SSHD_DAEMON
+	{
+		/* a background sshd that took over port 22 says so (terminals_yield) */
+		static AEEventHandlerUPP has_server_upp;
+		if (!has_server_upp) has_server_upp = NewAEEventHandlerUPP(ae_has_server);
+		AEInstallEventHandler(DAEMON_CREATOR, AE_HAS_SERVER, has_server_upp, 0, false);
+	}
+#endif
 #ifdef SSHD_DAEMON
 	S.bind_tries = BIND_TRIES_DAEMON;
 	boot_t0 = TickCount();

@@ -1391,6 +1391,11 @@ int hide_window_of_session(int session_idx)
 	return hide_last_window(window_for_session(session_idx));
 }
 
+int app_window_hidden(void)
+{
+	return hidden_win != NULL && find_window_context(hidden_win) != NULL;
+}
+
 static void show_hidden_window(void)
 {
 	WindowPtr w = hidden_win;
