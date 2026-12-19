@@ -1056,6 +1056,7 @@ static void serve_connection(void)
 	S.stdin_eof = 0;
 	S.has_pty = S.cols = S.rows = 0;
 	S.ended = 0;
+	S.act_quiet = 0;   /* "sshd note" in an earlier login must not hide this one's exec */
 	{
 		/* with the password off, "password" is not even offered */
 		sshd_callbacks cb = cbs;

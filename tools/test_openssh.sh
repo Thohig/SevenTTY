@@ -92,5 +92,21 @@ wait "$CUT" 2>/dev/null || true
 out=$($SSH $KEY mac@127.0.0.1 after) || fail "login after an aborted transfer"
 [ "$out" = "you ran: after" ] || fail "after: $out"
 
+# 7. one session per connection: the connection ends with its session, so
+#    with ControlMaster each command gets a login of its own, with its own
+#    output and exit status, and never the session before it
+CM="-o ControlMaster=auto -o ControlPath=$T/cm -o ControlPersist=30"
+out=$($SSH $KEY $CM mac@127.0.0.1 'first one') || fail "ControlMaster, first command"
+[ "$out" = "you ran: first one" ] || fail "ControlMaster, first output: $out"
+out=$($SSH $KEY $CM mac@127.0.0.1 'second one') || fail "ControlMaster, second command"
+[ "$out" = "you ran: second one" ] || fail "ControlMaster, second output: $out"
+set +e
+$SSH $KEY $CM mac@127.0.0.1 big > big2.out
+st=$?
+set -e
+[ $st -eq 7 ] || fail "ControlMaster: exit status $st, 7 expected"
+cmp -s big.out big2.out || fail "ControlMaster: big output wrong"
+$SSH $KEY $CM -O exit mac@127.0.0.1 2>/dev/null || true
+
 kill -0 "$PID" 2>/dev/null || fail "the server died"
-echo "openssh: host key, key and password logins, refusals, exec, 300 KB out, 4 MB in (also rekeying), abort ok"
+echo "openssh: host key, key and password logins, refusals, exec, 300 KB out, 4 MB in (also rekeying), abort, ControlMaster ok"

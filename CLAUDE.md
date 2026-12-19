@@ -329,6 +329,12 @@ for MACTEST.md (`tools/ftp_test_server.py`).
   22, not a port OT picks. Unknown lines are ignored. `user` lines are
   not checked with `cfg_user_ok()`, so a name an older version saved
   keeps working; `sshd user` checks new names with it.
+- One session per connection: when the client closes its channel
+  (`MSG_CHANNEL_CLOSE`) the engine closes the connection. The platform
+  keeps its per-login state (`S.session_idx`, `stdin_eof`, `has_pty`) per
+  connection and has no other sign that a channel ended, so a second
+  channel (ssh `ControlMaster`) would have been joined to the old session.
+  `tools/test_openssh.sh` runs commands through a ControlMaster.
 - Rekeying: between our KEXINIT and our NEWKEYS the engine holds channel
   output (`kex_hold`) and sends it in `kex_resume`.
 - Output to the client: everything a session prints goes through
@@ -431,6 +437,14 @@ yield), so `sshd_mac_idle()` leaves the keys alone, and polls
 `sshd_mac_getkey()` with `YieldToAnyThread()` only. A lone Esc from the
 client never reaches a prompt (the decoder waits for an escape sequence):
 over ssh only Ctrl-C cancels.
+
+Exit status: `st_watch()` reads what a command prints ("cmd: ..." is 1,
+"usage: ..." is 2), unless the command calls `shell_set_status()`. A
+command that prints a file's contents calls `st_data(idx, 1)` after it has
+opened the file (cat, head, tail, strings, rot13, nl, rev, fold, cut), so
+the file's lines are not judged; `shell_dispatch()` turns it off again.
+wget and ftp set 1 when their worker starts and 0 when the transfer is
+complete.
 
 Variables: `expand_vars()` replaces `$?` (status of the last command) and
 `$membuf.<name>.phys|log|size` before each command of a line or chain runs

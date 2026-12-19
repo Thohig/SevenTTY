@@ -93,13 +93,22 @@ int np_http_redirect(const char* loc, const char* host, unsigned port,
 		return add(out, max, &o, "http:", 5) && add(out, max, &o, loc, n) ? 0 : -1;
 	if (strncmp(loc, "http://", 7) == 0 || strncmp(loc, "https://", 8) == 0)
 		return add(out, max, &o, loc, n) ? 0 : -1;
+	/* another scheme (ftp:, mailto:) is no relative path: refused */
+	for (k = 0; k < n && (isalnum((unsigned char)loc[k]) || loc[k] == '+' || loc[k] == '-' || loc[k] == '.'); k++) ;
+	if (k > 0 && k < n && loc[k] == ':') return -1;
 	k = snprintf(hp, sizeof(hp), "http://%s:%u", host, port);
 	if (k < 0 || k >= (int)sizeof(hp) || !add(out, max, &o, hp, k)) return -1;
 	if (loc[0] != '/')
 	{
-		/* relative: the folder of the current path */
-		const char* slash = strrchr(path, '/');
-		if (slash) { if (!add(out, max, &o, path, (int)(slash - path) + 1)) return -1; }
+		/* relative: the folder of the current path, without its query
+		   ("/dir/get?file=a/b" is in /dir/) */
+		int plen = 0, last = -1;
+		while (path[plen] && path[plen] != '?' && path[plen] != '#')
+		{
+			if (path[plen] == '/') last = plen;
+			plen++;
+		}
+		if (last >= 0) { if (!add(out, max, &o, path, last + 1)) return -1; }
 		else if (!add(out, max, &o, "/", 1)) return -1;
 	}
 	return add(out, max, &o, loc, n) ? 0 : -1;

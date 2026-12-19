@@ -497,11 +497,13 @@ void nc_inline_disconnect(int session_idx)
 		if (s->endpoint != kOTInvalidEndpointRef)
 			OTCancelSynchronousCalls(s->endpoint, kOTCanceledErr);
 
-		/* give thread a few chances to notice EXIT and clean up,
-		   but don't block for seconds waiting */
+		/* let the thread notice EXIT and close its endpoint: after the
+		   cancel it still runs OTUnbind and OTCloseProvider, which take
+		   more than a few yields.  Bounded like session_teardown's wait
+		   (2 s); disposing it earlier would leak the endpoint. */
 		{
-			int tries;
-			for (tries = 0; tries < 5 && s->thread_state != DONE; tries++)
+			long t0 = TickCount();
+			while (s->thread_state != DONE && TickCount() - t0 < 120)
 				YieldToAnyThread();
 		}
 	}

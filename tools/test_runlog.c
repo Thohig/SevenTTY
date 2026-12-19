@@ -45,5 +45,12 @@ int main(void)
 	      "10:00:00 t=1 === launch SevenTTY-008 (built x)\r10:00:02 t=3 === quit SevenTTY-007\r"
 	      "10:05:00 t=9 === quit SevenTTY-008\r",
 	      0, "normally");
+	/* a long run: the launch line is not in the tail that was read */
+	check("no launch line, quit",
+	      "10:00:01 t=2 BEGIN #0 ssh: ls\r10:00:01 t=3 END #0 status 0\r10:05:00 t=9 === quit SevenTTYd\r",
+	      0, "normally");
+	check("no launch line, crash",
+	      "10:00:01 t=2 BEGIN #0 ssh: ls\r10:00:01 t=3 END #0 status 0\r10:00:02 t=4 BEGIN #0 ssh: poke\r",
+	      2, "poke");
 	return fails != 0;
 }

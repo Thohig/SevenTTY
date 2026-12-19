@@ -273,6 +273,11 @@ Argon2 timing, on the slowest G3 and on a G4:
        working.
 2. [ ] `ssh mac true` twice right after each other (a quick reconnect):
        both work.
+3. [ ] One session per connection: `ssh -o ControlMaster=auto -o
+       ControlPath=/tmp/cm-%C -o ControlPersist=60 mac 'echo a'`, then the
+       same line with `echo b` and with `ls nosuch; echo $?`: each prints
+       its own output and status (the third 1), each is a login of its
+       own in `sshd activity`, and none hangs.
 
 ### M1.4 removed commands
 
@@ -349,6 +354,20 @@ In `ssh -t mac`:
 7. [ ] `xxd -r` on a hex dump with 30 bytes per line (`xxd -p` on the
        host) writes the right bytes (`cmp`); on a file whose name is 31
        characters and ends in `.bin` it refuses and leaves the file.
+8. [ ] Exit status. `echo "usage: x" > u.txt; cat u.txt; echo $?` prints
+       0, and so does `echo usage: x; echo $?`. `ls > nofolder/x; echo
+       $?` prints 1 and makes no file. `ssh mac 'wget
+       http://192.0.2.10/nosuch'; echo $?` (a 404) and `ssh mac 'wget
+       http://192.0.2.1/x'; echo $?` (nobody answers) print 1; a complete
+       wget prints 0. `ssh mac 'echo "don'"'"'t" $?'` prints `don't 0`.
+9. [ ] A Unix text file (LF only, from wget): `cat` shows its lines one
+       under the other. `cat "Sys` + Tab completes to `cat "System
+       Folder:` with no backslash. After more than 32 commands, Up stops
+       at the 32nd line back and does not show newer ones again.
+       `mkdir sub; ln -s u.txt sub/link; ls sub` shows `link`.
+10. [ ] `nc 192.0.2.1 9` and Ctrl-C while it says `Connecting...`: the
+       prompt is back within about 2 s, `free` before and after differs
+       by a few KB at most, and a second `nc` to a listening host works.
 
 ### M1.6 nc
 

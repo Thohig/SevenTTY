@@ -37,7 +37,10 @@ for f in "$@"; do
 		status=2
 		continue
 	fi
-	found=$(LC_ALL=C tr '\000' '\n' < "$f" | LC_ALL=C grep -a -o -E '/(Users|home)/[^/]+/[[:print:]]*' | LC_ALL=C grep -v '^/Users/Shared/' | sort -u)
+	# /Users/Shared/ is masked first: a string may hold it and a home
+	# path after it (a compiler command line), and the match below runs
+	# to the end of the string
+	found=$(LC_ALL=C tr '\000' '\n' < "$f" | LC_ALL=C sed 's#/Users/Shared/#/Users-Shared/#g' | LC_ALL=C grep -a -o -E '/(Users|home)/[^/]+/[[:print:]]*' | sort -u)
 	if [ -s "$pats" ] && [ -n "$found" ]; then
 		found=$(printf '%s\n' "$found" | LC_ALL=C grep -v -F -f "$pats")
 	fi

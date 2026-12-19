@@ -23,8 +23,15 @@ const() {
   echo $((expr))
 }
 
+# the size tool's second line: text, data, bss.  The pipeline's status is
+# awk's, so a failed or changed size tool shows only in what it printed.
 set -- $("$SIZE" "$XCOFF" | awk 'NR == 2 { print $1, $2, $3 }')
+case "$#:$1$2$3" in
+  3:*[!0-9]*|[!3]:*)
+    echo "mem_report: no sizes from $SIZE $XCOFF" >&2; exit 2 ;;
+esac
 text=$1 data=$2 bss=$3
+if [ "$text" -eq 0 ]; then echo "mem_report: $XCOFF has no code" >&2; exit 2; fi
 min=$(const DAEMON_MINIMUM_PARTITION)
 pref=$(const DAEMON_PREFERRED_PARTITION)
 worker=$(const THREAD_STACK_WORKER)

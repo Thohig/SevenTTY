@@ -58,6 +58,12 @@ static void test_http(void)
 	CHECK(np_http_redirect("/next\r\nX", "example.org", 80, "/a/b.html", out, sizeof(out)) == 0 && strcmp(out, "http://example.org:80/next") == 0);
 	CHECK(np_http_redirect("c.html", "h", 8080, "/a/b.html", out, sizeof(out)) == 0 && strcmp(out, "http://h:8080/a/c.html") == 0);
 	CHECK(np_http_redirect("c.html", "h", 80, "", out, sizeof(out)) == 0 && strcmp(out, "http://h:80/c.html") == 0);
+	/* the query of the current path is no folder */
+	CHECK(np_http_redirect("other.bin", "h", 80, "/dir/get?file=a/b", out, sizeof(out)) == 0 && strcmp(out, "http://h:80/dir/other.bin") == 0);
+	/* another scheme is refused, not taken as a relative path */
+	CHECK(np_http_redirect("ftp://x/y", "h", 80, "/dir/a", out, sizeof(out)) == -1);
+	CHECK(np_http_redirect("mailto:a@b", "h", 80, "/dir/a", out, sizeof(out)) == -1);
+	CHECK(np_http_redirect("a/b:c", "h", 80, "/dir/a", out, sizeof(out)) == 0 && strcmp(out, "http://h:80/dir/a/b:c") == 0);
 	CHECK(np_http_redirect("//other/x ", "h", 80, "/", out, sizeof(out)) == 0 && strcmp(out, "http://other/x") == 0);
 	CHECK(np_http_redirect("http://z/y", "h", 80, "/", out, sizeof(out)) == 0 && strcmp(out, "http://z/y") == 0);
 	CHECK(np_http_redirect("https://z/y", "h", 80, "/", out, sizeof(out)) == 0 && strcmp(out, "https://z/y") == 0);

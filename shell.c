@@ -149,6 +149,7 @@ static struct
 	char cmd[32];
 	char line[48];
 	int line_len, line_done;
+	int data;           /* what is printed now is a file's contents */
 } st[MAX_SESSIONS];
 
 static void st_judge(int idx)
@@ -167,7 +168,7 @@ static void st_judge(int idx)
 static void st_watch(int idx, const char* p, size_t len)
 {
 	size_t i;
-	if (idx < 0 || idx >= MAX_SESSIONS || !st[idx].cmd[0]) return;
+	if (idx < 0 || idx >= MAX_SESSIONS || !st[idx].cmd[0] || st[idx].data) return;
 	for (i = 0; i < len; i++)
 	{
 		char c = p[i];
@@ -183,10 +184,23 @@ static void st_watch(int idx, const char* p, size_t len)
 	}
 }
 
+/* cat, head, cut...: from here on the command prints a file's contents,
+   which must not be read as its own messages (a text file may well hold
+   a line "usage: ..." or "cat: ...").  shell_dispatch() ends it. */
+static void st_data(int idx, int on)
+{
+	if (idx < 0 || idx >= MAX_SESSIONS) return;
+	if (on && !st[idx].line_done && st[idx].line_len > 0) st_judge(idx);
+	st[idx].data = on;
+	st[idx].line_len = 0;
+	st[idx].line_done = 0;
+}
+
 static void st_begin(int idx, const char* cmd)
 {
 	st[idx].prev = shell_get_status(idx);
 	st[idx].status = 0;
+	st[idx].data = 0;
 	st[idx].line_len = 0;
 	st[idx].line_done = 0;
 	copy_cstr_trunc(st[idx].cmd, sizeof(st[idx].cmd), cmd);
@@ -1350,9 +1364,11 @@ static void cmd_cat(int idx, int argc, char* argv[])
 		vt_write(idx, "cat: cannot open file\r\n");
 		return;
 	}
+	st_data(idx, 1);   /* file contents from here on */
 
 	char buf[512];
 	long count;
+	int prev_cr = 0;
 
 	while (1)
 	{
@@ -1361,16 +1377,20 @@ static void cmd_cat(int idx, int argc, char* argv[])
 
 		if (count > 0)
 		{
-			/* convert \r to \r\n for terminal display */
+			/* CR, LF and CR LF each end a line (CR LF may be split
+			   between two reads) */
 			long i;
 			for (i = 0; i < count; i++)
 			{
 				if (buf[i] == '\r')
 					vt_write(idx, "\r\n");
 				else if (buf[i] == '\n')
-					; /* skip bare LF (CR already handled) */
+				{
+					if (!prev_cr) vt_write(idx, "\r\n");
+				}
 				else
 					vt_char(idx, buf[i]);
+				prev_cr = buf[i] == '\r';
 			}
 		}
 
@@ -2194,6 +2214,7 @@ static void cmd_echo(int idx, int argc, char* argv[])
 		vt_write(idx, argv[i]);
 	}
 	vt_write(idx, "\r\n");
+	shell_set_status(idx, 0);   /* its output is never an error message */
 }
 
 static void cmd_clear(int idx, int argc, char* argv[])
@@ -3571,6 +3592,7 @@ static void cmd_rot13(int idx, int argc, char** argv)
 		vt_write(idx, "rot13: cannot open file\r\n");
 		return;
 	}
+	st_data(idx, 1);   /* file contents from here on */
 
 	while (1)
 	{
@@ -3843,6 +3865,7 @@ static void cmd_head(int idx, int argc, char** argv)
 		vt_write(idx, "head: cannot open file\r\n");
 		return;
 	}
+	st_data(idx, 1);   /* file contents from here on */
 
 	while (cur_line < num_lines)
 	{
@@ -3927,6 +3950,7 @@ static void cmd_tail(int idx, int argc, char** argv)
 		vt_write(idx, "tail: cannot open file\r\n");
 		return;
 	}
+	st_data(idx, 1);   /* file contents from here on */
 
 	/* first pass: record line-start offsets in a ring buffer */
 	offsets[0] = 0; /* file starts at a line */
@@ -4183,6 +4207,7 @@ static void cmd_strings(int idx, int argc, char** argv)
 		vt_write(idx, "strings: cannot open file\r\n");
 		return;
 	}
+	st_data(idx, 1);   /* file contents from here on */
 
 	while (1)
 	{
@@ -4626,6 +4651,7 @@ static void cmd_nl(int idx, int argc, char** argv)
 		vt_write(idx, "nl: cannot open file\r\n");
 		return;
 	}
+	st_data(idx, 1);   /* file contents from here on */
 
 	while (1)
 	{
@@ -4860,6 +4886,7 @@ static void cmd_rev(int idx, int argc, char** argv)
 		vt_write(idx, "rev: cannot open file\r\n");
 		return;
 	}
+	st_data(idx, 1);   /* file contents from here on */
 
 	while (1)
 	{
@@ -5109,6 +5136,7 @@ static void cmd_fold(int idx, int argc, char** argv)
 		vt_write(idx, "fold: cannot open file\r\n");
 		return;
 	}
+	st_data(idx, 1);   /* file contents from here on */
 
 	while (1)
 	{
@@ -5476,6 +5504,7 @@ static void cmd_cut(int idx, int argc, char** argv)
 		vt_write(idx, "cut: cannot open file\r\n");
 		return;
 	}
+	st_data(idx, 1);   /* file contents from here on */
 
 	while (1)
 	{
@@ -6372,8 +6401,11 @@ retry_redirect:
 			download_ok = 0;
 
 		vt_write(idx, "\r\n");
-		dl_report(idx, "wget", dl_finish(&out_spec, local_name, download_ok), &out_spec,
-		          local_name, total_written, download_ok);
+		{
+			int named = dl_finish(&out_spec, local_name, download_ok);
+			dl_report(idx, "wget", named, &out_spec, local_name, total_written, download_ok);
+			if (s->in_use && download_ok && named == 0) shell_set_status(idx, 0);
+		}
 
 		if (download_elapsed_ticks > 0)
 		{
@@ -6907,7 +6939,13 @@ static int ftp_download_buf(int idx, EndpointRef ctrl_ep,
 	if (download_ok)
 	{
 		code = ftp_command(idx, ctrl_ep, NULL, resp, sizeof(resp));
-		/* 226 = ok, but don't fail the download over missing reply */
+		/* 226 = ok, and a missing reply does not fail the download; a
+		   refusal (426 aborted, 451, 552 no space...) does */
+		if (code >= 400)
+		{
+			printf_s(idx, "ftp: the server reports a failed transfer (%d)\r\n", code);
+			download_ok = 0;
+		}
 	}
 
 	/* close file */
@@ -6962,8 +7000,11 @@ static int ftp_download_buf(int idx, EndpointRef ctrl_ep,
 	if (download_ok && content_length >= 0 && total_written < content_length)
 		download_ok = 0;
 
-	dl_report(idx, "ftp", dl_finish(&out_spec, local_name, download_ok), &out_spec,
-	          local_name, total_written, download_ok);
+	{
+		int named = dl_finish(&out_spec, local_name, download_ok);
+		dl_report(idx, "ftp", named, &out_spec, local_name, total_written, download_ok);
+		if (named != 0) download_ok = 0;
+	}
 
 	if (download_elapsed_ticks > 0)
 	{
@@ -7121,6 +7162,11 @@ upload_done:
 	if (upload_ok)
 	{
 		code = ftp_command(idx, ctrl_ep, NULL, resp, sizeof(resp));
+		if (code >= 400)
+		{
+			printf_s(idx, "ftp: the server reports a failed transfer (%d)\r\n", code);
+			upload_ok = 0;
+		}
 	}
 
 	if (upload_ok)
@@ -7292,7 +7338,7 @@ static void ftp_wget_download(int idx, const char* url, int no_progress)
 	vt_write(idx, "ok.\r\n");
 
 	/* download */
-	ftp_download(idx, ctrl_ep, path, no_progress);
+	if (ftp_download(idx, ctrl_ep, path, no_progress) && s->in_use) shell_set_status(idx, 0);
 
 	/* logout */
 	ftp_command(idx, ctrl_ep, "QUIT", resp, sizeof(resp));
@@ -7308,7 +7354,11 @@ static void* ftp_worker_thread(void* arg)
 	EndpointRef ctrl_ep = kOTInvalidEndpointRef;
 	char resp[512];
 	int code;
+	int ok = 0;
 	char pass[256];
+
+	/* failed until the transfer is done (see wget_worker_thread) */
+	shell_set_status(idx, 1);
 
 	copy_cstr_trunc(pass, sizeof(pass), s->ftp_password);
 
@@ -7344,7 +7394,7 @@ static void* ftp_worker_thread(void* arg)
 	if (s->ftp_direction == 0)
 	{
 		/* get */
-		ftp_download(idx, ctrl_ep, s->ftp_remote_path, s->ftp_no_progress);
+		ok = ftp_download(idx, ctrl_ep, s->ftp_remote_path, s->ftp_no_progress);
 	}
 	else if (s->ftp_direction == 1)
 	{
@@ -7354,7 +7404,7 @@ static void* ftp_worker_thread(void* arg)
 			/* glob upload: enumerate matching files */
 			CInfoPBRec pb;
 			Str255 name;
-			int upload_count = 0;
+			int upload_count = 0, upload_failed = 0;
 
 			memset(&pb, 0, sizeof(pb));
 			pb.hFileInfo.ioNamePtr = name;
@@ -7408,29 +7458,33 @@ static void* ftp_worker_thread(void* arg)
 					fsize = pb.hFileInfo.ioFlLgLen; /* data fork size */
 
 					printf_s(idx, "\r\n--- %s ---\r\n", name_c);
-					ftp_upload(idx, ctrl_ep, remote_full, &fspec,
-					           fsize, s->ftp_no_progress);
-					upload_count++;
+					if (ftp_upload(idx, ctrl_ep, remote_full, &fspec,
+					               fsize, s->ftp_no_progress))
+						upload_count++;
+					else upload_failed++;
 				}
 
 				pb.hFileInfo.ioFDirIndex++;
 			}
 
 			printf_s(idx, "\r\n%d file(s) uploaded\r\n", upload_count);
+			if (upload_failed) printf_s(idx, "ftp: %d file(s) not uploaded\r\n", upload_failed);
+			ok = upload_count > 0 && upload_failed == 0;
 		}
 		else
 		{
 			/* single file upload */
-			ftp_upload(idx, ctrl_ep, s->ftp_remote_path,
-			           &s->ftp_local_spec, s->ftp_local_file_size,
-			           s->ftp_no_progress);
+			ok = ftp_upload(idx, ctrl_ep, s->ftp_remote_path,
+			                &s->ftp_local_spec, s->ftp_local_file_size,
+			                s->ftp_no_progress);
 		}
 	}
 	else if (s->ftp_direction == 2)
 	{
 		/* ls */
-		ftp_list(idx, ctrl_ep, s->ftp_remote_path);
+		ok = ftp_list(idx, ctrl_ep, s->ftp_remote_path);
 	}
+	if (ok && s->in_use) shell_set_status(idx, 0);
 
 ftp_worker_cleanup:
 	ftp_command(idx, ctrl_ep, "QUIT", resp, sizeof(resp));
@@ -7769,6 +7823,11 @@ static void* wget_worker_thread(void* arg)
 {
 	int idx = (int)(long)arg;
 	struct session* s = &sessions[idx];
+
+	/* failed until the file is saved: most failures print lines the
+	   status rule does not see ("Connecting to ... timed out", "HTTP
+	   404", ftp's own "ftp: ..." lines under wget) */
+	shell_set_status(idx, 1);
 
 	/* check for ftp:// URL */
 	if (strncmp(s->wget_url, "ftp://", 6) == 0)
@@ -8724,11 +8783,19 @@ static void* rx_worker_thread(void* arg)
 		if (err)
 		{
 			FSpDelete(&rxs.spec);
-			if (s->in_use) printf_s(idx, "rx: %s, nothing created\r\n", err);
+			if (s->in_use)
+			{
+				printf_s(idx, "rx: %s, nothing created\r\n", err);
+				shell_set_status(idx, 1);   /* also as "unbin -" */
+			}
 		}
 		else if (rxs.mode == RX_RAW)
 		{
-			if (s->in_use) printf_s(idx, "%.*s: %lu bytes\r\n", rxs.spec.name[0], (char*)rxs.spec.name + 1, rxs.bytes);
+			if (s->in_use)
+			{
+				printf_s(idx, "%.*s: %lu bytes\r\n", rxs.spec.name[0], (char*)rxs.spec.name + 1, rxs.bytes);
+				shell_set_status(idx, 0);   /* a file named like the command is no error */
+			}
 		}
 		else
 		{
@@ -11332,14 +11399,8 @@ static void cmd_ln(int idx, int argc, char** argv)
 
 	/* create the alias file */
 	{
-		struct session* s = &sessions[idx];
-		Str255 pname;
-		int len = strlen(link_path);
-		if (len > 31) len = 31;
-		pname[0] = len;
-		memcpy(pname + 1, link_path, len);
-
-		/* try to resolve link_path; if it doesn't exist, create in cwd */
+		/* resolve_path fills link_spec for a file that is not there yet,
+		   with its folder: "ln -s t sub/link" makes the alias in sub */
 		e = resolve_path(idx, link_path, &link_spec);
 		if (e == noErr)
 		{
@@ -11350,17 +11411,21 @@ static void cmd_ln(int idx, int argc, char** argv)
 			vt_write(idx, "\r\n");
 			return;
 		}
+		if (e != fnfErr)
+		{
+			DisposeHandle((Handle)alias);
+			vt_write(idx, "ln: bad alias path (no such folder, or a name over 31 characters)\r\n");
+			return;
+		}
 
 		/* create the file */
-		e = HCreate(s->shell_vRefNum, s->shell_dirID, pname, 'adrp', 'MACS');
+		e = FSpCreate(&link_spec, 'MACS', 'adrp', smSystemScript);
 		if (e != noErr)
 		{
 			DisposeHandle((Handle)alias);
 			vt_write(idx, "ln: cannot create file\r\n");
 			return;
 		}
-
-		e = FSMakeFSSpec(s->shell_vRefNum, s->shell_dirID, pname, &link_spec);
 	}
 
 	/* set kIsAlias flag */
@@ -11968,7 +12033,14 @@ static void shell_complete(int idx)
 
 		/* figure out how many escaped chars we'll insert */
 		char esc_buf[256];
-		int added = escape_and_append(esc_buf, 0,
+		int added;
+		if (in_quotes)
+		{
+			/* quoted words keep a backslash as it is: insert the name plain */
+			added = suf_len < (int)sizeof(esc_buf) - 1 ? suf_len : (int)sizeof(esc_buf) - 1;
+			memcpy(esc_buf, suffix, added);
+		}
+		else added = escape_and_append(esc_buf, 0,
 			(int)sizeof(esc_buf), suffix, suf_len);
 
 		int tail_len = len - cpos; /* chars after cursor */
@@ -12182,7 +12254,20 @@ static unsigned long rl_t0[MAX_SESSIONS];
 /* lines with a password are not written to disk */
 static const char* rl_text(const char* line)
 {
-	return strstr(line, "password") ? "(line with 'password', not logged)" : line;
+	const char* p;
+	const char* colon = NULL;
+	if (strstr(line, "password")) return "(line with 'password', not logged)";
+	/* "sshd seed <text>" is randomness for the host key */
+	for (p = line; *p == ' '; p++) ;
+	if (strncmp(p, "sshd seed", 9) == 0) return "sshd seed (text not logged)";
+	/* user:password@host, as in wget ftp://user:pw@host/file */
+	for (p = line; *p; p++)
+	{
+		if (*p == ' ') colon = NULL;
+		else if (*p == ':') colon = p;
+		else if (*p == '@' && colon) return "(line with a login in a URL, not logged)";
+	}
+	return line;
 }
 
 static void rl_begin(int idx, const char* line)
@@ -12706,6 +12791,7 @@ static void shell_execute_one(int idx, char* line)
 			else
 			{
 				vt_write(idx, "syntax error: missing filename after redirect\r\n");
+				shell_set_status(idx, 2);
 				return;
 			}
 			/* remove > and filename from argv */
@@ -12726,7 +12812,13 @@ static void shell_execute_one(int idx, char* line)
 	{
 		struct session* s = &sessions[idx];
 		s->redir_refnum = redir_open(idx, redir_file, redir_append);
-		if (s->redir_refnum == 0) return;
+		if (s->redir_refnum == 0)
+		{
+			/* redir_open said why; the command does not run */
+			glob_free(&gj);
+			shell_set_status(idx, 1);
+			return;
+		}
 		s->redir_quiet = 1;
 	}
 
@@ -12923,7 +13015,8 @@ static void shell_dispatch(int idx, int argc, char* argv[])
 	char* cmd = argv[0];
 	const struct shell_cmd* c = shell_cmd_find(cmd);
 
-	if (c) c->fn(idx, argc, argv);
+	st_data(idx, 0);
+	if (c) { c->fn(idx, argc, argv); st_data(idx, 0); }
 	else
 	{
 		/* try to resolve as application path */
@@ -13360,8 +13453,10 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 			s->shell_saved_len = s->shell_line_len;
 			next_pos = s->shell_history_count - 1;
 		}
-		else if (s->shell_history_pos > 0)
+		else if (s->shell_history_pos > 0 &&
+		         s->shell_history_pos > s->shell_history_count - SHELL_HISTORY_SIZE)
 		{
+			/* the ring keeps the last SHELL_HISTORY_SIZE lines only */
 			next_pos = s->shell_history_pos - 1;
 		}
 		else

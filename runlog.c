@@ -72,8 +72,13 @@ int runlog_analyze(const char* buf, long len, char* summary, int summary_max, lo
 		while (off < len && (buf[off] == '\r' || buf[off] == '\n')) off++;
 	}
 	*tail_start = start;
+	/* this run's name, from its launch line.  A long run's launch line is
+	   no longer in the part of the log we were given: then the name is
+	   not known, and any quit line counts as this run's */
 	line_at(buf, len, start, line, sizeof(line));
-	name_after(after_stamp(line), 10, app, sizeof(app));
+	if (strncmp(after_stamp(line), "=== launch", 10) == 0)
+		name_after(after_stamp(line), 10, app, sizeof(app));
+	else app[0] = 0;
 
 	for (i = 0; i < RL_TABS; i++) open[i] = -1;
 	for (off = start; off < len; )
@@ -90,7 +95,7 @@ int runlog_analyze(const char* buf, long len, char* summary, int summary_max, lo
 			   launch: only a quit without a name (older logs) or with
 			   this run's name ends this run */
 			name_after(t, 8, who, sizeof(who));
-			if (!who[0] || strcmp(who, app) == 0) quit_seen = 1;
+			if (!who[0] || !app[0] || strcmp(who, app) == 0) quit_seen = 1;
 		}
 		else if (strncmp(t, "BEGIN #", 7) == 0 || strncmp(t, "END #", 5) == 0)
 		{

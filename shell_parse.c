@@ -136,12 +136,14 @@ int sp_expand_vars(const char* in, char* out, int max, int status,
                    sp_var_fn lookup, void* ctx, char* bad, int badmax)
 {
 	int o = 0;
-	char q = 0;
+	char q = 0;   /* the quote we are inside, as sp_parse_args sees it */
 	while (*in)
 	{
 		char c = *in;
-		if (c == '\'') q = !q;
-		if (c == '$' && !q && (in[1] == '?' || strncmp(in + 1, "membuf.", 7) == 0))
+		/* an apostrophe inside "..." is text: echo "don't" $? */
+		if (!q && (c == '\'' || c == '"')) q = c;
+		else if (q == c) q = 0;
+		if (c == '$' && q != '\'' && (in[1] == '?' || strncmp(in + 1, "membuf.", 7) == 0))
 		{
 			char name[48], val[16];
 			int n = 0, k;

@@ -234,14 +234,24 @@ def wait_hello(port, timeout, known_hosts, bind="0.0.0.0"):
                         buf += chunk
                 except socket.timeout:
                     pass
+                except OSError as e:
+                    # a port scan or a reset connection does not end the wait
+                    print("ignored a connection from %s: %s" % (peer[0], e), file=sys.stderr)
+                    continue
                 line = buf.split(b"\r\n", 1)[0].decode("latin-1")
                 try:
                     ip, app, b64 = parse_hello(line)
                 except SetupError as e:
                     print("ignored a request from %s: %s" % (peer[0], e), file=sys.stderr)
-                    conn.sendall(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+                    try:
+                        conn.sendall(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+                    except OSError:
+                        pass
                     continue
-                conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n")
+                try:
+                    conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n")
+                except OSError:
+                    pass
             break
     finally:
         srv.close()
@@ -253,7 +263,13 @@ def wait_hello(port, timeout, known_hosts, bind="0.0.0.0"):
     print("fingerprint:  %s" % fingerprint(b64))
     print("Compare the fingerprint with the one SevenTTYd shows in a notification on the Mac;")
     print("the hello itself is not authenticated.")
-    if known_hosts:
+    if known_hosts and ip != peer[0]:
+        # the address in the hello is the sender's own claim: writing it
+        # would let anyone who reaches this port add a key for any host
+        print("not added to %s: the hello came from %s but names %s. After comparing the"
+              % (known_hosts, peer[0], ip), file=sys.stderr)
+        print("fingerprint, add the line yourself: <address> ssh-ed25519 %s" % b64, file=sys.stderr)
+    elif known_hosts:
         line = "%s ssh-ed25519 %s\n" % (ip, b64)
         with open(os.path.expanduser(known_hosts), "a") as f:
             f.write(line)
@@ -278,6 +294,9 @@ def cmd_add(a):
         raise SetupError("%s exists (use --force to replace it)" % a.output)
     fd = os.open(a.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
+        # --force on an existing file: the mode above applies only to a new one
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         f.write(out)
     print("wrote %s: %d key(s)%s%s%s" % (a.output, len(keys),
           ", autostart", ", startup item" if not a.no_startitem else "",

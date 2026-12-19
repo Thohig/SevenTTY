@@ -151,6 +151,10 @@ static void test_vars(void)
 {
 	char out[128], bad[48];
 	CHECK(sp_expand_vars("echo $?", out, sizeof(out), 3, fake_var, NULL, bad, sizeof(bad)) == 0 && strcmp(out, "echo 3") == 0);
+	/* quotes as sp_parse_args reads them: '...' keeps $?, an apostrophe inside "..." is text */
+	CHECK(sp_expand_vars("echo '$?' $?", out, sizeof(out), 3, fake_var, NULL, bad, sizeof(bad)) == 0 && strcmp(out, "echo '$?' 3") == 0);
+	CHECK(sp_expand_vars("echo \"don't\" $?", out, sizeof(out), 3, fake_var, NULL, bad, sizeof(bad)) == 0 && strcmp(out, "echo \"don't\" 3") == 0);
+	CHECK(sp_expand_vars("echo \"$?\" 'a\"b' $?", out, sizeof(out), 3, fake_var, NULL, bad, sizeof(bad)) == 0 && strcmp(out, "echo \"3\" 'a\"b' 3") == 0);
 	CHECK(sp_expand_vars("poke $membuf.buf1.log 1", out, sizeof(out), 0, fake_var, NULL, bad, sizeof(bad)) == 0 && strcmp(out, "poke 00ABC000 1") == 0);
 	CHECK(sp_expand_vars("x $membuf.buf1.", out, sizeof(out), 0, fake_var, NULL, bad, sizeof(bad)) == 0 && strcmp(out, "x 00ABC000.") == 0);
 	CHECK(sp_expand_vars("x $membuf.buf1.size$?", out, sizeof(out), 1, fake_var, NULL, bad, sizeof(bad)) == 0 && strcmp(out, "x 40961") == 0);

@@ -65,6 +65,9 @@ jobs:
           # a toolchain under /Users/Shared names no user
           printf 'code\000/Users/Shared/Retro68/gcc/newlib/libc/stdlib/dtoa.c\000' > shared.bin
           sh tools/check_host_paths.sh shared.bin
+          # ...but a home path after it in the same string is still found
+          printf 'code\000/Users/Shared/Retro68/x.c -I/Users/someone/src\000' > mixed.bin
+          if sh tools/check_host_paths.sh mixed.bin; then exit 1; fi
           if sh tools/check_host_paths.sh dirty.bin; then exit 1; fi
           if sh tools/check_host_paths.sh newlib.bin; then exit 1; fi
           sh tools/check_host_paths.sh --allow tools/host_paths_allow.txt newlib.bin

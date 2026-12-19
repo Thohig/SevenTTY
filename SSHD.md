@@ -44,7 +44,10 @@ SevenTTYd is installed and listens at <address>. Host key: SHA256:...
 Compare that fingerprint with the one `wait-hello` prints, since the hello
 itself is not authenticated. Click OK to dismiss the notification. Then
 `ssh mac@<address>` works with your key (OpenSSH 9.6 or newer). The
-notification only appears with `--hello`.
+notification only appears with `--hello`. `--known-hosts` writes the line
+only when the hello came from the address it names; otherwise `wait-hello`
+says so and prints the key, and you add the line yourself after the
+comparison.
 
 Options of `add`:
 
@@ -158,10 +161,16 @@ command with the status of the command before it (`ls nosuch; exit` gives
 to your ssh client. A login or command runs in the background and its
 output goes only to your ssh client. Ending it (`exit`, Ctrl-D, or a lost
 connection) ends its session; SevenTTYd and the server keep running.
+`wget` and `ftp` return 0 only when the transfer is complete; a redirect
+that cannot open its file (`ls > nofolder/x`) gives 1 and does not run the
+command. What `cat`, `head`, `cut` and the like print from a file never
+counts as an error message.
 
 There is one login at a time, also for single commands. A second client
 waits up to 5 s for the first to end and then gets `busy: another ssh login
-is open on this Mac (one at a time)`.
+is open on this Mac (one at a time)`. A connection carries one session
+and ends with it: with OpenSSH's `ControlMaster` every command still logs
+in anew, so it saves nothing here.
 
 Moving files (nothing is overwritten; an interrupted transfer is removed):
 

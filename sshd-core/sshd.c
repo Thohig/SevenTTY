@@ -693,6 +693,14 @@ static int handle_packet(sshd_conn *c, const uint8_t *p, size_t n, uint32_t seq)
 			send_packet(c, c->pay, w.len);
 		}
 		c->chan_open = 0;
+		/* One session per connection: when the client closes its channel
+		   the connection ends here, as it does when the TCP link drops.
+		   The platform has no other sign that the session is over, and a
+		   later channel on the same connection (ssh ControlMaster) would
+		   be joined to the old session and its pty, stdin EOF and exit
+		   state.  Our CLOSE above is still sent. */
+		logf_(c, "client closed the channel", NULL);
+		c->state = ST_CLOSED;
 		return 0;
 	case MSG_CHANNEL_SUCCESS: case MSG_CHANNEL_FAILURE:
 	case MSG_REQUEST_SUCCESS: case MSG_REQUEST_FAILURE:   /* answers to sshd_keepalive() */
