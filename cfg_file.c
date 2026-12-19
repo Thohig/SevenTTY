@@ -138,26 +138,6 @@ int cfg_parse_line(struct sshd_cfg* c, const char* line)
 		strncpy(c->setupid, line + 6, sizeof(c->setupid) - 1);
 		c->setupid[sizeof(c->setupid) - 1] = 0;
 	}
-	else if (strncmp(line, "relay ", 6) == 0 || strncmp(line, "relay-off ", 10) == 0)
-	{
-		/* "relay-off" keeps a relay that is turned off; older versions
-		   ignore that line, so they do not dial it */
-		char ipbuf[24], sec[72];
-		unsigned port;
-		int on = line[5] == ' ';
-		c->relay_on = on;
-		if (sscanf(line + (on ? 6 : 10), "%23s %u %71s", ipbuf, &port, sec) == 3 &&
-		    cfg_parse_ipv4(ipbuf, &c->relay_ip) && c->relay_ip != 0 && port > 0 && port < 65536)
-		{
-			c->relay_port = (unsigned short)port;
-			strcpy(c->relay_secret, sec);
-		}
-		else
-		{
-			c->relay_ip = 0;
-			return CFGL_BAD;
-		}
-	}
 	else if (strncmp(line, "key ", 4) == 0)
 	{
 		if (c->nkeys >= CFG_MAX_KEYS) return CFGL_BAD;
@@ -201,10 +181,6 @@ long cfg_format(const struct sshd_cfg* c, char* out, size_t n)
 	if (!put(out, n, &len, "log %d\r", c->log)) return -1;
 	if (c->seeded && !put(out, n, &len, "seeded 1\r")) return -1;
 	if (c->setupid[0] && !put(out, n, &len, "setup %s\r", c->setupid)) return -1;
-	if (c->relay_ip &&
-	    !put(out, n, &len, "%s %lu.%lu.%lu.%lu %u %s\r", c->relay_on ? "relay" : "relay-off",
-	         c->relay_ip >> 24, (c->relay_ip >> 16) & 255, (c->relay_ip >> 8) & 255,
-	         c->relay_ip & 255, (unsigned)c->relay_port, c->relay_secret)) return -1;
 	for (i = 0; i < c->nkeys; i++)
 	{
 		uint8_t blob[51]; char b64[80];

@@ -16,7 +16,6 @@
 #include "sshd-core/monocypher.h"
 #include "sshd-core/monocypher-ed25519.h"
 #include "sshd-core/pwhash.h"
-#include "relay_proto.h"
 #include "cfg_file.h"
 #include "net_parse.h"
 #include "shell_parse.h"
@@ -94,14 +93,6 @@ static void t_sha256(struct st* s)
 	sha256_final(&c, h);
 	ok = ok && same(h, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
 	report(s, ok, "SHA-256 (FIPS 180-2)");
-}
-
-static void t_hmac(struct st* s)
-{
-	uint8_t mac[32];
-	hmac_sha256((const uint8_t*)"Jefe", 4, (const uint8_t*)"what do ya want for nothing?", 28, mac);
-	report(s, same(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"),
-	       "HMAC-SHA-256, relay (RFC 4231)");
 }
 
 static void t_x25519(struct st* s)
@@ -203,17 +194,13 @@ static void t_cfg(struct st* s, void* work)
 	c->nkeys = 1;
 	memset(c->keys[0], 0xA5, 32);
 	strcpy(c->key_comment[0], "me@host");
-	c->relay_ip = 0xC0000201UL;
-	c->relay_port = 2300;
-	strcpy(c->relay_secret, "0123456789abcdef0123456789abcdef");
-	c->relay_on = 1;
 	if (cfg_format(c, a, CFG_TEXT_MAX) < 0) ok = 0;
 	memcpy(b, a, CFG_TEXT_MAX);
 	cfg_defaults(d);
 	for (line = strtok(b, "\r"); line; line = strtok(NULL, "\r"))
 		if (cfg_parse_line(d, line) == CFGL_BAD) ok = 0;
 	ok = ok && cfg_format(d, b, CFG_TEXT_MAX) >= 0 && strcmp(a, b) == 0;
-	ok = ok && d->port == 2022 && d->nkeys == 1 && d->keys[0][31] == 0xA5 && d->relay_ip == 0xC0000201UL;
+	ok = ok && d->port == 2022 && d->nkeys == 1 && d->keys[0][31] == 0xA5;
 	report(s, ok, "settings file round trip");
 }
 
@@ -241,7 +228,6 @@ int selftest_run(selftest_line_fn line, void* ctx, void* work)
 	s.fails = 0;
 	t_byte_order(&s);
 	t_sha256(&s);
-	t_hmac(&s);
 	t_x25519(&s);
 	t_ed25519(&s);
 	t_chacha_poly(&s);

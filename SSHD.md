@@ -9,7 +9,7 @@ testing classic Mac software from a modern computer.
 > **Home network or VPN only.** Never expose the Mac's port 22 to the internet.
 > The server is hardened and fuzzed (see "Security"), but it has had no
 > outside review, and Mac OS 9 has no memory protection. To reach a Mac from
-> elsewhere, use the relay (below), which keeps the Mac behind NAT.
+> elsewhere, use a VPN into the home network.
 
 The SSH server first came in SevenTTY, a terminal program. v1.2.0-sshd of
 that program was tested on Mac OS 9.2.1 under QEMU (mac99) and on a G4 with
@@ -95,29 +95,27 @@ other unknown form prints the usage (exit status 2).
 
 | Command | |
 |---|---|
-| `sshd status` | State and port, the running copy and its build date, user, password, keys, autostart, hw, startup item, last run, host key fingerprint, relay, errors |
+| `sshd status` | State and port, the running copy and its build date, user, password, keys, autostart, hw, startup item, last run, host key fingerprint, errors |
 | `sshd password <pw>` / `sshd password -` | Set the password, or turn off password login (refused while no key is installed) |
 | `sshd user <name> -f` | User name (default `mac`): 1 to 31 letters, digits, `.`, `_` or `-`. Applies to the next login. Without `-f` it only says what would change |
 | `sshd port <n> -f` | Port (default 22). Used from the next launch of SevenTTYd, or after `sshd handover`. Without `-f` it only says what would change |
 | `sshd addkey ssh-ed25519 AAAA… [comment]` | Authorize a key (at most 8) |
-| `sshd keys` / `sshd delkey <n> [-f]` | List and remove keys. The last key is not removed while no password is set; through the relay it also needs `-f` |
+| `sshd keys` / `sshd delkey <n>` | List and remove keys. The last key is not removed while no password is set |
 | `sshd autostart on\|off` | Start the server when SevenTTYd launches |
 | `sshd startitem [on\|off]` | Alias in Startup Items, so SevenTTYd starts at boot; without an argument, show it |
 | `sshd hw on\|off` | Allow hardware writes (`poke`, `membuf`, `pcicfg write`) over ssh. Reads are always allowed. See below |
 | `sshd seed <text>` | Mix extra randomness into the pool |
 | `sshd hostkey` | Print the public host key (for `known_hosts`) |
-| `sshd relay …` | See "Relay" |
 | `sshd handover [s]` | After logout, stop the server and let a newer copy take over; take it back if none does in s seconds (120, 10-3600) |
-| `sshd quit [-f]` | Quit SevenTTYd after logout; through the relay it needs `-f` |
+| `sshd quit` | Quit SevenTTYd after logout |
 | `sshd note [-ok\|-warn\|-fail] <text>` | A line of its own in the activity file, for scripts |
 | `sshd activity [summary] [YYYY-MM-DD]` | What sshd did that day (default today) |
 | `sshd log [on\|off]` | Show the end of the debug log, or turn it on or off (default on) |
-| `sshd selftest` | Known-answer tests of the crypto (SHA-256, HMAC, X25519, Ed25519, ChaCha20-Poly1305, Argon2id) and parsers as built for this Mac; prints free memory and how long a password check takes. Status 1 if a test fails |
+| `sshd selftest` | Known-answer tests of the crypto (SHA-256, X25519, Ed25519, ChaCha20-Poly1305, Argon2id) and parsers as built for this Mac; prints free memory and how long a password check takes. Status 1 if a test fails |
 
-`sshd hw on|off` works only in a direct login, never through the relay.
-Even with `hw on`, a write is allowed only from a private address
-(10/8, 127/8, 172.16/12, 192.168/16, 169.254/16) and never through the
-relay. The setting is kept after a restart.
+`sshd hw on|off` works only in the current login. Even with `hw on`, a
+write is allowed only from a private address (10/8, 127/8, 172.16/12,
+192.168/16, 169.254/16). The setting is kept after a restart.
 
 ### Commands that can lock you out
 
@@ -145,10 +143,7 @@ writes `SevenTTY sshd log` (debug log, emptied at launch above 64 KB),
 `SevenTTY activity` (a timestamped line per login and command, cut to the
 last 64 KB at launch above 128 KB) and `SevenTTY sshd run log` (`lastrun`).
 The names are those of the SevenTTY terminal, so a Mac that ran sshd in
-SevenTTY keeps its host key, password, keys and relay.
-
-While a relay login lasts, and 30 s after it, an icon blinks in the menu
-bar: the sign at the Mac that someone uses it from afar.
+SevenTTY keeps its host key, password and keys.
 
 ## Commands and scripts over ssh
 
@@ -239,7 +234,7 @@ ssh mac@<address> 'sshd handover; open SevenTTYd-test'
 
 The old copy stops its server when you log out. The new copy retries
 port 22 for 3 minutes while another copy runs, binds it and, once it is
-reachable (relay link up, if a relay is on), asks the old copy to quit. If
+reachable, asks the old copy to quit. If
 the new copy has not taken over within the handover time (120 s), the old
 copy asks it to quit and takes the server back, with its startup item.
 
@@ -261,9 +256,7 @@ If sshd does not come back:
 
 1. Wait 3–4 minutes. If no new copy took over in time, the old copy takes
    port 22 and the startup item back.
-2. If only the relay answers: the same through the relay. Hardware writes
-   are refused there, but `open` and `sshd handover` work.
-3. If nothing answers, someone has to go to the Mac: see below.
+2. If nothing answers, someone has to go to the Mac: see below.
 
 ## Recovery at the Mac
 
@@ -295,7 +288,7 @@ copy, log in and run `sshd startitem on` in the good one.
 autostart off) or are damaged: quit SevenTTYd, move `SevenTTY sshd` out of
 the Preferences folder, and install again with a new setup block (Getting
 started). Keep `SevenTTY sshd host key`: the host key stays the same, and
-no new `known_hosts` entry is needed. The password, relay and other
+no new `known_hosts` entry is needed. The password and other
 settings are gone with the file; set them again over ssh. A new setup block
 alone, without moving the settings, adds its keys and turns on autostart
 and the startup item (unless made with `--no-startitem`), but does not
@@ -338,8 +331,8 @@ What SevenTTYd does:
 
 - While a SevenTTY runs, it retries port 22 for 3 minutes. SevenTTY stops
   its server when you log out, and SevenTTYd binds the port.
-- It asks every running SevenTTY to quit once it is reachable (relay link
-  up, if a relay is on), so SevenTTY's handover wait does not take the
+- It asks every running SevenTTY to quit once it is reachable, so
+  SevenTTY's handover wait does not take the
   server back. It does so only if a SevenTTY ran when its server started,
   no other copy of SevenTTYd ran, and it found port 22 in use (not just
   TCP/IP still starting) before it could bind it. A SevenTTY that did not
@@ -350,7 +343,7 @@ What SevenTTYd does:
   `sshd status` shows `startup item: on (older copy until a login here)`;
   if the old alias comes back later, it shows a warning.
 - Everything carries over, as the files are the same: host key (no new
-  `known_hosts` entry on the client), password, keys, relay, seed and
+  `known_hosts` entry on the client), password, keys, seed and
   activity. An `exec-headless` line in the settings is ignored and dropped
   at the next save.
 
@@ -378,62 +371,11 @@ SevenTTYd 2.0.0 is SevenTTY without the terminal. Gone with it:
   `colors`; `wget` over https;
 - the activity tab, the window titles and the `[since ...]` line: the
   activity file and `sshd activity` keep everything;
-- sshd settings at the Mac: everything goes through ssh or a setup block.
-
-## Relay
-
-A Mac behind a router cannot be reached from outside. With `sshd relay`,
-SevenTTYd dials out to a small relay on a server you run and keeps that link
-open; when you connect to the relay, you are joined to the Mac.
-
-```
-you --ssh--> server (ProxyJump) --127.0.0.1:2201--> relay.py <--port 2300-- the Mac
-```
-
-- **End to end encryption.** ssh runs between your computer and the Mac; the
-  relay sees only ciphertext and holds no keys.
-- **Shared secret.** The Mac proves to the relay that it knows the secret
-  (HMAC-SHA256 of a random challenge); the secret never crosses the wire.
-- **Keys only.** Password login and hardware writes are always refused through
-  the relay.
-- **One Mac per relay.** A new link with the same secret replaces the old one.
-
-On the server (Python 3, no dependencies), open only the agent port (2300) to
-the internet:
-
-```bash
-python3 -I tools/relay.py --new-secret relay.secret
-python3 -I tools/relay.py --secret-file relay.secret      # e.g. as a systemd service
-```
-
-The client port listens on `127.0.0.1:2201`, so you reach it through the
-server's own sshd. In `~/.ssh/config`:
-
-```
-Host mac-relay
-    HostName 127.0.0.1
-    Port 2201
-    User mac
-    ProxyJump you@relay.example.org
-    HostKeyAlias mac
-```
-
-On the Mac, in a login over the LAN:
-
-```
-sshd relay <server IPv4> 2300 <secret>
-sshd status                       # relay: connected, waiting for a client
-```
-
-`HostKeyAlias` makes ssh check the Mac's own host key, so log in once over the
-LAN as `ssh -o HostKeyAlias=mac mac@<address>` to record it. Then
-`ssh mac-relay` works from anywhere. The setting is saved and the link comes
-back after a restart; on failure SevenTTYd retries after 5 s, doubling up to
-1 minute. `sshd relay off` pauses it (through the relay it needs `-f`, since
-you will not get back in until someone runs `sshd relay on` over the LAN),
-and `sshd relay forget` deletes the address and secret. IPv4 only, no DNS.
-A relay client that arrives during a direct login waits up to 15 s and is
-then dropped.
+- sshd settings at the Mac: everything goes through ssh or a setup block;
+- the relay (`sshd relay`, `tools/relay.py`), the outgoing link for a Mac
+  behind NAT, and its menu bar icon: use a VPN. An old `relay` line in the
+  settings is ignored and dropped at the next save, and `sshd relay` only
+  says that it is gone.
 
 ## Security
 

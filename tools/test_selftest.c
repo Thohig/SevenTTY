@@ -1,8 +1,8 @@
 /*
  * Runs selftest.c, the known-answer tests of "sshd selftest", on a host
  * (CI runs it on big-endian PowerPC too):
- *   cc -std=c99 -o test_selftest tools/test_selftest.c selftest.c relay_proto.c \
- *       cfg_file.c net_parse.c shell_parse.c sshd-core/sha256.c sshd-core/pwhash.c \
+ *   cc -std=c99 -o test_selftest tools/test_selftest.c selftest.c cfg_file.c \
+ *       net_parse.c shell_parse.c sshd-core/sha256.c sshd-core/pwhash.c \
  *       sshd-core/monocypher.c sshd-core/monocypher-ed25519.c
  */
 #include <stdio.h>

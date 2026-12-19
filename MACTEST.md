@@ -7,8 +7,7 @@ on, out of the repository. Report results by CPU class (G3, G4), not by
 machine. No test has been run yet.
 
 `mac` below stands for the Mac's ssh address (`mac@<address>`, or a host
-alias in `~/.ssh/config`); `<relay>` is the address you use to log in
-through the relay (SSHD.md, relay section); `<host>` is the computer you
+alias in `~/.ssh/config`); `<host>` is the computer you
 test from. The addresses in the examples are documentation addresses: use
 your own. `<Preferences>` is the path of the Mac's Preferences folder
 (for example `"Macintosh HD:System Folder:Preferences"`; `df` lists the
@@ -48,7 +47,6 @@ is not running), or use a new name.
 
 **Before a test.**
 - `ssh mac lastrun` reports a clean last run; note the output of `ssh mac free`.
-- A second way in works (LAN and relay, if a relay is set up).
 - Before any test that touches the settings: copy `SevenTTY sshd`,
   `SevenTTY sshd host key` and `SevenTTY random seed` from the Preferences
   folder into a folder `sshd-backup`.
@@ -179,8 +177,6 @@ On a Mac where SevenTTYd serves with a startup item:
        `ssh mac 'open SevenTTYd-test2'` without `sshd handover`. It cannot
        bind port 22; `sshd status` still names `SevenTTYd-test`, and the
        alias still points at it. Then `ssh mac 'quit SevenTTYd-test2'`.
-5. [ ] A full update with a relay set up: the relay is connected again
-       after the update (`sshd status` shows it).
 
 Note any of these: a handover timeout (the old copy takes the server back
 after 120 s), `out of memory (... largest block N)` in the password lines.
@@ -292,6 +288,12 @@ In `ssh -t mac`:
        `shasum -a 256` and `shasum -a 512` of the same file on the host;
        `crc32` still works.
 4. [ ] `clear` and `cls` clear the client's screen.
+5. [ ] `sshd relay` prints `sshd: the relay was removed; ssh to the Mac
+       directly`, status 1, and `sshd help` does not list it. With a
+       `relay 192.0.2.1 2300 <secret>` line added to the settings file
+       (back it up first), SevenTTYd starts as usual, `sshd status` shows
+       no relay, and after the next change (`sshd autostart on`) the line
+       is gone from the file.
 
 ### M1.5 wget and ftp
 
@@ -443,14 +445,13 @@ In `ssh -t mac` unless the step says otherwise.
 ## M3: hardware commands, trust rules and lock-out guards
 
 Install the build with the install line. Log in from a private address on
-the local network unless a step says relay. `hw` is off at the start
+the local network. `hw` is off at the start
 (`sshd status` shows `hw: off`).
 
 ### M3.1 hardware reads and writes
 
 1. [ ] `ssh mac 'membuf alloc -n t 64k'; echo $?`: `membuf: writes over
-       ssh are off; turn them on with 'sshd hw on' (not through the
-       relay)`, status 1.
+       ssh are off; turn them on with 'sshd hw on'`, status 1.
 2. [ ] Reads work with `hw` off: `ssh mac 'pcicfg list'` (on a PCI Mac)
        and `ssh mac lastrun`.
 3. [ ] `ssh mac 'sshd hw on'`: `sshd: hardware writes (poke/membuf/pcicfg
@@ -464,8 +465,6 @@ the local network unless a step says relay. `hw` is off at the start
        stay allowed)`; step 1 is refused again.
 7. [ ] `ssh mac 'sshd hw relay'`: `sshd: 'sshd hw relay' is no longer
        needed; hardware reads are always allowed`.
-
-Through the relay (needs M5): see M5.2.
 
 ### M3.2 lock-out guards
 
@@ -549,7 +548,7 @@ copies of the settings and the host key.
      asked 1 old SevenTTY copy to quit`; `sshd activity` has `handover:
      asked the old SevenTTY to quit`. The old SevenTTY has quit (`ps`).
 2. [ ] Same host key (no known_hosts warning); the password and the keys
-       work; the relay, if set up, is up.
+       work.
 3. [ ] If the old settings held a clear-text `password ` line (v1.2.0-sshd):
        the log has `password: old clear-text setting replaced by a hash
        (N ms, 256 KiB, 1 pass)`, and the settings file now has a `pwhash`
@@ -622,59 +621,9 @@ With the startup item on:
        window do not add up to more than about 3 minutes before a login
        works.
 
-## M5: the relay
+## M5: activity, logs and resources
 
-Set up a relay (`tools/relay.py`, SSHD.md, relay section) and `ssh mac
-'sshd relay <ip> <port> <secret>'`. Logins through the relay need a key.
-
-### M5.1 relay logins
-
-1. [ ] `sshd status` shows the relay and its state; `sshd activity` has
-       `relay connected (...), waiting for logins`.
-2. [ ] `ssh <relay>` works with the key; a password login through the
-       relay is refused.
-3. [ ] [at the Mac] The menu bar icon blinks during a relay login and for
-       about 30 s after it.
-4. [ ] `ssh <relay> true` five times: `sshd activity` shows them as one
-       `relay: ...` line once 10 s pass.
-5. [ ] A relay login while a direct login is open: it is dropped after
-       about 15 s; the direct login keeps working.
-6. [ ] `sshd relay off` over the LAN: `sshd: relay off (address and secret
-       kept: 'sshd relay on')`; `sshd relay on` connects again.
-
-### M5.2 trust rules through the relay
-
-1. [ ] `ssh <relay> 'sshd hw on'; echo $?`: `sshd: 'sshd hw' cannot be
-       changed through the relay`, status 1; `hw` is unchanged.
-2. [ ] With `hw` on (set over the LAN): `ssh <relay> 'membuf alloc -n t
-       64k'`: `membuf: writes only from the local network, never through
-       the relay`, status 1. Reads work (`ssh <relay> 'pcicfg list'`).
-       `sshd hw off` over the LAN afterwards.
-3. [ ] `ssh <relay> 'sshd relay off'`: refused with `sshd: you are logged
-       in through the relay: after logout you can only get back in on the
-       local network ('sshd relay on' there).  Add -f to do it anyway.`,
-       status 1.
-4. [ ] `ssh <relay> 'sshd quit'`: refused with `sshd: you are logged in
-       through the relay: once SevenTTYd quits, nobody can get back in
-       until it is opened at the Mac.  Add -f to do it anyway.`, status 1;
-       SevenTTYd keeps running.
-5. [ ] With a password set and one key: `ssh <relay> 'sshd delkey 1'`:
-       refused with `sshd: this is the last key, and the relay takes no
-       password: no relay login would work after this.  'sshd delkey N
-       -f' to remove it anyway`, status 1; `sshd keys` still lists the
-       key. Do not run it with `-f` unless you can add the key back over
-       the LAN.
-6. [ ] [at the Mac] `ssh <relay> 'sshd quit -f'`: `sshd: SevenTTYd quits
-       when this ssh connection closes` and the warning; after logout it
-       quits. Open it again at the Mac.
-7. [ ] An update through the relay: the install line with `<relay>`
-       instead of `mac` and `SevenTTYd-C` as the name. The old copy quits
-       only once C's relay link is up; `sshd activity` has `handover: took
-       over from the older copy`.
-
-## M6: activity, logs and resources
-
-### M6.1 activity
+### M5.1 activity
 
 1. [ ] `ssh mac 'sshd note -ok test'` adds a line; `ssh mac 'sshd
        activity'` prints today's lines with it and the logins above.
@@ -687,7 +636,7 @@ Set up a relay (`tools/relay.py`, SSHD.md, relay section) and `ssh mac
        is at most 64 KB, it starts with a whole line, and `sshd activity`
        prints today's lines without garbage.
 
-### M6.2 idle cost
+### M5.2 idle cost
 
 1. [ ] Time `ssh mac true` ten times with SevenTTYd idle: write it down.
 2. [ ] [at the Mac] Scroll a long document in SimpleText and copy a large
@@ -695,7 +644,7 @@ Set up a relay (`tools/relay.py`, SSHD.md, relay section) and `ssh mac
        visible difference.
 3. [ ] An interactive login feels quick (typing, `ls` of a large folder).
 
-### M6.3 partition
+### M5.3 partition
 
 With virtual memory off, then on, and no other login open (there is one
 login slot, and `free` shows SevenTTYd's own heap): (1) `ssh mac free`

@@ -24,7 +24,7 @@ if(SEVENTTY_STACK_REPORT)
 endif()
 
 add_application(SevenTTYd CREATOR "S7sd"
-  daemon_main.c daemon.r session.c nc.c shell.c act_file.c cfg_file.c keydecode.c shell_parse.c net_parse.c relay_proto.c setup_parse.c selftest.c
+  daemon_main.c daemon.r session.c nc.c shell.c act_file.c cfg_file.c keydecode.c shell_parse.c net_parse.c setup_parse.c selftest.c
   macbinary.c binhex.c rsrcfork.c runlog.c input.c lineprompt.c sshd_mac.c
   sshd-core/sshd.c sshd-core/pwhash.c sshd-core/sha256.c
   sshd-core/monocypher.c sshd-core/monocypher-ed25519.c)
@@ -32,7 +32,7 @@ set_target_properties(SevenTTYd PROPERTIES
   COMPILE_FLAGS "-ffunction-sections -mcpu=601 -O3 -Wall -Wextra -Wno-unused-parameter -Wformat-overflow=2 -Wformat-truncation=2 -Wstringop-overflow=4 -Wnull-dereference -Wduplicated-cond -Wlogical-op -Warray-bounds=2"
   LINK_FLAGS "-Wl,-gc-sections")
 # ThreadsLib: Thread Manager (server thread, workers). CursorDevicesGlue:
-# input.c (mouse, click, drag). Open Transport: listener, relay link, nc,
+# input.c (mouse, click, drag). Open Transport: listener, nc,
 # ftp, wget. AppleScriptLib, PCILib and NameRegistryLib are loaded at run
 # time by shell.c, not linked.
 target_link_libraries(SevenTTYd ThreadsLib CursorDevicesGlue OpenTransportAppPPC OpenTransportLib OpenTptInternetLib OpenTptInetPPC retrocrt)

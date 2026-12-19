@@ -64,8 +64,8 @@ void act_fmt_minutes(char* out, size_t n, long secs)
 void act_summarize(const char* buf, long len, const char* day, long since_tod,
                    char* out, size_t outn)
 {
-	int installs = 0, inst_fail = 0, tests = 0, test_fail = 0, logins = 0, cmds = 0, outages = 0, notes = 0;
-	long login_secs = 0, down_secs = 0, lost_at = -1;
+	int installs = 0, inst_fail = 0, tests = 0, test_fail = 0, logins = 0, cmds = 0, notes = 0;
+	long login_secs = 0;
 	long pos = 0, full;
 	char line[LINE_COPY];
 	char part[64];
@@ -89,9 +89,6 @@ void act_summarize(const char* buf, long len, const char* day, long since_tod,
 		else if (colon && strncmp(colon, ": logout after ", 15) == 0) login_secs += act_parse_duration(colon + 15);
 		else if (colon && strstr(colon, " commands (") && atoi(colon + 2) > 0) cmds += atoi(colon + 2);
 		else if (colon && strstr(colon, ", status ")) cmds++;
-		else if (strncmp(t, "relay lost", 10) == 0) { outages++; lost_at = act_tod(line + 11); }
-		else if (strncmp(t, "relay connected", 15) == 0 && lost_at >= 0)
-		{ down_secs += act_tod(line + 11) - lost_at; lost_at = -1; }
 	}
 
 	if (installs || inst_fail)
@@ -122,17 +119,6 @@ void act_summarize(const char* buf, long len, const char* day, long since_tod,
 	if (notes)
 	{
 		snprintf(part, sizeof(part), "%d note%s", notes, notes == 1 ? "" : "s");
-		act_join(out, outn, part);
-	}
-	if (outages)
-	{
-		char d[24];
-		if (lost_at >= 0) snprintf(part, sizeof(part), "relay down %d time%s, down now", outages, outages == 1 ? "" : "s");
-		else
-		{
-			act_fmt_minutes(d, sizeof(d), down_secs);
-			snprintf(part, sizeof(part), "relay down %d time%s (%s)", outages, outages == 1 ? "" : "s", d);
-		}
 		act_join(out, outn, part);
 	}
 }

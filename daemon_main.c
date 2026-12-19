@@ -1,6 +1,6 @@
 /*
  * SevenTTYd, the background-only sshd: main() and its event loop.  SIZE onlyBackground (daemon.r): no menu bar, no
- * windows, no dialogs.  It runs sshd, the relay link and the shell
+ * windows, no dialogs.  It runs sshd and the shell
  * sessions of ssh logins, none of which has a window.
  *
  * Only InitGraf: the Font, Window, Menu, TextEdit and Dialog Managers are
@@ -26,7 +26,7 @@
 #include "daemon.h"
 
 /* WaitNextEvent sleep in ticks with no client and no worker: the server
-   thread and the relay only move while this loop yields, so an idle
+   thread only moves while this loop yields, so an idle
    login waits up to this long for its first answer.  1 tick while a
    client is connected or a worker runs. */
 #define DAEMON_IDLE_SLEEP 8

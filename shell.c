@@ -9688,9 +9688,8 @@ static void cmd_rget(int idx, int argc, char* argv[])
 /* test bench: peek, poke, poll, sleep, ticks, regs, membuf, pcicfg   */
 /* ------------------------------------------------------------------ */
 
-/* Dangerous by nature. Reads are allowed everywhere, also over ssh and
-   through the relay; writes only after "sshd hw on" (in a direct
-   login) and from a private address, never through the relay
+/* Dangerous by nature. Reads are allowed everywhere, also over ssh;
+   writes only after "sshd hw on" and from a private address
    (sshd_mac.c).
    Every write, every config space access and every read outside RAM
    goes to the run log first, flushed to disk, so the last line before
@@ -9704,7 +9703,7 @@ static int hw_gate_rw(int idx, const char* cmd, int write)
 	return -1;
 }
 
-/* writes (poke, membuf, pcicfg write) never go through the relay */
+/* writes: poke, membuf, pcicfg write */
 static int hw_gate(int idx, const char* cmd) { return hw_gate_rw(idx, cmd, 1); }
 static int hw_gate_read(int idx, const char* cmd) { return hw_gate_rw(idx, cmd, 0); }
 
@@ -11463,7 +11462,7 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    gestalt [SEL ...]  Gestalt values",
 		"    rlist <f> [TYPE]   list resources",
 		"    rget <f> TYPE id   resource bytes (stdout or -o file)",
-		"  test bench (writes need 'sshd hw on', never via relay; numbers are hex):",
+		"  test bench (writes need 'sshd hw on', LAN only; numbers are hex):",
 		"    peek [-le] [-b|-h|-w] [-n N] <addr|name>   read",
 		"    poke [-le] [-b|-h|-w] <addr|name> <value>  write",
 		"    poll [-le] [-t ms] [-ne] <addr> <mask> <value>  wait for bits",

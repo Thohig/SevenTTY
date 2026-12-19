@@ -27,7 +27,9 @@ static void check_str(int line, const char* got, const char* want)
 }
 
 /* a sample file: CR line ends, as act_append writes them; two days, a
-   line of the day before, short and broken lines, a last line without CR */
+   line of the day before, short and broken lines, a last line without CR.
+   The relay lines are from older versions: summaries count no outages
+   now, and a login from "relay" is a login like any other */
 static const char* const sample_lines[] = {
 	"2026-11-30 23:59:58    192.0.2.7: login, shell",
 	"2026-11-30 23:59:59    192.0.2.7: logout after 1 h 3 min",
@@ -93,11 +95,11 @@ static const struct scase cases[] = {
 };
 
 static const char* const want[] = {
-	"2 installs (1 failed), 2 test rounds (1 failed), 3 shell logins (1 h 34 min), 11 commands, 1 note, relay down 2 times, down now",
-	"2 shell logins (1 h 30 min), 11 commands, relay down 2 times, down now",
-	"relay down 1 time, down now",
+	"2 installs (1 failed), 2 test rounds (1 failed), 3 shell logins (1 h 34 min), 11 commands, 1 note",
+	"2 shell logins (1 h 30 min), 11 commands",
 	"",
-	"2 installs, 2 shell logins (2 min), 1 command, relay down 1 time (40 s)",
+	"",
+	"2 installs, 2 shell logins (2 min), 1 command",
 	"2 installs, 2 shell logins (2 min)",
 	"1 shell login (1 h 3 min)",
 	"",

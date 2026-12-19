@@ -4,7 +4,7 @@ name: host tests
 # a short fuzz run, the password hash and every parser) with
 # AddressSanitizer, UndefinedBehaviorSanitizer and -Werror, and the
 # portable files compiled as C89; then the engine against the OpenSSH
-# client, the relay protocol against tools/relay.py and the setup block
+# client and the setup block
 # reader against tools/setup_block.py; all unit tests again as 32-bit
 # big-endian PowerPC binaries under qemu-user (the Mac's byte order);
 # clang's static analyzer on the portable files;
@@ -28,7 +28,7 @@ jobs:
       - name: Portable files as C89, engine warnings
         run: |
           for f in lineprompt.c act_file.c keydecode.c cfg_file.c shell_parse.c net_parse.c \
-                   relay_proto.c setup_parse.c; do
+                   setup_parse.c; do
             cc -std=c89 -pedantic -D_ISOC99_SOURCE -Wall -Wextra -Werror -c "$f" -o /dev/null
           done
           # includes Monocypher's headers, which use // comments
@@ -44,10 +44,6 @@ jobs:
         run: |
           ssh -V
           sh tools/test_openssh.sh bin/test_sshd
-      - name: Relay protocol against relay.py
-        run: |
-          python3 -I -m py_compile tools/relay.py
-          sh tools/test_relay.sh bin/test_relay
       - name: Setup block tool and reader
         # what setup_block.py writes, the Mac's reader reads
         run: python3 -I tools/test_setup_block.py bin/test_macbin_encode bin/test_macbinary bin/test_setup_parse
@@ -138,7 +134,7 @@ jobs:
         run: |
           clang --version | head -1
           for f in sshd-core/sshd.c sshd-core/pwhash.c sshd-core/sha256.c cfg_file.c keydecode.c \
-                   shell_parse.c net_parse.c relay_proto.c setup_parse.c selftest.c act_file.c lineprompt.c \
+                   shell_parse.c net_parse.c setup_parse.c selftest.c act_file.c lineprompt.c \
                    macbinary.c binhex.c rsrcfork.c; do
             clang --analyze -Xclang -analyzer-werror -o /dev/null "$f"
           done

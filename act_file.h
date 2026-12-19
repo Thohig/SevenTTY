@@ -35,7 +35,7 @@ void act_fmt_minutes(char* out, size_t n, long secs);
 
 /* What happened on day ("YYYY-MM-DD") from since_tod (seconds of the
    day) on, in len bytes of the file at buf: installs, test rounds,
-   shell logins, commands, notes, relay outages. out gets "" when there was nothing. Reading
+   shell logins, commands, notes. out gets "" when there was nothing. Reading
    stops at a NUL. */
 void act_summarize(const char* buf, long len, const char* day, long since_tod,
                    char* out, size_t outn);

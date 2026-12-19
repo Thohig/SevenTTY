@@ -126,16 +126,15 @@ static void test_lines(void)
 	parse_text(&c, "exec-headless 1\rfuture thing\r\r", &bad, &pw);
 	CHECK(bad == 0 && c.port == 22);
 
-	/* relay */
+	/* the relay lines of older versions are ignored, and dropped at the
+	   next save */
 	cfg_defaults(&c);
-	parse_text(&c, "relay 10.0.0.5 8001 s3cret\r", &bad, &pw);
-	CHECK(bad == 0 && c.relay_on && c.relay_ip == 0x0A000005UL && c.relay_port == 8001 && strcmp(c.relay_secret, "s3cret") == 0);
-	parse_text(&c, "relay-off 10.0.0.6 8002 other\r", &bad, &pw);
-	CHECK(!c.relay_on && c.relay_ip == 0x0A000006UL && c.relay_port == 8002 && strcmp(c.relay_secret, "other") == 0);
-	parse_text(&c, "relay 10.0.0.300 8001 s\r", &bad, &pw);
-	CHECK(bad == 1 && c.relay_ip == 0);
-	parse_text(&c, "relay 10.0.0.5 0 s\rrelay 10.0.0.5 70000 s\rrelay 10.0.0.5 80\rrelay 0.0.0.0 80 s\r", &bad, &pw);
-	CHECK(bad == 4 && c.relay_ip == 0);
+	parse_text(&c, "relay 10.0.0.5 8001 s3cret\rrelay-off 10.0.0.6 8002 other\r", &bad, &pw);
+	CHECK(bad == 0 && c.port == 22);
+	{
+		char text[CFG_TEXT_MAX];
+		CHECK(cfg_format(&c, text, sizeof(text)) > 0 && strstr(text, "relay") == NULL);
+	}
 
 	/* keys: at most CFG_MAX_KEYS, bad ones skipped */
 	cfg_defaults(&c);
@@ -170,7 +169,6 @@ static void test_round_trip(void)
 	for (i = 0; i < PWHASH_LEN; i++) a.pw.hash[i] = (uint8_t)(0xA0 + i);
 	a.autostart = 1; a.hw = 0; a.log = 0; a.seeded = 1;
 	strcpy(a.setupid, "id42");
-	a.relay_ip = 0xC0A80001UL; a.relay_port = 8001; strcpy(a.relay_secret, "abc"); a.relay_on = 0;
 	a.nkeys = 2;
 	memcpy(a.keys[0], KEY_RAW, 32); strcpy(a.key_comment[0], "test key");
 	for (i = 0; i < 32; i++) a.keys[1][i] = (uint8_t)(i * 7);
@@ -179,7 +177,6 @@ static void test_round_trip(void)
 	n = cfg_format(&a, text, sizeof(text));
 	CHECK(n > 0 && (size_t)n == strlen(text));
 	CHECK(strstr(text, "key ssh-ed25519 " KEY_B64 " test key\r") != NULL);
-	CHECK(strstr(text, "relay-off 192.168.0.1 8001 abc\r") != NULL);
 	CHECK(strstr(text, "\n") == NULL);
 
 	cfg_defaults(&b);
@@ -189,7 +186,6 @@ static void test_round_trip(void)
 	CHECK(b.pw.blocks == a.pw.blocks && b.pw.passes == a.pw.passes);
 	CHECK(memcmp(b.pw.salt, a.pw.salt, PWHASH_SALT) == 0 && memcmp(b.pw.hash, a.pw.hash, PWHASH_LEN) == 0);
 	CHECK(b.autostart == 1 && b.hw == 0 && b.log == 0 && b.seeded == 1 && strcmp(b.setupid, "id42") == 0);
-	CHECK(b.relay_ip == a.relay_ip && b.relay_port == 8001 && !b.relay_on && strcmp(b.relay_secret, "abc") == 0);
 	CHECK(b.nkeys == 2 && memcmp(b.keys[0], a.keys[0], 32) == 0 && memcmp(b.keys[1], a.keys[1], 32) == 0);
 	CHECK(strcmp(b.key_comment[0], "test key") == 0 && b.key_comment[1][0] == 0);
 
@@ -207,8 +203,6 @@ static void test_round_trip(void)
 	a.nkeys = CFG_MAX_KEYS;
 	memset(a.user, 'u', 31); a.user[31] = 0;
 	memset(a.setupid, 's', 23); a.setupid[23] = 0;
-	memset(a.relay_secret, 'r', 71); a.relay_secret[71] = 0;
-	a.relay_ip = 0xFFFFFFFFUL; a.relay_port = 65535;
 	CHECK(cfg_format(&a, text, sizeof(text)) > 0);
 }
 

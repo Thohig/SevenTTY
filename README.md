@@ -6,7 +6,7 @@ into the Mac and get a shell with file commands, file transfer and a test
 bench.
 
 Version 2.0.0. For home networks only: never expose it to the internet. To
-reach a Mac behind NAT, use the relay (`tools/relay.py`) or a VPN.
+reach a Mac from elsewhere, use a VPN.
 Experimental: test it on a Mac you can afford to restart.
 
 **[SSHD.md](SSHD.md)** has setup and usage, [MACTEST.md](MACTEST.md) the
@@ -42,8 +42,7 @@ features
   (`osa`), mouse and keys (`mouse`, `click`, `drag`, `key`), `peek`/`poke`,
   `pcicfg`, resources (`rlist`, `rget`), `lastrun` (how the previous run
   ended). Hardware writes are off unless turned on with `sshd hw on`, and
-  never allowed through the relay.
-* **Relay**: an outgoing link to `tools/relay.py`, for a Mac behind NAT.
+  allowed only from the local network.
 * **Startup**: an alias in Startup Items starts it at boot. It retries
   port 22 for 2 minutes, and restarts a server that did not come up for
   10 minutes after launch.
@@ -119,7 +118,7 @@ testing
 Most of the code that does not call the Mac Toolbox lives in files of its
 own and is tested on the host: the SSH engine, the password hash, the
 settings file, the key decoder, the shell's parsers, wget and ftp parsing,
-the relay protocol, the setup block, MacBinary, the run log and the
+the setup block, MacBinary, the run log and the
 activity file. GitHub Actions runs on every push:
 
 * every unit test with AddressSanitizer and UndefinedBehaviorSanitizer,
@@ -127,8 +126,7 @@ activity file. GitHub Actions runs on every push:
   byte order) with `tools/run_unit_tests.sh`;
 * the engine against the OpenSSH client (`tools/test_openssh.sh`): key and
   password logins, refusals, exec, 4 MB in with rekeying;
-* the Mac's side of the relay against `tools/relay.py`, and the setup
-  block reader against `tools/setup_block.py`;
+* the setup block reader against `tools/setup_block.py`;
 * clang's static analyzer, and the release check scripts.
 
 A nightly run (`.github/workflows/fuzz-nightly.yml`) fuzzes the engine and

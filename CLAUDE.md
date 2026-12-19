@@ -128,22 +128,21 @@ on such a file; `build-ppc.bash` runs it on its output. Run it, and
 | `session.c` | ~280 | Session slots: `sessions[]`, `exit_requested`, `init_session`, `find_free_session_slot`, thread reaping, `session_teardown()` (worker wait, free), `new_headless_session(history)`, `end_session()` |
 | `shell.c` | ~13450 | The shell of every login: many commands (ls, cd, cat, cp, mv, rm, mkdir, ps, free, df, etc.), wildcards, `;`/`&&`/`\|\|` lists, tab completion, history, ftp client, wget (http and ftp), nc, hashes (sha256sum, sha512sum, crc32), test-bench commands (peek/poke, pcicfg, membuf, rlist, osa, ...), `printf_s`, `shell_read_line` |
 | `shell.h` | ~65 | Shell interface for `sshd_mac.c`, `nc.c`, `session.c` and `daemon_main.c` |
-| `sshd_mac.c` | ~3100 | sshd on Mac OS: Open Transport listener, server thread, headless login sessions, `sshd` command, settings and keys, setup block, relay link, handover, migration from an old SevenTTY, startup item, activity file, relay icon, boot retries |
+| `sshd_mac.c` | ~2700 | sshd on Mac OS: Open Transport listener, server thread, headless login sessions, `sshd` command, settings and keys, setup block, handover, migration from an old SevenTTY, startup item, activity file, boot retries |
 | `sshd_mac.h` | ~50 | sshd interface for the shell, `session.c` and `daemon_main.c` |
 | `sshd-core/sshd.c` | ~920 | Portable SSH-2 server engine, no OS calls (see below) |
 | `sshd-core/pwhash.c` | ~170 | Argon2id password hash for the settings file (`pwhash` line), conversion of old clear-text `password` lines |
 | `sshd-core/sha256.c` | ~90 | Own SHA-256 for the engine (also `sha256sum`) |
-| `cfg_file.c`, `cfg_file.h` | ~220, ~70 | The settings file `Preferences:SevenTTY sshd`: `struct sshd_cfg`, one line (`cfg_parse_line`), the whole text (`cfg_format`), public key lines, IPv4 addresses, user names; no Toolbox calls, host test `tools/test_cfg_file.c`. Reading, writing and the password hash of an old clear-text line stay in `sshd_mac.c` (`load_config`, `save_config`) |
+| `cfg_file.c`, `cfg_file.h` | ~190, ~70 | The settings file `Preferences:SevenTTY sshd`: `struct sshd_cfg`, one line (`cfg_parse_line`), the whole text (`cfg_format`), public key lines, IPv4 addresses, user names; no Toolbox calls, host test `tools/test_cfg_file.c`. Reading, writing and the password hash of an old clear-text line stay in `sshd_mac.c` (`load_config`, `save_config`) |
 | `keydecode.c`, `keydecode.h` | ~90, ~45 | The client's UTF-8 and VT100 escapes to Mac keys (`keydec_byte`, `KEY_*`); no Toolbox calls, host test `tools/test_keydecode.c` |
-| `act_file.c`, `act_file.h` | ~160, ~50 | The activity file's line format, summaries (`act_summarize`) and day filter (`act_day_lines`) on a memory buffer; no Toolbox calls, host test `tools/test_act_file.c`. The file access stays in `sshd_mac.c` |
+| `act_file.c`, `act_file.h` | ~140, ~50 | The activity file's line format, summaries (`act_summarize`) and day filter (`act_day_lines`) on a memory buffer; no Toolbox calls, host test `tools/test_act_file.c`. The file access stays in `sshd_mac.c` |
 | `nc.c`, `nc.h` | ~540, ~10 | nc (raw TCP) for the shell: OT connection with a connect deadline, read thread, `lf_to_crlf`, `nc_raw_read` |
 | `input.c` | ~280 | Synthetic mouse/keyboard (`mouse`, `click`, `drag`, `key`): a step script run by a Time Manager task, so a press is released even while the front app tracks the mouse. Moves via `CursorDeviceMoveTo` (Menu Manager tracking ignores the low-memory globals alone; needs `CursorDevicesGlue`), buttons via `MBState` + `PPostEvent` with our own where/modifiers |
 | `runlog.c` | ~300 | Run log `SevenTTY sshd run log` with BEGIN/END lines and crash analysis (`lastrun`) |
 | `shell_parse.c`, `shell_parse.h` | ~240, ~50 | The shell's parsers: arguments and quotes (`sp_parse_args`), wildcards (`sp_glob_match`, linear), `;`/`&&`/`\|\|` lists (`sp_chain_next`), `$?` and `$membuf...` (`sp_expand_vars`, with a lookup callback), numbers and sizes, `sym+off` addresses; no Toolbox calls, host test `tools/test_shell_parse.c` |
 | `net_parse.c`, `net_parse.h` | ~330, ~70 | wget and ftp: HTTP status, headers, Content-Length, redirects, the download name (`np_download_name`, `np_hfs_name`: no `:`, no leading `.`, 31 characters), PASV, ftp URLs and replies; no Toolbox calls, host test and fuzzer `tools/test_net_parse.c` |
-| `relay_proto.c`, `relay_proto.h` | ~75, ~60 | The Mac's side of the relay handshake and keepalives (`rp_byte`), `hmac_sha256`; `relay_poll()` in `sshd_mac.c` does the OT part. Tested against the real `tools/relay.py` by `tools/test_relay.sh` |
 | `setup_parse.c`, `setup_parse.h` | ~80, ~45 | The setup block: finding it (`sb_find`) and its lines (`sb_parse`); `apply_setup()` in `sshd_mac.c` applies them. `tools/test_setup_block.py` checks it reads every line `setup_block.py` writes |
-| `selftest.c`, `selftest.h` | ~260, ~20 | `sshd selftest`: known-answer tests (FIPS 180-2, RFC 4231, 7748, 8032, 8439, 9106, the pwhash line, settings round trip, parsers) on the Mac's own build; also `tools/test_selftest.c` and the big-endian CI run |
+| `selftest.c`, `selftest.h` | ~260, ~20 | `sshd selftest`: known-answer tests (FIPS 180-2, RFC 7748, 8032, 8439, 9106, the pwhash line, settings round trip, parsers) on the Mac's own build; also `tools/test_selftest.c` and the big-endian CI run |
 | `lineprompt.c`, `lineprompt.h` | ~105, ~30 | Line editor for prompts read from an ssh client (passwords, yes/no): Return/Enter, Ctrl-C/Esc, backspace, Ctrl-U, no echo for secrets. No Toolbox calls; host test in `tools/test_lineprompt.c` |
 | `macbinary.c`, `binhex.c`, `rsrcfork.c` | ~105-220 | MacBinary, BinHex 4.0 and resource fork parsers (host tests in `tools/test_*.c`) |
 | `CMakeLists.txt` | ~40 | The one target `SevenTTYd`, `-ffile-prefix-map`, the POST_BUILD link check |
@@ -155,14 +154,13 @@ on such a file; `build-ppc.bash` runs it on its output. Run it, and
 | `tools/check_host_paths.sh` | ~50 | Exit status 1 if a file holds a home folder path of the build host; `--allow tools/host_paths_allow.txt` accepts the toolchain's newlib paths |
 | `tools/host_paths_allow.txt` | ~10 | Newlib paths `tools/check_host_paths.sh --allow` accepts in development builds |
 | `tools/setup_block.py` | ~340 | Writes a setup block into a copy of `SevenTTYd.bin`; receives the first-install hello (Python 3, stdlib). Its block format must match `setup_parse.c`; tests in `tools/test_setup_block.py` (with `tools/test_setup_parse.c`, both sides) |
-| `tools/relay.py` | ~230 | Relay server for `sshd relay` (Python 3, asyncio); its protocol must match `relay_proto.c` (`tools/test_relay.sh` runs both) |
 | `tools/run_unit_tests.sh` | ~110 | Builds and runs every unit test with `$CC`, `$CFLAGS` and `$RUN`; `$OUT` keeps the programs for the integration tests. CI runs it with sanitizers and as big-endian PowerPC under qemu-user |
 | `tools/make_test_forks.py` | ~150 | A resource fork and a BinHex file with known content, for `test_rsrcfork` and `test_binhex` (written from the formats, not from our parsers) |
 | `tools/test_openssh.sh` | ~110 | The engine (`sshd-core/test_linux.c`) against the OpenSSH client: logins, refusals, exec, 300 KB out, 4 MB in with rekeying, an aborted transfer |
 | `tools/mactest.sh` | ~150 | The checks of `MACTEST.md` that need no one at the Mac, over ssh, PASS/FAIL (`sshd selftest` first) |
-| `.github/workflows/host-tests.yml` | ~170 | CI on every push, three jobs: `unit` (the portable files as C89, `run_unit_tests.sh` with sanitizers and `-Werror`, the OpenSSH, relay and setup block integration tests, the check scripts with stand-ins), `big-endian` (`run_unit_tests.sh` under qemu-ppc) and `analyzer` (clang's static analyzer, any finding fails) |
+| `.github/workflows/host-tests.yml` | ~170 | CI on every push, three jobs: `unit` (the portable files as C89, `run_unit_tests.sh` with sanitizers and `-Werror`, the OpenSSH and setup block integration tests, the check scripts with stand-ins), `big-endian` (`run_unit_tests.sh` under qemu-ppc) and `analyzer` (clang's static analyzer, any finding fails) |
 | `.github/workflows/fuzz-nightly.yml` | ~60 | Nightly (and by hand): four shards of a million engine connections and 20 million parser inputs, new seeds per run; GitHub stops scheduled runs after 60 days without a push |
-| `SSHD.md` | | User documentation. Update it with any change to `sshd` commands or the relay |
+| `SSHD.md` | | User documentation. Update it with any change to `sshd` commands |
 | `MACTEST.md` | | Checklist of tests on a real Mac: steps and expected results only, no results or machine details |
 | `README.md` | | Project overview, build, history |
 
@@ -240,32 +238,22 @@ for MACTEST.md (`tools/ftp_test_server.py`).
   it is accepted on a spare endpoint and gets an unencrypted SSH DISCONNECT 12
   ("busy: ..."). Without this the caller sat in the OT queue with no banner
   until the client timed out. Rejecting at once broke quick reconnects of
-  update scripts, hence the wait. A relay client that arrives during a
-  direct login waits up to 15 s (`RELAY_GO_WAIT`) and is then dropped.
-- `sshd relay <ip> <port> <secret>`: the server thread also keeps one
-  outgoing link to a relay (`tools/relay.py`): `relay_poll()`, called
-  from the listener loop and from `serve_connection()`, does the OT part,
-  and `rp_byte()` (`relay_proto.c`) the protocol, byte by byte, returning
-  what to send and what happened. Handshake: HMAC-SHA256 of the relay's challenge line;
-  then "." keepalives both ways, and "G"/"g" hands the link over as a plain
-  ssh connection (`S.via_relay`: no password auth). IPv4 only (no DNS).
-  `sshd relay off` is saved as a `relay-off` line, which older versions
-  ignore. Backoff 5 s doubling to 60 s. A Notification Manager icon (an
-  SICN built in code) blinks in the menu bar during and 30 s after a
-  relay login (`relay_icon_poll`). Commands and options: SSHD.md, Relay.
+  update scripts, hence the wait.
+- No relay: the outgoing link to `tools/relay.py` (`sshd relay`, the
+  menu bar icon) is gone; a Mac outside the LAN is reached by VPN. Old `relay`/`relay-off` settings lines are
+  unknown lines now (ignored, dropped at the next save), and `sshd relay`
+  only says it is gone. The last version with it is in `main`'s history.
 - **Trust rules.** Every session is remote; nothing counts as typed at the
   Mac. Hardware reads (peek, poll, pcicfg reads, vramdump) are always
   allowed. Writes (poke, membuf, pcicfg write) need `sshd hw on`, a
-  private client address and the current login, never through the relay
+  private client address and the current login
   (`sshd_mac_hw_allowed(idx, write, ...)`; a session that is not the
   current login, `sshd_mac_is_remote()`, gets none). `sshd hw on|off`,
-  `sshd handover` and `sshd quit` work only in the current login; `sshd
-  hw` is refused through the relay, `sshd quit` through the relay needs
-  `-f`. There is no setup block line for `hw`.
+  `sshd handover` and `sshd quit` work only in the current login. There
+  is no setup block line for `hw`.
 - **Lock-out guards.** `sshd password -` is refused while no key is
   installed; `sshd delkey` of the last key is refused while no password
-  is set (through the relay it also needs `-f`, since the relay takes no
-  password). `sshd autostart off`, `sshd startitem off` and `sshd quit`
+  is set. `sshd autostart off`, `sshd startitem off` and `sshd quit`
   warn that nothing at the Mac can start sshd again except a launch of
   SevenTTYd (`warn_no_way_back`). `sshd user` and `sshd port` change
   nothing without `-f` (they print what would change, status 1); a user
@@ -276,8 +264,7 @@ for MACTEST.md (`tools/ftp_test_server.py`).
   (`standby_begin`). The new copy, whose bind of port 22 needed retries
   (`S.took_over`), asks the other copies (`other_copies()` =
   `copies_of(DAEMON_CREATOR, 1, ...)`: background-only processes with
-  creator `S7sd`) to quit once it is reachable (relay link up if one is
-  on). If nobody takes over within s (120) the old copy quits the others
+  creator `S7sd`) to quit once it is reachable. If nobody takes over within s (120) the old copy quits the others
   and restarts its server and startup item (`handover_poll`, called first
   in `sshd_mac_idle`). Quit events go with `kAENoReply |
   kAENeverInteract` and are never filtered by sender: `quit SevenTTYd`
@@ -363,8 +350,7 @@ includes Monocypher's headers with `//` comments, as `-std=gnu89
 -Wdeclaration-after-statement`). With `OUT=<folder>` it keeps the
 programs for the integration tests: `tools/test_openssh.sh
 <folder>/test_sshd` (the engine against the OpenSSH client),
-`tools/test_relay.sh <folder>/test_relay` (relay_proto.c against
-relay.py), `python3 -I tools/test_setup_block.py
+`python3 -I tools/test_setup_block.py
 <folder>/test_macbin_encode <folder>/test_macbinary
 <folder>/test_setup_parse` (setup_parse.c against setup_block.py). The
 engine's tests by hand, from `sshd-core/` (see `sshd-core/README.md`):
@@ -521,7 +507,7 @@ sshd down, often the whole Mac.
   (`tools/stack_report.py`); a new callback needs its `INDIRECT` line
 - **Portable code in its own file**: logic without Toolbox calls
   (parsers, protocols, formats) goes into a file with a host test, as
-  `shell_parse.c`, `net_parse.c` or `relay_proto.c`; add it to
+  `shell_parse.c`, `net_parse.c` or `setup_parse.c`; add it to
   `CMakeLists.txt`, `tools/daemon_sources.txt`, `tools/run_unit_tests.sh`,
   and the C89 and analyzer lists in the CI workflow
 - **cmake cache after renames**: Always nuke `build-ppc/` when renaming

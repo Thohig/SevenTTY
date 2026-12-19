@@ -92,18 +92,14 @@ t "$O/test_shell_parse" ${PARSE_N:-20000}
 step "wget and ftp parsers"
 b test_net_parse tools/test_net_parse.c net_parse.c
 t "$O/test_net_parse" ${PARSE_N:-20000}
-step "relay protocol"
-b test_relay tools/test_relay.c relay_proto.c $E/sha256.c
-t "$O/test_relay" unit
 step "setup block reader"
 b test_setup_parse tools/test_setup_parse.c setup_parse.c cfg_file.c $E/pwhash.c $E/monocypher.c
 t "$O/test_setup_parse"
 step "selftest (as sshd selftest on the Mac)"
-b test_selftest tools/test_selftest.c selftest.c relay_proto.c cfg_file.c net_parse.c shell_parse.c \
+b test_selftest tools/test_selftest.c selftest.c cfg_file.c net_parse.c shell_parse.c \
   $E/sha256.c $E/pwhash.c $E/monocypher.c $E/monocypher-ed25519.c
 t "$O/test_selftest"
 echo "all unit tests passed"
 # With OUT set, the integration tests can use the programs:
 #   sh tools/test_openssh.sh $OUT/test_sshd
-#   sh tools/test_relay.sh $OUT/test_relay
 #   python3 -I tools/test_setup_block.py $OUT/test_macbin_encode $OUT/test_macbinary $OUT/test_setup_parse

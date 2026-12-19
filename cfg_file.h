@@ -32,10 +32,6 @@ struct sshd_cfg
 	int have_hostkey;
 	int seeded;             /* "sshd seed" has run: a host key may be made */
 	char setupid[24];       /* first-install block already applied */
-	unsigned long relay_ip; /* sshd relay: 0 = none saved */
-	unsigned short relay_port;
-	char relay_secret[72];
-	int relay_on;           /* "sshd relay off" keeps address and secret */
 };
 
 /* port 22, user "mac", log on, everything else off */
