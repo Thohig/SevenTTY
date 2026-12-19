@@ -183,19 +183,43 @@ static long read_file(const char* name, void* buf, long max)
 	return n;
 }
 
+/* The new contents go into a second file ("<name> new") first, and the
+   two are then exchanged: a write error, a full disk or a crash on the
+   way leaves the old file whole.  An emptied settings file would hold no
+   key and no password, and nobody could log in.  0 = written. */
 static int write_file(const char* name, const void* buf, long len, OSType type)
 {
-	FSSpec spec; short ref; long n = len; OSErr err;
+	FSSpec spec, tmp; short ref; long n = len; OSErr err;
+	char tname[40];
+	int have;
 	err = pref_spec(name, &spec);
 	if (err != noErr && err != fnfErr) return -1;
+	have = err == noErr;
+	if (strlen(name) + 4 > 31) return -1;
+	snprintf(tname, sizeof(tname), "%s new", name);
+	err = pref_spec(tname, &tmp);
+	if (err == noErr) FSpDelete(&tmp);          /* left by a crash */
+	else if (err != fnfErr) return -1;
 	/* text files (the settings) open in SimpleText on a double-click;
 	   the others keep the creator older versions gave them */
-	if (err == fnfErr) FSpCreate(&spec, type == 'TEXT' ? 'ttxt' : 'SSH7', type, smSystemScript);
-	if (FSpOpenDF(&spec, fsRdWrPerm, &ref) != noErr) return -1;
-	SetEOF(ref, 0);
+	if (FSpCreate(&tmp, type == 'TEXT' ? 'ttxt' : 'SSH7', type, smSystemScript) != noErr) return -1;
+	if (FSpOpenDF(&tmp, fsRdWrPerm, &ref) != noErr) { FSpDelete(&tmp); return -1; }
 	err = FSWrite(ref, &n, buf);
-	FSClose(ref);
-	return err == noErr ? 0 : -1;
+	if (err == noErr && n != len) err = ioErr;
+	if (FSClose(ref) != noErr && err == noErr) err = ioErr;
+	if (err != noErr) { FSpDelete(&tmp); return -1; }
+	FlushVol(NULL, tmp.vRefNum);
+	if (have)
+	{
+		/* the exchange keeps the old file's creator and place; without
+		   it (a volume that cannot exchange) delete and rename */
+		if (FSpExchangeFiles(&tmp, &spec) == noErr) FSpDelete(&tmp);
+		else if (FSpDelete(&spec) != noErr) { FSpDelete(&tmp); return -1; }
+		else if (FSpRename(&tmp, spec.name) != noErr) return -1;
+	}
+	else if (FSpRename(&tmp, spec.name) != noErr) { FSpDelete(&tmp); return -1; }
+	FlushVol(NULL, spec.vRefNum);
+	return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1945,7 +1969,11 @@ void sshd_mac_idle(void)
 	/* connection ended */
 	if (S.closed_pending)
 	{
-		S.closed_pending = 0;
+		/* S.closed_pending stays set until the session is gone:
+		   end_session() yields while it waits for a worker, and the
+		   listener must not take the next caller in that time (it would
+		   find its want_shell/want_exec cleared below, and the worker's
+		   last output in its channel) */
 		S.ended = 0;
 		save_seed();
 		if (S.session_idx >= 0)
@@ -1963,6 +1991,7 @@ void sshd_mac_idle(void)
 		}
 		S.want_shell = S.want_exec = S.exec_mode = S.exec_running = 0;
 		S.has_pty = S.cols = S.rows = 0;
+		S.closed_pending = 0;
 		if (S.quit_after) exit_requested = 1;
 		else if (S.handover_after)
 		{
@@ -1996,6 +2025,7 @@ static OSErr startitem_create(void)
 	FInfo fi;
 	short ref;
 	OSErr err;
+	int have;
 
 	memset(&info, 0, sizeof(info));
 	info.processInfoLength = sizeof(info);
@@ -2005,9 +2035,11 @@ static OSErr startitem_create(void)
 	if (err != noErr) return err;
 	err = startitem_spec(&spec);
 	if (err != noErr && err != fnfErr) return err;
-	if (err == noErr) FSpDelete(&spec);
+	/* the new alias first: if it cannot be made, the old item stays */
+	have = err == noErr;
 	err = NewAlias(NULL, &app, &alias);
 	if (err != noErr) return err;
+	if (have) FSpDelete(&spec);
 	/* an alias carries the creator of what it points at */
 	FSpCreateResFile(&spec, DAEMON_CREATOR, 'adrp', smSystemScript);
 	err = ResError();
@@ -2016,9 +2048,10 @@ static OSErr startitem_create(void)
 	if (ref == -1) { DisposeHandle((Handle)alias); return ResError(); }
 	AddResource((Handle)alias, rAliasType, 0, (ConstStr255Param)"\p");
 	err = ResError();
-	if (err == noErr) WriteResource((Handle)alias);
+	if (err != noErr) DisposeHandle((Handle)alias);   /* not a resource: still ours */
+	else { WriteResource((Handle)alias); err = ResError(); }
 	CloseResFile(ref);          /* also releases the alias handle */
-	if (err != noErr) { DisposeHandle((Handle)alias); FSpDelete(&spec); return err; }
+	if (err != noErr) { FSpDelete(&spec); return err; }
 	if (FSpGetFInfo(&spec, &fi) == noErr)
 	{
 		fi.fdFlags |= kIsAlias;
@@ -2122,7 +2155,12 @@ static int apply_setup(void)
 		if (strlen(b.seed) >= 16) cfg.seeded = 1;
 	}
 	if (b.autostart) cfg.autostart = 1;
-	if (b.password_off) cfg.have_pw = 0;
+	/* as "sshd password -": never without a key, nobody could log in */
+	if (b.password_off)
+	{
+		if (cfg.nkeys > 0) cfg.have_pw = 0;
+		else sshd_log("setup: 'password -' not applied, the block brought no usable key");
+	}
 	if (b.hello)
 	{
 		hello_ip = b.hello_ip;
@@ -2433,6 +2471,15 @@ static void warn_no_way_back(int idx)
 	         "      startup item on)\r\n");
 }
 
+/* a settings change from "sshd ...": tell the user when it did not reach
+   the disk (it holds until SevenTTYd quits, then the old settings return) */
+static void save_or_warn(int idx)
+{
+	if (save_config() != 0)
+		fail(idx, "sshd: could not write the settings file (disk full or locked?);\r\n"
+		          "      the change is lost when SevenTTYd quits\r\n");
+}
+
 void sshd_mac_command(int idx, int argc, char* argv[])
 {
 	const char* sub = argc > 1 ? argv[1] : "status";
@@ -2533,7 +2580,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			}
 			memset(pw, 0, sizeof(pw));
 		}
-		save_config();
+		save_or_warn(idx);
 		out(idx, cfg.have_pw ? "sshd: password set\r\n" : "sshd: password login disabled\r\n");
 	}
 	else if (strcmp(sub, "user") == 0 && argc > 2)
@@ -2556,7 +2603,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			return;
 		}
 		strcpy(cfg.user, u);
-		save_config();
+		save_or_warn(idx);
 		snprintf(line, sizeof(line), "sshd: user set; log in as %s from now on\r\n", cfg.user);
 		out(idx, line);
 	}
@@ -2576,7 +2623,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			return;
 		}
 		cfg.port = (unsigned short)p;
-		save_config();
+		save_or_warn(idx);
 		out(idx, S.running ? "sshd: port saved; used from the next launch of SevenTTYd or after sshd handover\r\n" : "sshd: port saved\r\n");
 	}
 	else if (strcmp(sub, "startitem") == 0)
@@ -2606,10 +2653,11 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		              : S.alias_pending ? "sshd: startup item on (older copy until a login here)\r\n"
 		              : "sshd: startup item on\r\n");
 	}
-	else if (strcmp(sub, "autostart") == 0 && argc > 2)
+	else if (strcmp(sub, "autostart") == 0 && argc > 2 &&
+	         (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "off") == 0))
 	{
 		cfg.autostart = strcmp(argv[2], "on") == 0;
-		save_config();
+		save_or_warn(idx);
 		out(idx, cfg.autostart ? "sshd: autostart on\r\n" : "sshd: autostart off\r\n");
 		if (!cfg.autostart) warn_no_way_back(idx);
 	}
@@ -2623,7 +2671,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		/* only in the current login */
 		if (!sshd_mac_is_remote(idx)) { fail(idx, "sshd: 'sshd hw' only from the current ssh login\r\n"); return; }
 		cfg.hw = strcmp(argv[2], "on") == 0;
-		save_config();
+		save_or_warn(idx);
 		sshd_log("hardware access over ssh turned %s (from %s)", cfg.hw ? "on" : "off", S.peer);
 		runlog_line("sshd hw %s (from %s)", cfg.hw ? "on" : "off", S.peer);
 		out(idx, cfg.hw ? "sshd: hardware writes (poke/membuf/pcicfg write) allowed over ssh from the local network (kept after restart)\r\n"
@@ -2642,7 +2690,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 			return;
 		}
 		cfg.nkeys++;
-		save_config();
+		save_or_warn(idx);
 		out(idx, "sshd: key added\r\n");
 	}
 	else if (strcmp(sub, "keys") == 0)
@@ -2668,7 +2716,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		memmove(cfg.keys[k], cfg.keys[k + 1], (cfg.nkeys - k - 1) * 32);
 		memmove(cfg.key_comment[k], cfg.key_comment[k + 1], (cfg.nkeys - k - 1) * sizeof(cfg.key_comment[0]));
 		cfg.nkeys--;
-		save_config();
+		save_or_warn(idx);
 		out(idx, "sshd: key removed\r\n");
 	}
 	else if (strcmp(sub, "seed") == 0 && argc > 2)
@@ -2679,7 +2727,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		save_seed();
 		/* 16 characters is the least that can carry 64 bits even as hex;
 		   less is mixed in but does not allow a host key */
-		if (total >= 16 && !cfg.seeded) { cfg.seeded = 1; save_config(); }
+		if (total >= 16 && !cfg.seeded) { cfg.seeded = 1; save_or_warn(idx); }
 		if (total >= 16 || cfg.seeded) out(idx, "sshd: entropy added\r\n");
 		else out(idx, "sshd: entropy added, but too little to make a host key: give at least 16 characters\r\n");
 	}
@@ -2689,7 +2737,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		{
 			if (strcmp(argv[2], "off") == 0) sshd_log("log turned off");
 			log_enabled = strcmp(argv[2], "on") == 0;
-			save_config();
+			save_or_warn(idx);
 			sshd_log("log turned on");
 			out(idx, log_enabled ? "sshd: log on\r\n" : "sshd: log off\r\n");
 		}

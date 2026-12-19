@@ -47,4 +47,8 @@ int sp_parse_size(const char* s, unsigned long* v);  /* decimal with k or M, or 
 #define SP_ADDR_NAME 1
 int sp_addr_parse(const char* s, unsigned long* addr, int* namelen, unsigned long* off);
 
+/* A path typed with / as an HFS partial path (":a:b", "::x") in out;
+   -1 if it does not fit in max bytes (never cut). */
+int sp_slash_path(const char* path, char* out, size_t max);
+
 #endif

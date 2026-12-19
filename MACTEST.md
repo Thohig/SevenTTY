@@ -315,6 +315,40 @@ In `ssh -t mac`:
        mac 'sshd log'` stays free of errors: wget's 32 KB buffer is taken
        from the heap per transfer (it was on the thread's stack), and
        `free` afterwards matches `free` before within a few KB.
+7. [ ] An existing file is replaced only by a complete download: `echo
+       old > x.bin`, then `ssh mac 'wget http://192.0.2.10/big.bin
+       x.bin'` stopped with Ctrl-C on the host's http server (or the
+       server killed) halfway: `wget: incomplete after N bytes; the x.bin
+       that was here is kept`, status 1, `cat x.bin` prints `old`, and
+       `ls` shows no `download-*.part`. The same wget left to finish
+       replaces x.bin; with no x.bin before, a cut transfer leaves x.bin
+       with `(INCOMPLETE)` and status 1. `mkdir d; wget
+       http://192.0.2.10/big.bin d`: the folder stays, the line names the
+       `.part` file. Remove the files.
+
+### M1.5a paths, redirects and the line editor
+
+1. [ ] `mkdir a; echo one > a/f; echo two > f`. `cat a/../f` prints
+       `two` and `cat a/./f` prints `one`; `cd a/..; pwd` is the folder
+       you started in; `ls a/..` lists it; `cd a; cat ../f` prints `two`.
+2. [ ] `echo keep > m.txt; grep ">" m.txt; echo $?`: no output, status 1,
+       and `cat m.txt` still prints `keep` (a quoted `>` is no redirect).
+       `echo x > m.txt; cat m.txt` prints `x`.
+3. [ ] In an interactive login type `echo Bär` (a-umlaut from the
+       client's keyboard): the line shows `Bär` and prints it; `touch
+       Bär.txt; ls` shows the name, `rm Bär.txt` removes that file.
+4. [ ] `touch t1; rm -i t1`, type `y`, then Ctrl-C: `^C`, and `ls` still
+       shows t1. `rm -i t1`, `y`, Return removes it. In a long `help`
+       page, Ctrl-C at `--more--` ends the listing.
+5. [ ] `cut -f x m.txt` and `cut -f 1.3 m.txt` print `cut: bad field
+       list ...` at once, status 1, and the login goes on.
+6. [ ] `cp` over an existing longer file: `seq 1 500 > long; echo short >
+       s; cp s long; cat long` prints only `short`. Copy an application
+       over a text file of the same name: the copy has the application's
+       type, creator and resource fork (`ls -l`, `rlist`).
+7. [ ] `xxd -r` on a hex dump with 30 bytes per line (`xxd -p` on the
+       host) writes the right bytes (`cmp`); on a file whose name is 31
+       characters and ends in `.bin` it refuses and leaves the file.
 
 ### M1.6 nc
 
@@ -465,6 +499,15 @@ the local network. `hw` is off at the start
        stay allowed)`; step 1 is refused again.
 7. [ ] `ssh mac 'sshd hw relay'`: `sshd: 'sshd hw relay' is no longer
        needed; hardware reads are always allowed`.
+8. [ ] With `sshd hw on`: `membuf fill <name> FFFFFFFC 1 2` is refused
+       (`membuf: no words, or past the end of the buffer`), and so are
+       `pcicfg read -n 2 <dev> FFFFFFFC` and `pcicfg write <dev> FFFFFFFC
+       0` (`pcicfg: offset must be aligned and below 0x100, ...`).
+9. [ ] The settings file is replaced, not rewritten: after `sshd log
+       off` and `sshd log on`, `ls -l` in Preferences shows `SevenTTY
+       sshd` with the creator it had before and no `SevenTTY sshd new`;
+       a new login works (keys and password are still there). After
+       logout the same holds for `SevenTTY random seed`.
 
 ### M3.2 lock-out guards
 
@@ -484,7 +527,9 @@ login slot.
        Log out; a key login works.
 3. [ ] `ssh mac 'sshd autostart off'`: `sshd: autostart off`, then the
        warning that nothing at the Mac can start sshd again except a
-       launch of SevenTTYd. `sshd autostart on` again.
+       launch of SevenTTYd. `sshd autostart on` again. `ssh mac 'sshd
+       autostart 1'; echo $?`: the usage text, status 2, and `sshd
+       status` still shows autostart on.
 4. [ ] `ssh mac 'sshd startitem off'`: `sshd: startup item removed` and
        the same warning. `sshd startitem on` again.
 5. [ ] `ssh mac 'sshd quit'` (a direct login): `sshd: SevenTTYd quits when

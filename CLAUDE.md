@@ -139,7 +139,7 @@ on such a file; `build-ppc.bash` runs it on its output. Run it, and
 | `nc.c`, `nc.h` | ~540, ~10 | nc (raw TCP) for the shell: OT connection with a connect deadline, read thread, `lf_to_crlf`, `nc_raw_read` |
 | `input.c` | ~280 | Synthetic mouse/keyboard (`mouse`, `click`, `drag`, `key`): a step script run by a Time Manager task, so a press is released even while the front app tracks the mouse. Moves via `CursorDeviceMoveTo` (Menu Manager tracking ignores the low-memory globals alone; needs `CursorDevicesGlue`), buttons via `MBState` + `PPostEvent` with our own where/modifiers |
 | `runlog.c` | ~300 | Run log `SevenTTY sshd run log` with BEGIN/END lines and crash analysis (`lastrun`) |
-| `shell_parse.c`, `shell_parse.h` | ~240, ~50 | The shell's parsers: arguments and quotes (`sp_parse_args`), wildcards (`sp_glob_match`, linear), `;`/`&&`/`\|\|` lists (`sp_chain_next`), `$?` and `$membuf...` (`sp_expand_vars`, with a lookup callback), numbers and sizes, `sym+off` addresses; no Toolbox calls, host test `tools/test_shell_parse.c` |
+| `shell_parse.c`, `shell_parse.h` | ~240, ~50 | The shell's parsers: arguments and quotes (`sp_parse_args`), wildcards (`sp_glob_match`, linear), `;`/`&&`/`\|\|` lists (`sp_chain_next`), `$?` and `$membuf...` (`sp_expand_vars`, with a lookup callback), numbers and sizes, `sym+off` addresses, `/` paths to HFS partial paths (`sp_slash_path`: `a/../b` is `:a::b`); no Toolbox calls, host test `tools/test_shell_parse.c` |
 | `net_parse.c`, `net_parse.h` | ~330, ~70 | wget and ftp: HTTP status, headers, Content-Length, redirects, the download name (`np_download_name`, `np_hfs_name`: no `:`, no leading `.`, 31 characters), PASV, ftp URLs and replies; no Toolbox calls, host test and fuzzer `tools/test_net_parse.c` |
 | `setup_parse.c`, `setup_parse.h` | ~80, ~45 | The setup block: finding it (`sb_find`) and its lines (`sb_parse`); `apply_setup()` in `sshd_mac.c` applies them. `tools/test_setup_block.py` checks it reads every line `setup_block.py` writes |
 | `selftest.c`, `selftest.h` | ~260, ~20 | `sshd selftest`: known-answer tests (FIPS 180-2, RFC 7748, 8032, 8439, 9106, the pwhash line, settings round trip, parsers) on the Mac's own build; also `tools/test_selftest.c` and the big-endian CI run |
@@ -318,6 +318,11 @@ for MACTEST.md (`tools/ftp_test_server.py`).
   can tell it from Ctrl-D (see Gotchas). Overlong UTF-8 forms,
   surrogates and code points past U+10FFFF give `?`, so no control key
   arrives in a multi-byte form.
+- Preference files are replaced, not rewritten: `write_file()` writes
+  `<name> new`, then `FSpExchangeFiles` (delete and rename where the
+  volume cannot exchange), so an error or crash leaves the old file
+  whole. `sshd ...` commands save with `save_or_warn()`, which tells the
+  client when the settings did not reach the disk.
 - Settings file: `cfg_parse_line()` (`cfg_file.c`) keeps the old value
   of a line it cannot use (`CFGL_BAD`; `load_config` logs the line's
   first word, never a secret or key): a damaged `port` line leaves port
@@ -439,7 +444,10 @@ the server (`Content-Disposition`, `filename*` first) or the URL, and goes
 through `np_hfs_name()`: `:` and control characters become `-`, a leading
 `.` becomes `_` (a driver name), at most 31 characters, `download` if
 empty. A server must never pick a folder: `:` is the path separator. A
-redirect, ftp URL or host that does not fit is refused, never cut.
+redirect, ftp URL or host that does not fit is refused, never cut. A
+download is written to `download-XXXXXXXX.part` (`dl_create`) and gets
+its name in `dl_finish()`: a file already there is replaced only by a
+complete download, a folder never.
 
 Removed commands (ssh, scp, telnet, md5sum, sha1sum, colors) are unknown
 commands now. `wget https://...`, and a redirect to https, is refused

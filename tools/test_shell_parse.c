@@ -253,7 +253,41 @@ static void test_random(long rounds, unsigned long x)
 		sp_expand_vars(in, out, (int)sizeof(out), 0, fake_var, NULL, bad, (int)sizeof(bad));
 		sp_parse_size(in, &v);
 		sp_addr_parse(in, &v, &n, &off);
+		sp_slash_path(in, out, sizeof(out));
 	}
+}
+
+static const char* slash(const char* in)
+{
+	static char out[64];
+	if (sp_slash_path(in, out, sizeof(out)) < 0) return "(refused)";
+	return out;
+}
+
+static void test_slash(void)
+{
+	char small[6], big[80];
+	CHECK(strcmp(slash("a/b"), ":a:b") == 0);
+	CHECK(strcmp(slash("a/b/"), ":a:b") == 0);
+	CHECK(strcmp(slash("/a"), ":a") == 0);
+	CHECK(strcmp(slash("./a/./b"), ":a:b") == 0);
+	CHECK(strcmp(slash("a//b"), ":a:b") == 0);
+	CHECK(strcmp(slash("../x"), "::x") == 0);
+	CHECK(strcmp(slash("../../x"), ":::x") == 0);
+	CHECK(strcmp(slash("../"), "::") == 0);
+	/* ".." after a name: the name's colon, then one more for the parent */
+	CHECK(strcmp(slash("a/../b"), ":a::b") == 0);
+	CHECK(strcmp(slash("a/.."), ":a::") == 0);
+	CHECK(strcmp(slash("a/b/../../c"), ":a:b:::c") == 0);
+	CHECK(strcmp(slash("a/../../b"), ":a:::b") == 0);
+	CHECK(strcmp(slash("../a/../b"), "::a::b") == 0);
+	/* exactly fitting, and one too long: refused, never cut */
+	CHECK(sp_slash_path("ab/c", small, sizeof(small)) == 0 && strcmp(small, ":ab:c") == 0);
+	CHECK(sp_slash_path("ab/cd", small, sizeof(small)) == -1);
+	CHECK(sp_slash_path("a/../..", small, sizeof(small)) == 0 && strcmp(small, ":a:::") == 0);
+	CHECK(sp_slash_path("ab/../..", small, sizeof(small)) == -1);
+	memset(big, 'x', sizeof(big) - 1); big[sizeof(big) - 1] = 0; big[3] = '/';
+	CHECK(strcmp(slash(big), "(refused)") == 0);
 }
 
 /* ./test_shell_parse [random rounds [seed]] */
@@ -267,6 +301,7 @@ int main(int argc, char** argv)
 	test_vars();
 	test_numbers();
 	test_addr();
+	test_slash();
 	test_random(rounds, seed);
 	if (failures) { printf("%d failure(s)\n", failures); return 1; }
 	printf("shell_parse: all tests passed (%ld random inputs, seed %lu)\n", rounds, seed);

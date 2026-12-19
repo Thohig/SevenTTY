@@ -234,3 +234,38 @@ int sp_addr_parse(const char* s, unsigned long* addr, int* namelen, unsigned lon
 	*namelen = n;
 	return SP_ADDR_NAME;
 }
+
+/* "a/b" -> ":a:b".  HFS has no ".." name: a colon after a name ends it,
+   and each further colon is one folder up, so "a/../b" is ":a::b" and
+   "../x" is "::x".  "." and empty components are dropped.  A leading /
+   means the current folder, not the volume root. */
+int sp_slash_path(const char* path, char* out, size_t max)
+{
+	const char* p = path;
+	size_t j = 0;
+	if (max < 2) return -1;
+	out[j++] = ':';
+	while (*p)
+	{
+		const char* e = p;
+		size_t n;
+		while (*e && *e != '/') e++;
+		n = (size_t)(e - p);
+		if (n == 2 && p[0] == '.' && p[1] == '.')
+		{
+			if (j + (out[j - 1] != ':') + 2 > max) return -1;
+			if (out[j - 1] != ':') out[j++] = ':';
+			out[j++] = ':';
+		}
+		else if (n > 0 && !(n == 1 && p[0] == '.'))
+		{
+			if (j + (out[j - 1] != ':') + n + 1 > max) return -1;
+			if (out[j - 1] != ':') out[j++] = ':';
+			memcpy(out + j, p, n);
+			j += n;
+		}
+		p = *e ? e + 1 : e;
+	}
+	out[j] = 0;
+	return 0;
+}

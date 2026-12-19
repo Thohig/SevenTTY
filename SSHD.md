@@ -219,6 +219,16 @@ after the remote file. Such a name never picks a folder: `:` and control
 characters become `-`, a leading `.` becomes `_`, it is cut to 31
 characters, and an empty name becomes `download`.
 
+A download is written to `download-XXXXXXXX.part` in the current folder
+and gets its name when the transfer is over. A file that already has that
+name is replaced only by a complete download: after a cut or failed
+transfer it is kept and the partial file is deleted (`wget: incomplete
+after N bytes; the NAME that was here is kept`, status 1). With no such
+file the partial download keeps the name and the line ends in
+`(INCOMPLETE)`, status 1. A folder of that name, or a file that is in use
+or locked, is never removed; the download then stays under its `.part`
+name. A write error (full disk) ends the transfer.
+
 ## Updating
 
 Keep the copy that is known to work, `SevenTTYd-good`, and never overwrite

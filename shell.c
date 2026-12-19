@@ -529,31 +529,13 @@ static OSErr resolve_path(int idx, const char* path, FSSpec* spec)
 	   its old meaning (the current folder), it is not the volume root. */
 	if (strchr(path, '/') != NULL)
 	{
-		const char* p = path;
-		j = 0;
-		hfs_path[j++] = ':';
-		while (*p && j < 500)
-		{
-			const char* e = p;
-			int n;
-			while (*e && *e != '/') e++;
-			n = (int)(e - p);
-			if (n == 2 && p[0] == '.' && p[1] == '.')
-				hfs_path[j++] = ':';
-			else if (n > 0 && !(n == 1 && p[0] == '.'))
-			{
-				if (j + n + 1 >= 510) break;
-				if (hfs_path[j - 1] != ':') hfs_path[j++] = ':';
-				memcpy(hfs_path + j, p, n);
-				j += n;
-			}
-			p = *e ? e + 1 : e;
-		}
-		hfs_path[j] = '\0';
+		/* sp_slash_path: "a/../b" is ":a::b"; too long is refused, not cut */
+		if (sp_slash_path(path, hfs_path, 256) < 0) return bdNamErr;
 	}
 	else
 	{
-		for (i = 0, j = 0; path[i] != '\0' && j < 510; i++)
+		if (strlen(path) > 255) return bdNamErr;
+		for (i = 0, j = 0; path[i] != '\0'; i++)
 			hfs_path[j++] = path[i];
 		hfs_path[j] = '\0';
 	}
@@ -574,10 +556,11 @@ static OSErr resolve_path(int idx, const char* path, FSSpec* spec)
 		}
 	}
 
-	/* strip a trailing : unless the path is only colons (":", "::", ...) */
+	/* strip one trailing : after a name ("a:"), but not from a path that
+	   is only colons (":", "::", ...) or ends by going up ("a::") */
 	{
 		int plen = strlen(hfs_path);
-		if (plen > 1 && hfs_path[plen - 1] == ':' && strspn(hfs_path, ":") != (size_t)plen)
+		if (plen > 1 && hfs_path[plen - 1] == ':' && hfs_path[plen - 2] != ':')
 			hfs_path[--plen] = '\0';
 	}
 
@@ -588,12 +571,14 @@ static OSErr resolve_path(int idx, const char* path, FSSpec* spec)
 	{
 		OSErr err;
 		int len = strlen(hfs_path);
-		if (len > 254) len = 254;
-		pname[0] = len + 1;
-		pname[1] = ':';
-		memcpy(pname + 2, hfs_path, len);
-		err = FSMakeFSSpec(s->shell_vRefNum, s->shell_dirID, pname, spec);
-		if (err == noErr || err == fnfErr) return err;
+		if (len <= 254)
+		{
+			pname[0] = len + 1;
+			pname[1] = ':';
+			memcpy(pname + 2, hfs_path, len);
+			err = FSMakeFSSpec(s->shell_vRefNum, s->shell_dirID, pname, spec);
+			if (err == noErr || err == fnfErr) return err;
+		}
 		pname[0] = len;
 		memcpy(pname + 1, hfs_path, len);
 		return FSMakeFSSpec(0, 0, pname, spec);
@@ -1611,6 +1596,11 @@ static int shell_confirm(int idx)
 		}
 		if (r == 0) continue;
 		c = evt.message & charCodeMask;
+		if (c == 3 && ((evt.message & keyCodeMask) >> 8) != 0x4C) /* Ctrl-C = cancel */
+		{
+			vt_write(idx, "^C\r\n");
+			return 0;
+		}
 		if (c == 13 || c == 3) /* Return or Enter */
 		{
 			if (answer == 'y') { vt_write(idx, "\r\n"); return 1; }
@@ -1661,6 +1651,8 @@ static int shell_more_prompt(int idx)
 		if (r < 0) return 1;
 		c = evt.message & charCodeMask;
 		if (c == 'q' || c == 'Q' || c == 27) /* q or Escape = quit */
+			return 1;
+		if (c == 3 && ((evt.message & keyCodeMask) >> 8) != 0x4C) /* Ctrl-C */
 			return 1;
 		return 0; /* any other key = next page */
 	}
@@ -1947,6 +1939,22 @@ static void cmd_trash(int idx, int argc, char* argv[])
 	}
 }
 
+#define CP_BUF 8192L
+
+/* copy an open fork to the end; 0 = ok, 2 = write error, 3 = read error */
+static int cp_fork(short src, short dst, Ptr buf)
+{
+	for (;;)
+	{
+		long count = CP_BUF, w;
+		OSErr e = FSRead(src, &count, buf);
+		w = count;
+		if (count > 0 && (FSWrite(dst, &w, buf) != noErr || w != count)) return 2;
+		if (e == eofErr) return 0;
+		if (e != noErr) return 3;
+	}
+}
+
 static void cmd_cp(int idx, int argc, char* argv[])
 {
 	if (argc < 3)
@@ -2001,7 +2009,15 @@ static void cmd_cp(int idx, int argc, char* argv[])
 	e = FSpCreate(&dst_spec, finfo.fdCreator, finfo.fdType, smSystemScript);
 	if (e == dupFNErr)
 	{
-		/* dest exists, overwrite */
+		/* dest exists, overwrite: both forks are cut to the new length
+		   below, and it gets the source's type and creator */
+		FInfo dfi;
+		if (FSpGetFInfo(&dst_spec, &dfi) == noErr)
+		{
+			dfi.fdType = finfo.fdType;
+			dfi.fdCreator = finfo.fdCreator;
+			FSpSetFInfo(&dst_spec, &dfi);
+		}
 	}
 	else if (e != noErr)
 	{
@@ -2009,49 +2025,39 @@ static void cmd_cp(int idx, int argc, char* argv[])
 		return;
 	}
 
-	/* copy data fork */
 	{
 		short srcRef, dstRef;
-		e = FSpOpenDF(&src_spec, fsRdPerm, &srcRef);
-		if (e != noErr) { vt_write(idx, "cp: cannot open source\r\n"); return; }
+		int fork, bad = 0;
+		Ptr buf = NewPtr(CP_BUF);
+		if (!buf) { vt_write(idx, "cp: out of memory\r\n"); return; }
 
-		e = FSpOpenDF(&dst_spec, fsWrPerm, &dstRef);
-		if (e != noErr) { FSClose(srcRef); vt_write(idx, "cp: cannot open dest\r\n"); return; }
-
-		char buf[4096];
-		long count;
-		while (1)
+		/* data fork, then resource fork */
+		for (fork = 0; fork < 2 && !bad; fork++)
 		{
-			count = sizeof(buf);
-			e = FSRead(srcRef, &count, buf);
-			if (count > 0) FSWrite(dstRef, &count, buf);
-			if (e == eofErr || e != noErr) break;
-		}
-
-		FSClose(srcRef);
-		FSClose(dstRef);
-	}
-
-	/* copy resource fork */
-	{
-		short srcRef, dstRef;
-		if (FSpOpenRF(&src_spec, fsRdPerm, &srcRef) == noErr)
-		{
-			if (FSpOpenRF(&dst_spec, fsWrPerm, &dstRef) == noErr)
+			e = fork ? FSpOpenRF(&src_spec, fsRdPerm, &srcRef) : FSpOpenDF(&src_spec, fsRdPerm, &srcRef);
+			if (e != noErr)
 			{
-				char buf[4096];
-				long count;
-				while (1)
-				{
-					count = sizeof(buf);
-					e = FSRead(srcRef, &count, buf);
-					if (count > 0) FSWrite(dstRef, &count, buf);
-					if (e == eofErr || e != noErr) break;
-				}
-				FSClose(dstRef);
+				if (fork == 0) { vt_write(idx, "cp: cannot open source\r\n"); bad = 1; }
+				/* no resource fork to read: the copy's is emptied below */
+				srcRef = 0;
 			}
-			FSClose(srcRef);
+			if (bad) break;
+			e = fork ? FSpOpenRF(&dst_spec, fsWrPerm, &dstRef) : FSpOpenDF(&dst_spec, fsWrPerm, &dstRef);
+			if (e != noErr)
+			{
+				if (srcRef) FSClose(srcRef);
+				vt_write(idx, "cp: cannot open dest\r\n");
+				bad = 1;
+				break;
+			}
+			if (SetEOF(dstRef, 0) != noErr) bad = 2;
+			if (srcRef && !bad) bad = cp_fork(srcRef, dstRef, buf);
+			if (srcRef) FSClose(srcRef);
+			if (FSClose(dstRef) != noErr && !bad) bad = 2;
+			if (bad == 2) vt_write(idx, "cp: write failed (disk full?); the copy is incomplete\r\n");
+			else if (bad == 3) vt_write(idx, "cp: read failed; the copy is incomplete\r\n");
 		}
+		DisposePtr(buf);
 	}
 }
 
@@ -5252,14 +5258,18 @@ static void cmd_xxd(int idx, int argc, char** argv)
 			int slen;
 			memcpy(out_name, spec.name, spec.name[0] + 1);
 			slen = out_name[0];
-			if (slen + 4 <= 31)
-			{
-				out_name[slen + 1] = '.';
-				out_name[slen + 2] = 'b';
-				out_name[slen + 3] = 'i';
-				out_name[slen + 4] = 'n';
-				out_name[0] = slen + 4;
-			}
+			if (slen > 27) slen = 27;   /* 31 characters with ".bin" */
+			out_name[slen + 1] = '.';
+			out_name[slen + 2] = 'b';
+			out_name[slen + 3] = 'i';
+			out_name[slen + 4] = 'n';
+			out_name[0] = slen + 4;
+		}
+		if (EqualString(out_name, spec.name, false, true))
+		{
+			FSClose(refNum);
+			vt_write(idx, "xxd: the output would replace the input; rename the input first\r\n");
+			return;
 		}
 
 		e = FSMakeFSSpec(spec.vRefNum, spec.parID, out_name, &out_spec);
@@ -5297,7 +5307,7 @@ static void cmd_xxd(int idx, int argc, char** argv)
 						{
 							char* p = line;
 							char* colon;
-							unsigned char outbuf[16];
+							unsigned char outbuf[128];   /* a line holds 255 characters */
 							long out_count = 0;
 
 							line[line_len] = '\0';
@@ -5325,7 +5335,7 @@ static void cmd_xxd(int idx, int argc, char** argv)
 								else break;
 								p++;
 
-								if (hi >= 0 && lo >= 0)
+								if (hi >= 0 && lo >= 0 && out_count < (long)sizeof(outbuf))
 									outbuf[out_count++] = (unsigned char)((hi << 4) | lo);
 							}
 
@@ -5437,6 +5447,11 @@ static void cmd_cut(int idx, int argc, char** argv)
 					field_mask |= (1UL << (f - 1));
 			}
 			if (*p == ',') p++;
+			else if (*p)
+			{
+				vt_write(idx, "cut: bad field list (digits, ',' and '-' only, e.g. 1,3,5-7)\r\n");
+				return;
+			}
 		}
 	}
 
@@ -5757,6 +5772,76 @@ static char* xfer_buf_new(int idx, const char* who)
 	return buf;
 }
 
+/* A download (wget, ftp get) is written to a file of its own,
+   "download-XXXXXXXX.part" in the same folder, and gets its name when
+   the transfer is over: a file that is already there under that name
+   (the server may have picked it) is replaced only by a complete
+   download. */
+static OSErr dl_create(short vref, long dir, OSType type, OSType creator, FSSpec* spec, short* ref)
+{
+	unsigned long t = (unsigned long)TickCount();
+	OSErr err = dupFNErr;
+	int i;
+	for (i = 0; i < 8 && err == dupFNErr; i++)
+	{
+		char name[32];
+		Str255 pname;
+		snprintf(name, sizeof(name), "download-%08lX.part", t + (unsigned long)i);
+		pname[0] = (unsigned char)strlen(name);
+		memcpy(pname + 1, name, pname[0]);
+		err = FSMakeFSSpec(vref, dir, pname, spec);
+		if (err == noErr) { err = dupFNErr; continue; }
+		if (err != fnfErr) return err;
+		err = FSpCreate(spec, creator, type, smSystemScript);
+	}
+	if (err != noErr) return err;
+	err = FSpOpenDF(spec, fsRdWrPerm, ref);
+	if (err != noErr) FSpDelete(spec);
+	return err;
+}
+
+/* The closed download gets the name local_name.  0 = done (*spec is the
+   named file now; an incomplete one is kept under the name when nothing
+   else has it).  1 = incomplete and a file of that name exists: that one
+   is kept, the partial download is deleted.  -1 = the name could not be
+   given (a folder has it, or the old file is busy or locked): the
+   download stays where *spec says. */
+static int dl_finish(FSSpec* spec, const char* local_name, int complete)
+{
+	FSSpec dst;
+	Str255 pname;
+	OSErr err;
+	pname[0] = (unsigned char)strlen(local_name);
+	memcpy(pname + 1, local_name, pname[0]);
+	err = FSMakeFSSpec(spec->vRefNum, spec->parID, pname, &dst);
+	if (err == noErr)
+	{
+		if (!complete) { FSpDelete(spec); return 1; }
+		if (is_directory(&dst) || FSpDelete(&dst) != noErr) return -1;
+	}
+	else if (err != fnfErr) return -1;
+	if (FSpRename(spec, pname) != noErr) return -1;
+	*spec = dst;
+	return 0;
+}
+
+/* the lines after a download, the same for wget and ftp */
+static void dl_report(int idx, const char* cmd, int r, const FSSpec* spec, const char* local_name,
+                      long bytes, int complete)
+{
+	if (r == 1)
+		printf_s(idx, "%s: incomplete after %ld bytes; the %s that was here is kept\r\n",
+		         cmd, bytes, local_name);
+	else if (r < 0)
+		printf_s(idx, "%s: could not name the file %s (in use, locked, or a folder); the %s is in %.*s\r\n",
+		         cmd, local_name, complete ? "download" : "incomplete download",
+		         (int)spec->name[0], (const char*)spec->name + 1);
+	else if (complete)
+		printf_s(idx, "%ld bytes saved to %s\r\n", bytes, local_name);
+	else
+		printf_s(idx, "%s: %ld bytes saved to %s (INCOMPLETE)\r\n", cmd, bytes, local_name);
+}
+
 static void cmd_wget_run_buf(int idx, const char* initial_url, int no_progress, char* buf);
 
 static void cmd_wget_run(int idx, const char* initial_url, int no_progress)
@@ -5790,7 +5875,6 @@ static void cmd_wget_run_buf(int idx, const char* initial_url, int no_progress, 
 	/* file output */
 	char filename[64];
 	char local_name[32]; /* HFS 31 char limit */
-	Str255 pname;
 	FSSpec out_spec;
 	short out_ref = 0;
 	struct session* s = &sessions[idx];
@@ -6108,26 +6192,13 @@ retry_redirect:
 							printf_s(idx, " (%ld bytes)", content_length);
 						vt_write(idx, "\r\n");
 
-						/* create output file */
-						{
-							int nlen = strlen(local_name);
-							pname[0] = nlen;
-							memcpy(pname + 1, local_name, nlen);
-						}
-
-						/* delete if exists */
-						{
-							FSSpec tmp;
-							if (FSMakeFSSpec(s->shell_vRefNum, s->shell_dirID, pname, &tmp) == noErr)
-								HDelete(s->shell_vRefNum, s->shell_dirID, pname);
-						}
-
-						HCreate(s->shell_vRefNum, s->shell_dirID, pname, ftype, fcreator);
-						FSMakeFSSpec(s->shell_vRefNum, s->shell_dirID, pname, &out_spec);
-
-						err = FSpOpenDF(&out_spec, fsRdWrPerm, &out_ref);
+						/* the output file, under its own name until the
+						   transfer is over (dl_create) */
+						err = dl_create(s->shell_vRefNum, s->shell_dirID, ftype, fcreator,
+						                &out_spec, &out_ref);
 						if (err != noErr)
 						{
+							out_ref = 0;
 							vt_write(idx, "wget: cannot create output file\r\n");
 							break;
 						}
@@ -6149,7 +6220,11 @@ retry_redirect:
 								first_bytes_len += grab;
 							}
 
-							FSWrite(out_ref, &wcount, body_data);
+							if (FSWrite(out_ref, &wcount, body_data) != noErr)
+							{
+								vt_write(idx, "\r\nwget: write failed (disk full?)\r\n");
+								break;
+							}
 							total_written += wcount;
 							bytes_since_yield += wcount;
 							if (transfer_progress_step(idx, total_written, content_length,
@@ -6176,7 +6251,11 @@ retry_redirect:
 								first_bytes_len += grab;
 							}
 
-							FSWrite(out_ref, &wcount, ovf_data);
+							if (FSWrite(out_ref, &wcount, ovf_data) != noErr)
+							{
+								vt_write(idx, "\r\nwget: write failed (disk full?)\r\n");
+								break;
+							}
 							total_written += wcount;
 							bytes_since_yield += wcount;
 							if (transfer_progress_step(idx, total_written, content_length,
@@ -6205,7 +6284,11 @@ retry_redirect:
 					first_bytes_len += grab;
 				}
 
-				FSWrite(out_ref, &wcount, buf);
+				if (FSWrite(out_ref, &wcount, buf) != noErr)
+				{
+					vt_write(idx, "\r\nwget: write failed (disk full?)\r\n");
+					break;
+				}
 				total_written += wcount;
 				bytes_since_yield += wcount;
 
@@ -6288,11 +6371,9 @@ retry_redirect:
 		if (download_ok && content_length >= 0 && total_written < content_length)
 			download_ok = 0;
 
-		if (download_ok)
-			printf_s(idx, "\r\n%ld bytes saved to %s\r\n", total_written, local_name);
-		else
-			printf_s(idx, "\r\n%ld bytes saved to %s (INCOMPLETE)\r\n",
-			         total_written, local_name);
+		vt_write(idx, "\r\n");
+		dl_report(idx, "wget", dl_finish(&out_spec, local_name, download_ok), &out_spec,
+		          local_name, total_written, download_ok);
 
 		if (download_elapsed_ticks > 0)
 		{
@@ -6679,7 +6760,6 @@ static int ftp_download_buf(int idx, EndpointRef ctrl_ep,
 	/* file output */
 	char filename[64];
 	char local_name[32];
-	Str255 pname;
 	FSSpec out_spec;
 	short out_ref = 0;
 	OSType ftype = 'BINA';
@@ -6732,25 +6812,11 @@ static int ftp_download_buf(int idx, EndpointRef ctrl_ep,
 		return 0;
 	}
 
-	/* create output file */
+	/* the output file, under its own name until the transfer is over
+	   (dl_create) */
 	{
-		int nlen = strlen(local_name);
-		pname[0] = nlen;
-		memcpy(pname + 1, local_name, nlen);
-	}
-
-	/* delete if exists */
-	{
-		FSSpec tmp;
-		if (FSMakeFSSpec(s->shell_vRefNum, s->shell_dirID, pname, &tmp) == noErr)
-			HDelete(s->shell_vRefNum, s->shell_dirID, pname);
-	}
-
-	HCreate(s->shell_vRefNum, s->shell_dirID, pname, ftype, fcreator);
-	FSMakeFSSpec(s->shell_vRefNum, s->shell_dirID, pname, &out_spec);
-
-	{
-		OSStatus ferr = FSpOpenDF(&out_spec, fsRdWrPerm, &out_ref);
+		OSStatus ferr = dl_create(s->shell_vRefNum, s->shell_dirID, ftype, fcreator,
+		                          &out_spec, &out_ref);
 		if (ferr != noErr)
 		{
 			vt_write(idx, "ftp: cannot create output file\r\n");
@@ -6810,7 +6876,11 @@ static int ftp_download_buf(int idx, EndpointRef ctrl_ep,
 
 		{
 			long wcount = r;
-			FSWrite(out_ref, &wcount, buf);
+			if (FSWrite(out_ref, &wcount, buf) != noErr)
+			{
+				vt_write(idx, "\r\nftp: write failed (disk full?)\r\n");
+				break;
+			}
 			total_written += wcount;
 			bytes_since_yield += wcount;
 		}
@@ -6892,11 +6962,8 @@ static int ftp_download_buf(int idx, EndpointRef ctrl_ep,
 	if (download_ok && content_length >= 0 && total_written < content_length)
 		download_ok = 0;
 
-	if (download_ok)
-		printf_s(idx, "%ld bytes saved to %s\r\n", total_written, local_name);
-	else
-		printf_s(idx, "%ld bytes saved to %s (INCOMPLETE)\r\n",
-		         total_written, local_name);
+	dl_report(idx, "ftp", dl_finish(&out_spec, local_name, download_ok), &out_spec,
+	          local_name, total_written, download_ok);
 
 	if (download_elapsed_ticks > 0)
 	{
@@ -10616,7 +10683,7 @@ static void cmd_membuf(int idx, int argc, char* argv[])
 			if (sp_parse_hex(argv[a], &w)) { printf_s(idx, "membuf: bad word '%s' (hex)\r\n", argv[a]); return; }
 			n++;
 		}
-		if (n == 0 || off + n * 4 > membufs[i].size) { vt_write(idx, "membuf: no words, or past the end of the buffer\r\n"); return; }
+		if (n == 0 || off > membufs[i].size || n * 4 > membufs[i].size - off) { vt_write(idx, "membuf: no words, or past the end of the buffer\r\n"); return; }
 		runlog_line("membuf fill %s +%lX: %lu words%s", membufs[i].name, off, n, le ? " le" : "");
 		for (a = 4; a < argc; a++)
 		{
@@ -10928,7 +10995,8 @@ static void cmd_pcicfg(int idx, int argc, char* argv[])
 		width = o.width ? o.width : 4;
 		k = width == 1 ? 0 : width == 2 ? 1 : 2;
 		count = o.n > 0 ? (unsigned long)o.n : 1;
-		if (off % width || off + count * width > 256 || (width < 4 && value >> (8 * width)))
+		if (off % width || off > 256 || count > 256 || count * width > 256 - off ||
+		    (width < 4 && value >> (8 * width)))
 		{
 			vt_write(idx, "pcicfg: offset must be aligned and below 0x100, value must fit the width\r\n");
 			return;
@@ -12629,7 +12697,8 @@ static void shell_execute_one(int idx, char* line)
 	/* scan for > or >> redirection */
 	for (i = 1; i < argc; i++)
 	{
-		if (strcmp(argv[i], ">>") == 0 || strcmp(argv[i], ">") == 0)
+		/* a quoted ">" is an argument (grep ">" file), not a redirect */
+		if (!lit[i] && (strcmp(argv[i], ">>") == 0 || strcmp(argv[i], ">") == 0))
 		{
 			redir_append = (argv[i][1] == '>');
 			if (i + 1 < argc)
@@ -13380,7 +13449,7 @@ void shell_input(int session_idx, unsigned char c, int modifiers, unsigned char 
 	}
 
 	/* printable character */
-	if (c >= 32 && c < 127)
+	if (c >= 32 && c != 127)
 	{
 		if (s->shell_line_len < (int)sizeof(s->shell_line) - 1)
 		{
