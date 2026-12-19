@@ -21,8 +21,8 @@ SevenTTY's local shell and runs it for ssh clients. The terminal, the ssh,
 scp and telnet clients, https in `wget`, `md5sum` and `sha1sum` are gone,
 and with them libvterm, libssh2 and mbedtls.
 
-The terminal with the same server built in (version 1.2.x) is the tag
-`v1.2.1-terminal` of this repository.
+The terminal with the same server built in (version 1.2.x) is commit
+`a4bef4c` in this repository's history.
 
 features
 --------
