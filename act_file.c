@@ -141,3 +141,22 @@ int act_day_lines(const char* buf, long len, const char* day, int max, act_line_
 		}
 	return total;
 }
+
+int act_day_ok(const char* day)
+{
+	static const char mdays[12] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+	int i, y, m, d;
+	for (i = 0; i < 10; i++)
+	{
+		char c = day[i];
+		if (i == 4 || i == 7) { if (c != '-') return 0; }
+		else if (c < '0' || c > '9') return 0;
+	}
+	if (day[10] != 0) return 0;
+	y = (day[0] - '0') * 1000 + (day[1] - '0') * 100 + (day[2] - '0') * 10 + (day[3] - '0');
+	m = (day[5] - '0') * 10 + (day[6] - '0');
+	d = (day[8] - '0') * 10 + (day[9] - '0');
+	if (m < 1 || m > 12 || d < 1 || d > mdays[m - 1]) return 0;
+	if (m == 2 && d == 29 && !(y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))) return 0;
+	return 1;
+}

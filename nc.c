@@ -276,7 +276,9 @@ static int tcp_check_events(int session_idx)
 			OSStatus err = OTRcvOrderlyDisconnect(s->endpoint);
 			if (err == noErr)
 				OTSndOrderlyDisconnect(s->endpoint);
-			printf_s(session_idx, "\r\nConnection closed by peer.\r\n");
+			/* ssh exec (remote 2): the output holds only the data */
+			if (s->remote != 2)
+				printf_s(session_idx, "\r\nConnection closed by peer.\r\n");
 			tcp_end_connection(session_idx);
 			ok = 0;
 			break;

@@ -24,6 +24,10 @@ enum { K_INFO = ' ', K_OK = '+', K_WARN = '~', K_FAIL = '!' };
    is left out */
 void act_join(char* out, size_t outn, const char* part);
 
+/* 1 if day is a date "YYYY-MM-DD" that exists (month 01-12, the day
+   within that month, 29 February only in a leap year), else 0 */
+int act_day_ok(const char* day);
+
 /* "HH:MM:SS" at p -> seconds of the day */
 long act_tod(const char* p);
 

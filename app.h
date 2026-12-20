@@ -65,6 +65,7 @@ struct session
 	int shell_saved_len;
 	char wget_url[512];              /* last/active wget URL for the wget worker */
 	unsigned char wget_no_progress;  /* wget -n disables live progress redraw */
+	char wget_name[32];              /* wget's NAME argument, "" for the server's name */
 
 	/* FTP state: set by cmd_ftp()/cmd_wget() before worker spawn */
 	char ftp_host[256];

@@ -50,6 +50,11 @@ cp "$T/out" "$T/free0"
 on_mac 'echo hi; pwd'
 if [ $ST -eq 0 ] && [ "$(head -1 "$T/out" | tr -d '\r')" = hi ]; then ok "exec: echo hi; pwd"; else bad "exec: echo hi; pwd"; fi
 
+on_mac 'true'
+if [ $ST -eq 0 ] && [ ! -s "$T/out" ]; then ok "true: status 0"; else bad "true: status $ST"; fi
+on_mac 'false'
+if [ $ST -eq 1 ] && [ ! -s "$T/out" ]; then ok "false: status 1"; else bad "false: status $ST"; fi
+
 on_mac 'ls nosuch'
 if [ $ST -ne 0 ]; then ok "ls nosuch: status $ST"; else bad "ls nosuch: status 0"; fi
 on_mac 'ls nosuch; exit'
@@ -71,6 +76,8 @@ if [ $ST -eq 0 ] && [ "$(wc -l < "$T/out")" -gt 5 ] && ! has 'more--'; then ok "
 
 on_mac 'wget https://192.0.2.10/x'
 if [ $ST -ne 0 ] && has 'https is not supported'; then ok "wget https refused"; else bad "wget https (status $ST)"; fi
+on_mac 'wget http://192.0.2.10/x a:b'
+if [ $ST -eq 1 ] && has 'is not a file name here' && ! has 'Connecting'; then ok "wget refuses a name with ':'"; else bad "wget name a:b (status $ST)"; fi
 
 on_mac 'sshd note -ok mactest'
 on_mac 'sshd activity'

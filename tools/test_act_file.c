@@ -188,6 +188,22 @@ int main(void)
 		CHECK(total == 19 && c.n == 0);
 	}
 
+	/* dates for "sshd activity" */
+	CHECK(act_day_ok("2026-12-20"));
+	CHECK(act_day_ok("2024-02-29"));
+	CHECK(act_day_ok("2000-02-29"));
+	CHECK(!act_day_ok("1900-02-29"));
+	CHECK(!act_day_ok("2026-02-29"));
+	CHECK(!act_day_ok("2026-13-45"));
+	CHECK(!act_day_ok("2026-00-10"));
+	CHECK(!act_day_ok("2026-04-31"));
+	CHECK(!act_day_ok("2026-04-00"));
+	CHECK(!act_day_ok("2026-1x-05"));
+	CHECK(!act_day_ok("2026/12/20"));
+	CHECK(!act_day_ok("2026-12-2"));
+	CHECK(!act_day_ok("2026-12-200"));
+	CHECK(!act_day_ok(""));
+
 	/* the small helpers */
 	CHECK(act_tod("00:00:00") == 0);
 	CHECK(act_tod("23:59:59") == 86399L);

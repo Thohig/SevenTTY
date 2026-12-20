@@ -270,7 +270,9 @@ Argon2 timing, on the slowest G3 and on a G4:
 4. [ ] The End key on an empty line: no logout.
 5. [ ] `ssh mac 'echo hi; pwd'` prints `hi` and the folder, status 0.
        Nothing appears at the Mac.
-6. [ ] `ssh mac 'ls nosuch'; echo $?` is not 0. `ssh mac 'ls nosuch;
+6. [ ] `ssh mac true; echo $?` prints 0 and `ssh mac false; echo $?`
+       prints 1, with no output.
+       `ssh mac 'ls nosuch'; echo $?` is not 0. `ssh mac 'ls nosuch;
        exit'; echo $?` prints 1. `ssh mac 'exit'; echo $?` and `ssh mac
        quit; echo $?` print 0, and SevenTTYd still runs (`ssh mac 'sshd
        status'`).
@@ -325,7 +327,10 @@ In `ssh -t mac`:
 ### M1.5 wget and ftp
 
 1. [ ] `ssh mac 'wget http://192.0.2.10/big.bin x.bin'; echo $?` prints 0
-       when the transfer is done; then `ssh mac 'rm x.bin'`.
+       when the transfer is done, and the file is `x.bin`; then `ssh mac
+       'rm x.bin'`. `wget http://192.0.2.10/big.bin a:b`, `... .x` and a
+       name of 32 characters are refused at once (`wget: '...' is not a
+       file name here`), status 1, and nothing is fetched.
 2. [ ] `ssh mac 'wget https://192.0.2.10/x'; echo $?`: `wget: https is
        not supported; use http:// or ftp://`, not 0.
 3. [ ] A URL on the host's http server that redirects to an https:// URL:
@@ -714,7 +719,8 @@ With the startup item on:
 1. [ ] `ssh mac 'sshd note -ok test'` adds a line; `ssh mac 'sshd
        activity'` prints today's lines with it and the logins above.
 2. [ ] `ssh mac 'sshd activity summary'` and `sshd activity <yesterday's
-       date>` work; a malformed date gives `sshd: activity [summary]
+       date>` work; a malformed date (`2026/12/20`) or one that does not
+       exist (`2026-13-45`, `2026-02-29`) gives `sshd: activity [summary]
        [YYYY-MM-DD]`, status 1.
 3. [ ] `lastrun` shows SevenTTYd's own run log (`SevenTTY sshd run log`).
 4. [ ] Trim: make the activity file larger than 128 KB (for example many

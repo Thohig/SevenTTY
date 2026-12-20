@@ -2522,7 +2522,7 @@ void sshd_mac_command(int idx, int argc, char* argv[])
 		const char* d = argc > 2 + summary ? argv[2 + summary] : NULL;
 		if (d)
 		{
-			if (strlen(d) != 10 || d[4] != '-' || d[7] != '-')
+			if (!act_day_ok(d))
 			{ fail(idx, "sshd: activity [summary] [YYYY-MM-DD]\r\n"); return; }
 			strcpy(day, d);
 		}

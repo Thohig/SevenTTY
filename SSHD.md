@@ -194,7 +194,9 @@ SevenTTY keeps its host key, password and keys.
 127 for an unknown command, 124 when `run -t` timed out, 130 when Ctrl-C
 stopped `run` waiting (the program keeps running) or cancelled a prompt.
 Lists work: `;`, `&&`, `||`. There are no pipes on the Mac side, but pipes
-on your side work as usual. `help` lists all commands. `exit` ends the
+on your side work as usual. `help` lists all commands. `true` and
+`false` only return 0 and 1 (`ssh mac@<address> true` checks that a
+login works). `exit` ends the
 command with the status of the command before it (`ls nosuch; exit` gives
 1); in an interactive login, `exit` and Ctrl-D also return the last status
 to your ssh client. A login or command runs in the background and its
@@ -261,7 +263,10 @@ rest of an escape sequence and takes the next key, so use Ctrl-C.
 one, is refused: `wget: https is not supported; use http:// or ftp://`.
 A redirect too long to keep is refused too, rather than cut.
 
-Without a name on the command line, `wget` names the file after the
+`wget [-n] <url> [name]` saves to `name` in the current folder; `-n`
+turns off the progress line. The name must be a plain file name: one
+with `:`, a leading `.` or more than 31 characters is refused (status
+1), never changed. Without a name, `wget` names the file after the
 server's `Content-Disposition` or the last part of the URL, and `ftp`
 after the remote file. Such a name never picks a folder: `:` and control
 characters become `-`, a leading `.` becomes `_`, it is cut to 31

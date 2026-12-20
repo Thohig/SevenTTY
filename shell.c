@@ -2205,6 +2205,19 @@ static void cmd_unbin(int idx, int argc, char* argv[])
 	}
 }
 
+/* true and false: only an exit status (ssh mac true, scripts) */
+static void cmd_true(int idx, int argc, char* argv[])
+{
+	(void)argc; (void)argv;
+	shell_set_status(idx, 0);
+}
+
+static void cmd_false(int idx, int argc, char* argv[])
+{
+	(void)argc; (void)argv;
+	shell_set_status(idx, 1);
+}
+
 static void cmd_echo(int idx, int argc, char* argv[])
 {
 	int i;
@@ -6214,6 +6227,8 @@ retry_redirect:
 						/* a name from the server: no ':' (that would be a
 						   path to another folder), at most 31 characters */
 						np_download_name(path, headers_str, local_name);
+						if (sessions[idx].wget_name[0])
+							copy_cstr_trunc(local_name, sizeof(local_name), sessions[idx].wget_name);
 						copy_cstr_trunc(filename, sizeof(filename), local_name);
 
 						printf_s(idx, "Saving to: %s", local_name);
@@ -6757,23 +6772,24 @@ static int ftp_is_dir_target(const char* path)
 
 /* FTP download: RETR a file over a PASV data connection.
    control endpoint must be logged in and ready.
+   name: the local file name, or NULL for the remote file's name.
    returns 1 on success, 0 on failure. */
-static int ftp_download_buf(int idx, EndpointRef ctrl_ep,
-                            const char* remote_path, int no_progress, char* buf);
+static int ftp_download_buf(int idx, EndpointRef ctrl_ep, const char* remote_path,
+                            const char* name, int no_progress, char* buf);
 
-static int ftp_download(int idx, EndpointRef ctrl_ep,
-                        const char* remote_path, int no_progress)
+static int ftp_download(int idx, EndpointRef ctrl_ep, const char* remote_path,
+                        const char* name, int no_progress)
 {
 	int r;
 	char* buf = xfer_buf_new(idx, "ftp");
 	if (!buf) return 0;
-	r = ftp_download_buf(idx, ctrl_ep, remote_path, no_progress, buf);
+	r = ftp_download_buf(idx, ctrl_ep, remote_path, name, no_progress, buf);
 	DisposePtr((Ptr)buf);
 	return r;
 }
 
-static int ftp_download_buf(int idx, EndpointRef ctrl_ep,
-                            const char* remote_path, int no_progress, char* buf)
+static int ftp_download_buf(int idx, EndpointRef ctrl_ep, const char* remote_path,
+                            const char* name, int no_progress, char* buf)
 {
 	struct session* s = &sessions[idx];
 	char resp[512];
@@ -6821,7 +6837,7 @@ static int ftp_download_buf(int idx, EndpointRef ctrl_ep,
 
 	/* extract filename from remote path */
 	ftp_basename(remote_path, filename, sizeof(filename));
-	copy_cstr_trunc(local_name, sizeof(local_name), filename);
+	copy_cstr_trunc(local_name, sizeof(local_name), name && name[0] ? name : filename);
 	np_hfs_name(local_name);
 
 	printf_s(idx, "Saving to: %s", local_name);
@@ -7338,7 +7354,8 @@ static void ftp_wget_download(int idx, const char* url, int no_progress)
 	vt_write(idx, "ok.\r\n");
 
 	/* download */
-	if (ftp_download(idx, ctrl_ep, path, no_progress) && s->in_use) shell_set_status(idx, 0);
+	if (ftp_download(idx, ctrl_ep, path, s->wget_name, no_progress) && s->in_use)
+		shell_set_status(idx, 0);
 
 	/* logout */
 	ftp_command(idx, ctrl_ep, "QUIT", resp, sizeof(resp));
@@ -7394,7 +7411,7 @@ static void* ftp_worker_thread(void* arg)
 	if (s->ftp_direction == 0)
 	{
 		/* get */
-		ok = ftp_download(idx, ctrl_ep, s->ftp_remote_path, s->ftp_no_progress);
+		ok = ftp_download(idx, ctrl_ep, s->ftp_remote_path, NULL, s->ftp_no_progress);
 	}
 	else if (s->ftp_direction == 1)
 	{
@@ -7852,10 +7869,11 @@ static void cmd_wget(int idx, int argc, char** argv)
 	OSErr err = noErr;
 	int argi = 1;
 	int no_progress = 0;
+	const char* name;
 
 	if (argc < 2)
 	{
-		vt_write(idx, "usage: wget [-n] <url>\r\n");
+		vt_write(idx, "usage: wget [-n] <url> [name]\r\n");
 		return;
 	}
 
@@ -7867,14 +7885,30 @@ static void cmd_wget(int idx, int argc, char** argv)
 
 	if (argi >= argc)
 	{
-		vt_write(idx, "usage: wget [-n] <url>\r\n");
+		vt_write(idx, "usage: wget [-n] <url> [name]\r\n");
 		return;
 	}
 
-	if (argi + 1 < argc)
+	name = argi + 1 < argc ? argv[argi + 1] : NULL;
+	if (name)
+	{
+		/* a file in the current folder: np_hfs_name must leave it as it is
+		   (no ':', no leading '.', at most 31 characters) */
+		char check[64];
+		copy_cstr_trunc(check, sizeof(check), name);
+		np_hfs_name(check);
+		if (strcmp(check, name) != 0)
+		{
+			printf_s(idx, "wget: '%s' is not a file name here (no ':', no leading '.', "
+			         "at most 31 characters)\r\n", name);
+			return;
+		}
+	}
+
+	if (argi + 2 < argc)
 	{
 		vt_write(idx, "wget: too many arguments\r\n");
-		vt_write(idx, "usage: wget [-n] <url>\r\n");
+		vt_write(idx, "usage: wget [-n] <url> [name]\r\n");
 		return;
 	}
 
@@ -7903,6 +7937,7 @@ static void cmd_wget(int idx, int argc, char** argv)
 	strncpy(s->wget_url, argv[argi], sizeof(s->wget_url) - 1);
 	s->wget_url[sizeof(s->wget_url) - 1] = '\0';
 	s->wget_no_progress = no_progress ? 1 : 0;
+	copy_cstr_trunc(s->wget_name, sizeof(s->wget_name), name ? name : "");
 
 	s->thread_command = READ;
 	s->thread_state = OPEN;
@@ -11560,6 +11595,7 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    seq [first] last   print number sequence",
 		"    sleep <s> / <n>ms  wait (0.5 = half a second)",
 		"    echo [text...]     print text",
+		"    true / false       exit status 0 / 1, nothing else",
 		"    clear              clear screen",
 		"    df [-m|-h]         show disk usage",
 		"    date               show date/time",
@@ -11609,7 +11645,7 @@ static void cmd_help(int idx, int argc, char* argv[])
 		"    tail -f <file>     follow a growing file",
 		"    date -s \"Y-M-D h:m\" set the clock (or @unixtime)",
 		"    unbin|debinhex -   unpack stdin (over ssh)",
-		"    wget [-n] <url>    HTTP/FTP download (no https)",
+		"    wget [-n] <url> [name]  HTTP/FTP download (no https)",
 		"    ftp get u@h:/path    FTP download",
 		"    ftp put f u@h:/path  FTP upload",
 		"    ftp ls u@h:/path/    FTP directory list",
@@ -12897,6 +12933,7 @@ static const struct shell_cmd {
 	{ "echo",        cmd_echo,                  0 },
 	{ "exit",        cmd_exit,                  0 },
 	{ "ext",         cmd_ext,                   0 },
+	{ "false",       cmd_false,                 CF_RAW },
 	{ "file",        cmd_getinfo,               CF_EACH },
 	{ "fixtype",     cmd_fixtype,               0 },
 	{ "fold",        cmd_fold,                  CF_EACH | CF_HEADER },
@@ -12972,6 +13009,7 @@ static const struct shell_cmd {
 	{ "ticks",       cmd_ticks,                 CF_RAW },
 	{ "touch",       cmd_touch,                 CF_EACH },
 	{ "trash",       cmd_trash,                 0 },
+	{ "true",        cmd_true,                  CF_RAW },
 	{ "tx",          cmd_tx,                    CF_EACH },
 	{ "type",        cmd_cat,                   CF_EACH },
 	{ "uname",       cmd_uname,                 0 },
