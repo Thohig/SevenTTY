@@ -55,8 +55,8 @@ system requirements
 -------------------
 * **CPU**: PowerPC (there is no 68K build)
 * **System**: Mac OS 9, with Open Transport and the Thread Manager
-* **Memory**: 3 MB partition preferred, 2.5 MB minimum (not yet measured
-  under load)
+* **Memory**: 3 MB partition preferred, 2.5 MB minimum (measured only
+  under emulation so far)
 * **Network**: a home network or a VPN
 
 build
@@ -143,11 +143,31 @@ checks of MACTEST.md that need no one at the Mac.
 status
 ------
 The server engine comes from SevenTTY v1.2.0-sshd, which was tested on
-Mac OS 9.2. SevenTTYd 2.0.0 itself has not run on a Mac yet; the first
-step there is `sshd selftest` and `tools/mactest.sh`. Open until it has
-run (MACTEST.md):
+Mac OS 9.2.
 
-* the partition size under load (an Argon2 login plus a transfer);
+SevenTTYd 2.0.0 has run under emulation only: Mac OS 9.2.1 in QEMU
+(`-M mac99,via=pmu`, 512 MB, user-mode network). There it passed:
+
+* the first install with a setup block: key, startup item, the host key
+  note at the Mac, and the hello to `wait-hello`;
+* `sshd selftest` (all known-answer tests, on emulated big-endian
+  PowerPC);
+* `tools/mactest.sh` (exec, exit status, removed commands, wget https
+  refused, notes and activity, the install path, 30 execs in a row with
+  no memory lost), and most of the MACTEST.md steps that need no one at
+  the Mac: one login at a time, ControlMaster, nc, wget, paths, hashes,
+  hardware reads with writes off, the guards of `sshd port` and `sshd
+  user`;
+* `screenshot -`, `unbin`, `shutdown`, and sshd coming back from the
+  startup item after a restart of the emulated Mac.
+
+Emulation says nothing about speed, the Argon2 time, virtual memory or
+real network hardware. A real Mac (G3 or G4) is still untested. Open
+until it has run there (MACTEST.md):
+
+* the partition size under load with virtual memory off (under QEMU more
+  than 2 MB of the 3 MB partition stayed free during a 2 MB transfer);
+* how long a password check takes (Argon2id, 256 KiB);
 * how long Open Transport takes to come up when SevenTTYd starts from
   Startup Items;
 * the delay of a first answer while idle (8 ticks between events);

@@ -4,7 +4,13 @@ Tests that only a Mac running Mac OS 9 can answer: the host tests and CI
 cannot run SevenTTYd. This file is a checklist of steps and expected
 results only; keep the results, and anything about the machines they ran
 on, out of the repository. Report results by CPU class (G3, G4), not by
-machine. No test has been run yet.
+machine. Report runs in an emulator as their own class (QEMU), never as
+a G3 or G4.
+
+So far SevenTTYd 2.0.0 has run only under QEMU (`-M mac99`, Mac OS 9.2.1):
+the smoke test and the steps that need no one at the Mac, plus the first
+install (M0.2) and a restart from the startup item. No test has run on a
+real Mac yet; every step below still needs a G3 and a G4.
 
 `mac` below stands for the Mac's ssh address (`mac@<address>`, or a host
 alias in `~/.ssh/config`); `<host>` is the computer you
@@ -63,6 +69,22 @@ log at the Mac, open it from the Preferences folder in SimpleText.
 
 **Hung client.** If a client hangs, kill it on your side and check that the
 next login gets in within a few seconds: there is only one login slot.
+An interactive login (`ssh -t`) does not end when the client's input
+closes; only `exit`, Ctrl-D or a dropped connection ends it.
+
+**Under QEMU.** Most steps run in an emulated Mac as well (see SSHD.md,
+"Under QEMU", for the install). The steps marked [at the Mac] are done
+over VNC, and a few by QEMU's monitor or QMP instead: a cut power or reset
+is `system_reset`, an unplugged cable is `set_link` on the network card
+(off, then on), and a file goes in as a CD image
+(`blockdev-change-medium`). `system_powerdown` does not shut Mac OS 9
+down. Under user-mode networking every client, and every server the Mac
+reaches on the host, has the host's user-network address in place of
+192.0.2.10. An emulator does not answer what needs real hardware: the
+Argon2 time (M1.1), idle cost and pointer stutter (M5.2), the partition
+with virtual memory off on a real memory size (M5.3), the boot timing of
+Open Transport with a real network card (M4.4), and PCI and memory
+writes on real hardware (M3.1).
 
 ## M0: build, first install and release
 

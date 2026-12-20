@@ -13,8 +13,12 @@ testing classic Mac software from a modern computer.
 
 The SSH server first came in SevenTTY, a terminal program. v1.2.0-sshd of
 that program was tested on Mac OS 9.2.1 under QEMU (mac99) and on a G4 with
-Mac OS 9.2.2. SevenTTYd 2.0.0 is that server without the terminal; it has
-not run on a real Mac yet. MACTEST.md lists the tests. PPC builds only.
+Mac OS 9.2.2. SevenTTYd 2.0.0 is that server without the terminal. It has
+run on Mac OS 9.2.1 under QEMU (mac99): the first install, `sshd selftest`,
+`tools/mactest.sh` and the startup item after a restart work there (see
+README.md, "status"). It has not run on a real Mac yet; speed, memory with
+virtual memory off and real network hardware are untested. MACTEST.md
+lists the tests. PPC builds only.
 
 ## Getting started
 
@@ -68,6 +72,9 @@ yourself and delete the `.bin` files after the install.
 `tools/check_no_setup_block.sh` refuses such a file; `build-ppc.bash` runs
 it.
 
+On a Mac in an emulator, see "Under QEMU" below for getting the file in
+and for the hello.
+
 Then put a clean copy of the same build on the Mac as the fallback (see
 "Recovery at the Mac"), and never overwrite it:
 
@@ -89,6 +96,38 @@ every 10 s for 10 minutes after launch.
 
 SevenTTYd does not show in the Application menu; `ps` in a login lists
 it. The Finder quits it at Shut Down and Restart.
+
+### Under QEMU
+
+SevenTTYd runs in Mac OS 9.2.1 under `qemu-system-ppc -M mac99,via=pmu`
+with a `sungem` network card on QEMU's user-mode network and a port
+forward to the guest's port 22. What differs from a real Mac:
+
+- Getting the setup copy in: a raw HFS image (`hformat`, then `hcopy -m`)
+  does not mount as a second IDE disk, but it does as a CD. Put it in the
+  empty CD drive from QEMU's monitor or QMP (`blockdev-change-medium`, the
+  CD drive's device, here `ide1-cd0`); use a copy of the image if QEMU
+  still holds the file open, or the change fails on a lock. Copy the
+  application to the hard disk (the desktop will do) and open it from
+  there, not from the CD.
+- The hello: under user-mode networking `--hello` names the host's
+  address on QEMU's user network. The hello reaches `wait-hello` from the
+  host itself, while it names the guest's own user-network address, so
+  `--known-hosts` writes nothing. Compare the fingerprint in the note at
+  the Mac (seen over VNC) with the one `wait-hello` prints, then add the
+  line yourself, with the host name you use for the forwarded port:
+  `<name> ssh-ed25519 AAAA...`.
+- Bind the port forward and VNC to the host's loopback address, so the
+  Mac's port 22 is not reachable from outside. Every client then shows up
+  in the log and the activity file with the user network's host address,
+  which counts as a private address: with `sshd hw on`, anyone who can
+  reach the forwarded port may write.
+- Use `usb-mouse`: Mac OS 9 has no driver for `usb-tablet`, and the
+  pointer does not move.
+- QEMU's `system_powerdown` does not shut down Mac OS 9. Use `ssh mac
+  shutdown`, or Special > Shut Down over VNC.
+- `sshd selftest` passes there, but the time of a password check and the
+  execs per second say nothing about a real G3 or G4.
 
 ## sshd commands
 
@@ -401,6 +440,9 @@ SevenTTYd 2.0.0 is SevenTTY without the terminal. Gone with it:
 - Algorithms: curve25519-sha256 with strict kex (required, Terrapin
   protection), ssh-ed25519, chacha20-poly1305@openssh.com. Needs OpenSSH 9.6
   or newer; only ed25519 keys. Crypto from Monocypher, plus our own SHA-256.
+  A client without strict kex is refused; `ssh-keyscan` is one, so after a
+  scan `sshd status` shows `last error: client lacks strict kex (Terrapin
+  protection)`, which is expected. Use `sshd hostkey` to read the key.
 - One login at a time (see above).
 - A connection that has not logged in is dropped after 30 s, a silent client
   after three missed keepalives (about 4 minutes). Failed passwords wait
