@@ -186,6 +186,9 @@ On a Mac where SevenTTYd serves with a startup item:
    - The old copy quits once the new one is reachable: `ps` no longer
      lists it, and the log has `handover: took over; asked 1 older copy
      to quit`.
+   - Once the old copy has quit, `ssh mac lastrun` says `the previous
+     run quit normally (<old copy>, after this copy took over)`, and
+     `sshd status` shows `last run: quit normally`.
 2. [ ] `ssh mac true` with the key: works, same host key fingerprint, no
        known_hosts warning. `sshd status` names `SevenTTYd-test` in its
        `app:` line.

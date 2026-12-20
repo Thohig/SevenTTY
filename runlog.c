@@ -131,6 +131,28 @@ int runlog_analyze(const char* buf, long len, char* summary, int summary_max, lo
 	return 1;
 }
 
+int runlog_quit_seen(const char* buf, long len, const char* name)
+{
+	long off;
+	char line[200], who[32];
+	for (off = 0; off < len; )
+	{
+		long e = off;
+		const char* t;
+		while (e < len && buf[e] != '\r' && buf[e] != '\n') e++;
+		line_at(buf, len, off, line, sizeof(line));
+		t = after_stamp(line);
+		if (strncmp(t, "=== quit", 8) == 0)
+		{
+			name_after(t, 8, who, sizeof(who));
+			if (who[0] && strcmp(who, name) == 0) return 1;
+		}
+		off = e;
+		while (off < len && (buf[off] == '\r' || buf[off] == '\n')) off++;
+	}
+	return 0;
+}
+
 #ifndef RUNLOG_HOST_TEST
 
 #include <stdarg.h>
@@ -154,6 +176,9 @@ static int prev_state = 3;
 static char prev_summary[256] = "no earlier run log";
 static char prev_tail[TAIL_MAX + 1];
 static char app_name[32];
+static char prev_other[32];   /* state 4: the copy that was still running */
+static long launch_end = -1;  /* the log's length after our launch line */
+static char rl_buf[TAIL_MAX + 1];
 
 /* another running process with our signature: an older SevenTTYd that
    has not quit yet (an update over ssh starts the new copy first) */
@@ -235,7 +260,7 @@ void runlog_line(const char* fmt, ...)
 
 void runlog_init(void)
 {
-	static char buf[TAIL_MAX + 1];
+	char* buf = rl_buf;
 	FSSpec spec, old;
 	short ref;
 	long eof = 0, n = 0, start = 0;
@@ -288,18 +313,55 @@ void runlog_init(void)
 			prev_state = 4;
 			snprintf(prev_summary, sizeof(prev_summary),
 			         "the previous run is still going (%s is running)", other);
+			memcpy(prev_other, other, sizeof(prev_other));
 		}
 	}
 
 	runlog_line("=== launch %s (built %s %s); previous: %s", app_name, __DATE__, __TIME__,
 	            prev_state == 0 ? "quit" : prev_state == 1 ? "CRASHED" : prev_state == 2 ? "CRASHED IN A COMMAND" :
 	            prev_state == 4 ? "still running" : "none");
+	if (runlog_spec(RUNLOG_FILE, &spec) == noErr && FSpOpenDF(&spec, fsRdPerm, &ref) == noErr)
+	{
+		if (GetEOF(ref, &eof) == noErr) launch_end = eof;
+		FSClose(ref);
+	}
+}
+
+/* State 4: the older copy was still running at launch (an update with
+   sshd handover). Its quit line comes after our launch line, so look
+   there; until it is found, say whether that copy still runs. */
+static void prev_refresh(void)
+{
+	FSSpec spec;
+	short ref;
+	long n = 0;
+	char other[32];
+
+	if (prev_state != 4 || !prev_other[0] || launch_end < 0) return;
+	if (runlog_spec(RUNLOG_FILE, &spec) == noErr && FSpOpenDF(&spec, fsRdPerm, &ref) == noErr)
+	{
+		n = TAIL_MAX;
+		SetFPos(ref, fsFromStart, launch_end);
+		if (FSRead(ref, &n, rl_buf) != noErr && n <= 0) n = 0;
+		FSClose(ref);
+	}
+	if (runlog_quit_seen(rl_buf, n, prev_other))
+	{
+		prev_state = 0;
+		snprintf(prev_summary, sizeof(prev_summary),
+		         "the previous run quit normally (%s, after this copy took over)", prev_other);
+		prev_other[0] = 0;
+	}
+	else if (!other_copy_running(other, sizeof(other)) || strcmp(other, prev_other) != 0)
+		snprintf(prev_summary, sizeof(prev_summary),
+		         "the previous run (%s) ended after this copy started; no quit line of it "
+		         "follows this launch in the log", prev_other);
 }
 
 void runlog_quit(void) { runlog_line("=== quit %s", app_name); }
 
-int runlog_prev_state(void) { return prev_state; }
-const char* runlog_prev_summary(void) { return prev_summary; }
+int runlog_prev_state(void) { prev_refresh(); return prev_state; }
+const char* runlog_prev_summary(void) { prev_refresh(); return prev_summary; }
 const char* runlog_prev_tail(void) { return prev_tail; }
 
 #endif
